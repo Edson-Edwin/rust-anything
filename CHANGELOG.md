@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-- A Python bridge raises a port's `Err("KeyError: 'D'")` as `KeyError('D')`, so its message is
-  `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
-  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
-  (#1859).
+- `record`'s message for generated inputs missing from the recording reads "so no port is ever
+  checked against them:" with one space. Before, ten spaces sat in the middle of the sentence, in
+  the error and in the `--allow-dropped` warning (#1716).
+- PowerShell: `$HOME`, `$PWD` and `$PSHOME` match whole variable names, so longer names such
+  as `$homeScore`, `$pwdLength` and `$pshomeBackup` no longer count as reading the environment.
+  Pure functions using these parameters can be bridged, and `analyze` no longer reports a
+  false state risk for them (#1745).
 - `shadow` names the folder it could not create and the file it could not write, as
   `analyze -o` does: `--out notes.txt/shout_shadow.py` under a file now says
   `creating notes.txt: File exists (os error 17)`. Before, it printed the OS error alone, which
@@ -879,6 +882,10 @@
   @iyazici00).
 - Python replay observes changes to dictionary insertion order in arguments. Re-record Python
   cases that only changed key order. `--ignore-key-order` still permits a different order.
+- A Python bridge raises a port's `Err("KeyError: 'D'")` as `KeyError('D')`, so its message is
+  `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
+  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
+  (#1859).
 
 ## 5.1.1 (2026-12-02)
 
