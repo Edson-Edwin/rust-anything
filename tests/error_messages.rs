@@ -219,7 +219,9 @@ fn python_key_error_messages_are_not_quoted_twice() {
             (
                 "keys/__init__.py",
                 "def lookup(key: str) -> str:\n    return {\"A\": \"apple\"}[key]\n\n\n\
-                 def pick(n: int) -> str:\n    keys = [5, (1, \"a\"), None, 1.5, b\"x\", -3, True]\n    \
+                 class Point:\n    def __repr__(self):\n        return \"Point(1, 2)\"\n\n\n\
+                 def pick(n: int) -> str:\n    \
+                 keys = [5, (1, \"a\"), None, 1.5, b\"x\", -3, True, frozenset({1}), Point()]\n    \
                  if 0 <= n < len(keys):\n        raise KeyError(keys[n])\n    \
                  if n == len(keys):\n        raise KeyError()\n    return \"none\"\n",
             ),
@@ -233,7 +235,7 @@ fn python_key_error_messages_are_not_quoted_twice() {
          {\"fn\": \"lookup\", \"args\": [\"it's\"]}\n{\"fn\": \"lookup\", \"args\": [\"a\\tb\\\\c\"]}\n\
          {\"fn\": \"lookup\", \"args\": [\"\\u0001\u{e9}\"]}\n"
             .to_string()
-            + &(0..9)
+            + &(0..11)
                 .map(|n| format!("{{\"fn\": \"pick\", \"args\": [{n}]}}\n"))
                 .collect::<String>(),
     )
@@ -260,14 +262,16 @@ fn python_key_error_messages_are_not_quoted_twice() {
          4 => Err(\"KeyError: b'x'\".into()),\n        \
          5 => Err(\"KeyError: -3\".into()),\n        \
          6 => Err(\"KeyError: True\".into()),\n        \
-         7 => Err(\"KeyError: \".into()),\n        \
+         7 => Err(\"KeyError: frozenset({1})\".into()),\n        \
+         8 => Err(\"KeyError: Point(1, 2)\".into()),\n        \
+         9 => Err(\"KeyError: \".into()),\n        \
          _ => Ok(\"none\".into()),\n    }",
     );
     record(&dir, &inputs, &["--messages"]);
     let (report, _) = diff(&dir);
     assert_eq!(
         (report["passed"].as_u64(), report["failed"].as_u64()),
-        (Some(14), Some(0)),
+        (Some(16), Some(0)),
         "{report:#}"
     );
     assert_eq!(report["comparison"]["messages"], true, "{report:#}");
@@ -275,11 +279,12 @@ fn python_key_error_messages_are_not_quoted_twice() {
 import sys
 sys.path[:0] = [sys.argv[1] + "/python", sys.argv[2]]
 from keys_messages_pyo3_rs import lookup, pick
-for f, arg in [(lookup, "D"), (lookup, "other")] + [(pick, n) for n in range(8)]:
+import pickle
+for f, arg in [(lookup, "D"), (lookup, "other")] + [(pick, n) for n in range(10)]:
     try:
         f(arg)
     except KeyError as e:
-        print(ascii(e.args))
+        print(ascii(e.args), ascii(str(e)), ascii(pickle.loads(pickle.dumps(e)).args))
 "#;
     let output = Command::new(python)
         .args(["-c", script])
@@ -291,7 +296,18 @@ for f, arg in [(lookup, "D"), (lookup, "other")] + [(pick, n) for n in range(8)]
         String::from_utf8_lossy(&output.stdout)
             .replace("\r\n", "\n")
             .trim(),
-        "('D',)\n('not a repr',)\n(5,)\n((1, 'a'),)\n(None,)\n(1.5,)\n(b'x',)\n(-3,)\n(True,)\n()",
+        "('D',) \"'D'\" ('D',)\n\
+         (not a repr,) 'not a repr' ('not a repr',)\n\
+         (5,) '5' (5,)\n\
+         ((1, 'a'),) \"(1, 'a')\" ((1, 'a'),)\n\
+         (None,) 'None' (None,)\n\
+         (1.5,) '1.5' (1.5,)\n\
+         (b'x',) \"b'x'\" (b'x',)\n\
+         (-3,) '-3' (-3,)\n\
+         (True,) 'True' (True,)\n\
+         (frozenset({1}),) 'frozenset({1})' ('frozenset({1})',)\n\
+         (Point(1, 2),) 'Point(1, 2)' ('Point(1, 2)',)\n\
+         () '' ()",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

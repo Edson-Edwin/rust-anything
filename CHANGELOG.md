@@ -1038,6 +1038,9 @@
   (`5`, `(1, 'a')`, `None`, `b'x'`), and `Err("KeyError: ")` as a bare `KeyError()`, so `args`
   and the message are the original's. Before, only a str key's repr was read back, and any other
   key was quoted again (`'5'`) (#1861).
+- A Python bridge raises a port's `Err("KeyError: Point(1, 2)")`, whose text is not a literal,
+  with a str key that prints as that text, so `str(e)` is `Point(1, 2)` as the original's is.
+  Before, the text was quoted again (`'Point(1, 2)'`).
 
 ## 5.1.1 (2026-12-02)
 

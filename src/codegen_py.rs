@@ -495,12 +495,38 @@ fn key_error(text: String) -> PyErr {
         return pyo3::exceptions::PyKeyError::new_err(());
     }
     let key = Python::attach(|py| {
-        let key = py
+        let literal = py
             .import("ast")
             .ok()?
             .call_method1("literal_eval", (&text,))
+            .ok()
+            .filter(|key| {
+                key.repr()
+                    .and_then(|r| r.extract::<String>())
+                    .is_ok_and(|r| r == text)
+            });
+        if let Some(key) = literal {
+            return Some(key.unbind());
+        }
+        static PRINTED: pyo3::sync::PyOnceLock<Option<Py<PyAny>>> = pyo3::sync::PyOnceLock::new();
+        let printed = PRINTED.get_or_init(py, || {
+            let globals = pyo3::types::PyDict::new(py);
+            py.run(
+                cr"
+class KeyText(str):
+    __slots__ = ()
+    def __repr__(self):
+        return str.__str__(self)
+    def __reduce__(self):
+        return (str, (str.__str__(self),))
+",
+                Some(&globals),
+                None,
+            )
             .ok()?;
-        (key.repr().ok()?.extract::<String>().ok()? == text).then(|| key.unbind())
+            Some(globals.get_item("KeyText").ok()??.unbind())
+        });
+        Some(printed.as_ref()?.bind(py).call1((&text,)).ok()?.unbind())
     });
     match key {
         Some(key) => pyo3::exceptions::PyKeyError::new_err((key,)),
