@@ -12,6 +12,7 @@
     "rewrites": {
       "/": "/en",
       "/about": "/en/about",
+      "/brand": "/en/brand",
       "/docs/*": "/en/docs/:splat"
     },
     "headers": {

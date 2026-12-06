@@ -48,6 +48,7 @@ export const en = {
     footerChangelog: 'Changelog',
     footerDecisions: 'Design decisions',
     footerLicense: 'MIT',
+    footerBrand: 'Brand',
     footerEmail: 'Email us',
     cliReference: 'CLI reference',
     issues: 'Issues',
@@ -255,6 +256,7 @@ export const en = {
     sponsorsDesc:
       'Rust Anything is free and open source. If it helps your work, please consider sponsoring it. Your support keeps development going.',
     companySponsor: 'Company sponsor',
+    partner: 'Partner',
     bandText: 'Free and open source, MIT. Using it at work?',
     bandLink: 'Sponsor the project',
     raceFiles: 'files formatted',
