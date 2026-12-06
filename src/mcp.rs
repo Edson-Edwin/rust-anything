@@ -858,6 +858,11 @@ const TOOL_META: &[ToolMeta] = &[
         "Record original behavior",
         [false, false, false, true],
     ),
+    meta(
+        "explore",
+        "Explore a class's states",
+        [false, false, true, true],
+    ),
     meta("build", "Build crate", [false, false, true, true]).note("Runs cargo"),
     meta(
         "diff",
@@ -1026,6 +1031,22 @@ fn tool_schemas() -> Value {
                 "pin_clock": { "type": "boolean", "description": "TS/JS (napi) and Python: true pins the clock and random numbers while recording and diffing (`Date.now()`, `new Date()`, `Math.random`; `time.time`, `datetime.now`, `random`) to the values in pinned.json, and writes src/port/pinned.rs for the port to read them (`mod pinned;` in port.rs). Kept for later runs; false stops pinning." },
                 "sandbox": { "type": "boolean", "description": "Run the original with no network, its repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android." },
                 "allow_dropped": { "type": "integer", "description": "Let record leave out up to this many generated inputs it could not record (the original's result could not be encoded, or it ended the run). Default 0: record fails and keeps the old recording. gate then needs accept_dropped for the ones left out." },
+                "explore_states": { "type": "integer", "description": "TS/JS and Python classes: explore up to this many distinct states of each class (default 100; 0 explores nothing). Every method is called in every state reached, and each transition is recorded followed by the calls that tell the state it reaches from every other state, so a port that answers right but lands in the wrong state fails diff. The result's `explored` lists states, transitions and scenarios per class." },
+                "explore_depth": { "type": "integer", "description": "The longest call sequence state exploration follows (default 8)." },
+            }, "required": ["crate"] },
+        },
+        {
+            "name": "explore",
+            "description": "Explore every state a class of the original reaches (TS/JS and Python), breadth first: from the constructor, call every method on small shared arguments in every state found. A state is the instance's own fields and what each call answers there. Returns each class's states (by the shortest call sequence that reaches them, with their fields), transitions, per-method coverage and which bound stopped the search, and the number of scenarios `record` adds for them. Reads `explore.json` in the crate for chosen arguments and bounds; leaves the recording as it was.",
+            "inputSchema": { "type": "object", "properties": {
+                "crate": crate_dir,
+                "class": { "type": "string", "description": "Only this class." },
+                "states": { "type": "integer", "description": "Stop after this many distinct states of a class (default 100)." },
+                "depth": { "type": "integer", "description": "The longest call sequence to follow (default 8)." },
+                "dot": { "type": "string", "description": "Also write the state graph as Graphviz DOT to this file." },
+                "resolve_from": { "type": "string", "description": "Resolve npm packages the original imports from this folder's node_modules." },
+                "sandbox": { "type": "boolean", "description": "Run the original as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit." },
+                "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
             }, "required": ["crate"] },
         },
         {
@@ -1639,6 +1660,10 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let pin_clock = opt_bool(args, "pin_clock")?;
             let sandbox = opt_bool(args, "sandbox")?.unwrap_or(false);
             let allow_dropped = opt_usize(args, "allow_dropped")?.unwrap_or(0);
+            let explore = crate::explore::Bounds {
+                states: opt_usize(args, "explore_states")?.unwrap_or(100),
+                depth: opt_usize(args, "explore_depth")?.unwrap_or(8),
+            };
             let count = opt_usize(args, "count")?.unwrap_or(200);
             let mut inputs = opt_path("inputs")?;
             // Read before the test capture below, which runs the test command and writes files.
@@ -1723,7 +1748,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                     sandbox,
                 };
                 let recorded = match profile {
-                    Profile::Host => harness::record_allowing_dropped(&opts, allow_dropped)?,
+                    Profile::Host => harness::record_exploring(&opts, allow_dropped, explore)?,
                     Profile::Android => harness::record_android(&opts, device.as_deref())?,
                 };
                 anyhow::Ok((helper, recorded))
@@ -1880,6 +1905,33 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 .unwrap_or_default();
             let verdict = harness::verdict(&rows, lang, &crate_dir);
             serde_json::json!({ "rows": rows, "verdict": verdict })
+        }
+        "explore" => {
+            let crate_dir = path("crate")?;
+            let class = opt_string(args, "class")?;
+            let resolve_from = opt_path("resolve_from")?;
+            let dot = opt_path("dot")?;
+            let graphs = crate::explore::explore_crate(&crate::explore::Options {
+                crate_dir: &crate_dir,
+                class: class.as_deref(),
+                bounds: crate::explore::Bounds {
+                    states: opt_usize(args, "states")?.unwrap_or(100),
+                    depth: opt_usize(args, "depth")?.unwrap_or(8),
+                },
+                resolve_from: resolve_from.as_deref(),
+                node_args: &strings("node_args")?,
+                sandbox: opt_bool(args, "sandbox")?.unwrap_or(false),
+            })?;
+            if let Some(dot) = &dot {
+                let text: String = graphs.iter().map(crate::explore::Graph::dot).collect();
+                std::fs::write(dot, text).with_context(|| format!("writing {}", dot.display()))?;
+            }
+            json!({
+                "schema": crate::state::schema("explore"),
+                "classes": graphs,
+                "summaries": graphs.iter().map(crate::explore::Graph::summary).collect::<Vec<_>>(),
+                "lines": graphs.iter().map(|g| crate::explore::summary_line(&g.summary())).collect::<Vec<_>>(),
+            })
         }
         "fuzz" => {
             let cases = positive_usize(args, "cases")?.unwrap_or(200);
@@ -3023,6 +3075,7 @@ mod tests {
                 "bridge",
                 "refresh",
                 "record",
+                "explore",
                 "build",
                 "diff",
                 "profile",

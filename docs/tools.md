@@ -78,6 +78,27 @@ Runs the original's code or commands.
 | `pin_clock` | boolean |  | TS/JS (napi) and Python: true pins the clock and random numbers while recording and diffing (`Date.now()`, `new Date()`, `Math.random`; `time.time`, `datetime.now`, `random`) to the values in pinned.json, and writes src/port/pinned.rs for the port to read them (`mod pinned;` in port.rs). Kept for later runs; false stops pinning. |
 | `sandbox` | boolean |  | Run the original with no network, its repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android. |
 | `allow_dropped` | integer |  | Let record leave out up to this many generated inputs it could not record (the original's result could not be encoded, or it ended the run). Default 0: record fails and keeps the old recording. gate then needs accept_dropped for the ones left out. |
+| `explore_states` | integer |  | TS/JS and Python classes: explore up to this many distinct states of each class (default 100; 0 explores nothing). Every method is called in every state reached, and each transition is recorded followed by the calls that tell the state it reaches from every other state, so a port that answers right but lands in the wrong state fails diff. The result's `explored` lists states, transitions and scenarios per class. |
+| `explore_depth` | integer |  | The longest call sequence state exploration follows (default 8). |
+
+## Explore a class's states
+
+Tool `explore` · CLI `rust-anything explore`
+
+Explore every state a class of the original reaches (TS/JS and Python), breadth first: from the constructor, call every method on small shared arguments in every state found. A state is the instance's own fields and what each call answers there. Returns each class's states (by the shortest call sequence that reaches them, with their fields), transitions, per-method coverage and which bound stopped the search, and the number of scenarios `record` adds for them. Reads `explore.json` in the crate for chosen arguments and bounds; leaves the recording as it was.
+
+Runs the original's code or commands.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `crate` | string | yes | Folder of the generated crate (holds rust-anything.json). |
+| `class` | string |  | Only this class. |
+| `states` | integer |  | Stop after this many distinct states of a class (default 100). |
+| `depth` | integer |  | The longest call sequence to follow (default 8). |
+| `dot` | string |  | Also write the state graph as Graphviz DOT to this file. |
+| `resolve_from` | string |  | Resolve npm packages the original imports from this folder's node_modules. |
+| `sandbox` | boolean |  | Run the original as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit. |
+| `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
 
 ## Build crate
 

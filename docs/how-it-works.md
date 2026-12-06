@@ -33,7 +33,8 @@ analyze --whole-app ──> app record ──> app front-door ──> per unit: 
 | 0. Profile | `rust-anything profile <repo> -- node bench.mjs` | Runs a real workload under the language's profiler (node, cProfile, `go test` pprof, JFR, a Ruby tracer): hot functions by inclusive time, their callers, and which loops to batch; flags code that is already compiled (numba, Cython, JAX), where Rust gains little, and time spent waiting (child processes, and in Python sleeps, sockets, locks, queues and thread joins), which porting does not shorten; it says how long the run was and warns when it is short, and a function under 5% of the run, or any function of a run under 100 ms, is not advised as "port it" |
 | 1. Plan | `rust-anything analyze <repo>` | Units, port order, risks with `file:line`, bridge per unit, dependency-to-crate fit, best first ports; `--whole-app` adds entry points and shape, every dependency (imported or declared) with its crate, pieces (units that import each other move together) and numbered decisions with a recommended answer |
 | 2. Bridge | `rust-anything bridge <repo> <unit>` | Crate with the bindings (`lib.rs`, plus the wrapper the source language loads) and stubs to port (`port.rs`); `--batch fn:param` adds a class that keeps many `param` values in Rust; `--as-json T` bridges a type parameter the app only fills with data as JSON values |
-| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS with napi, Python) sets `TZ=UTC` for the original and the port and fixes the clock and random numbers during record and diff (`Date.now()`, `new Date()`, `Math.random` in JS; `time.time()`, `time.time_ns()`, `datetime.now()`/`today()`, `datetime.utcnow()`, `date.today()` and `random` in Python), and `src/port/pinned.rs` gives the port the same ones (`pinned::now_ms()`, `pinned::now_secs()`, `pinned::random()` for `random.random()`, and `pinned::randbelow()`/`getrandbits()` for `randint`, `randrange`, `choice` and `shuffle`). For TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also keeps what each call did besides returning: the arguments after it (`args_after`, only when they changed) and what it wrote to standard output (`stdout`), marked `"post": true` ([What a call is compared on](#what-a-call-is-compared-on)) |
+| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS with napi, Python) sets `TZ=UTC` for the original and the port and fixes the clock and random numbers during record and diff (`Date.now()`, `new Date()`, `Math.random` in JS; `time.time()`, `time.time_ns()`, `datetime.now()`/`today()`, `datetime.utcnow()`, `date.today()` and `random` in Python), and `src/port/pinned.rs` gives the port the same ones (`pinned::now_ms()`, `pinned::now_secs()`, `pinned::random()` for `random.random()`, and `pinned::randbelow()`/`getrandbits()` for `randint`, `randrange`, `choice` and `shuffle`). For TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also keeps what each call did besides returning: the arguments after it (`args_after`, only when they changed) and what it wrote to standard output (`stdout`), marked `"post": true` ([What a call is compared on](#what-a-call-is-compared-on)); a TS/JS or Python class is explored: every method is called in every state the class reaches, and each transition is recorded followed by the calls that tell the state it reaches from every other state (`--explore-states`, `--explore-depth`; [Every state of a class](#every-state-of-a-class)) |
+| 3. Explore | `rust-anything explore <crate>` | Lists every state a TS/JS or Python class of the unit reaches, each by its shortest call sequence with its fields, the transitions and new states each method has, the states where every call throws and the pairs of states only their fields tell apart; `--dot` writes the state graph for Graphviz, `--json` all of it. Changes nothing: `record` records the same exploration |
 | 3. Build | `rust-anything build <crate>` | Builds the Rust side: `.node`, wasm package, Python extension or shared library |
 | 3. Diff | `rust-anything diff <crate>` | Replays the recorded cases against Rust, called the way the original's callers call it; lists mismatches, each with where it first differs (`return`, `throw` or `call N`, the JSON path such as `$.items[2].name`, the kind of difference, and for text the character with a little context), and the distinct differences with how many cases each covers under a short stable id, so 40 failing cases from one bug read as one line; a thrown error matches on its class, and on its message too for a unit recorded with `record --messages`; for TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also compares the arguments after the call and what it printed (the difference is located at `arguments after the call` or `stdout`); `--redact` prints all of it as shapes only (types, lengths and unsalted FNV-64 hashes, no values or arguments). That is not anonymisation: a hash of a short or guessable value (a small list, an id, a password) can be found by trying candidates, so read it before pasting it anywhere public |
 | 3. Fuzz | `rust-anything fuzz <crate>` | Fresh inputs from a new seed (`--seed`, `--cases`, `--time`) through the original and Rust, including recorded JSON and base64 JSON string arguments with random inner values; reports what the recording missed, and `--keep` adds those cases to it; `--generator <command>` takes each round's inputs from your own program instead ([Fuzz with your own inputs](#fuzz-with-your-own-inputs)) |
@@ -70,6 +71,63 @@ for (let i = 0; i < count; i++) {
 ```sh
 rust-anything fuzz rust/parse-rs --generator "node gen.mjs" --seed 42 --keep
 ```
+
+## Every state of a class
+
+A class is a state machine: what a method answers depends on the calls before it, and a port can
+answer each call right while keeping the wrong state. Random call sequences reach few of its
+states. So `record` explores each class of a TS/JS or Python unit the way a model checker explores
+a spec, with the original class as the spec. The idea comes from
+[everystate](https://github.com/mattzcarey/everystate), a TLA+ model checker in Rust: a breadth-first
+search over every reachable state, a fingerprint per state, the shortest trace to each, coverage per
+action, a DOT graph, and bounds in place of constants. It is rebuilt here on the recording drivers,
+with no dependency.
+
+- **Start and steps.** Each constructor argument list starts the search (the `class` lines of
+  `--inputs` first, then small generated ones, three at most). Every method is a step, called on
+  small shared arguments so that calls meet again: `"a"`, `"b"`, `"c"`; `0`, `1`, `2` (`0.0`, `1.0`,
+  `2.0` for a `number`); `false` and `true`; every literal of a union, four at most; `[]` and a
+  one-item list; an optional argument also left out. Six argument lists a method at most, the
+  `--inputs` ones first.
+- **A state** is the instance's own fields after the calls (JS: its own enumerable properties, Maps
+  and Sets with their order, not `#private` fields; Python: `vars()` and `__slots__`), with numbers
+  compared by value and object keys kept in their order, plus what every call answers from there. A
+  class whose fields cannot be read is told apart by the answers alone. Fields over 20,000
+  characters of JSON are compared by their SHA-256. A constructor that throws is one state.
+- **Breadth first**: every call from every state found, so each state is reached by its shortest
+  call sequence, and a call that ends in a state already seen is a transition to it, not followed
+  further.
+- **Bounds**: `--explore-states` (100 states a class), `--explore-depth` (8 calls) and 30,000 runs of
+  the original. The output names a bound that stopped the search; transitions past it reach a state
+  nobody looked at and are not checked.
+- **What is recorded**: every transition, followed by the calls that tell the state it reaches from
+  every other state found. For each pair of states the shortest such call sequence is found breadth
+  first over pairs, and each state gets a few that between them tell it from all the others (the
+  W-method of testing state machines). A run that is the start of another is left out, since the
+  longer one checks every answer of the shorter. At most 10,000 such runs a class, the transitions
+  found first checked first, and none above 2,000 states; the line says how many transitions were
+  checked.
+- **What is reported**: `record` prints a line per class, `recorded-from.json` keeps it, and `gate`
+  and the `report` card repeat it as a note (or say the class was recorded without it). `explore` prints the states and
+  the coverage, and the pairs of states only their fields tell apart: fields no call shows within the
+  bounds, which `ignore` can leave out.
+
+On a 27-line LRU cache in TypeScript (capacity 0, 1 or 2; keys `a`, `b`, `c`) the search finds 37
+states and 370 transitions, all checked by 1,143 runs. A port whose `get` does not mark the key as
+recently used passed all 356 cases recorded with `--count 5` when each transition was taken once,
+and fails 22 of the 1,163 recorded now (`tests/explore.rs` checks the same class in TypeScript and in
+Python).
+
+`explore.json` in the crate sets what the defaults cannot reach, per class:
+
+```json
+{ "Lru": { "ctor": [[2]], "calls": { "get": [["a"], ["b"]], "set": [["a", 1], ["c", 3]] },
+           "ignore": ["hits"], "states": 200, "depth": 6 } }
+```
+
+`ctor` and `calls` replace the generated argument lists, `ignore` leaves fields out of a state, and
+`states` and `depth` replace the bounds. A class or method the unit does not have, or an unknown
+key, is an error.
 
 ## What a call is compared on
 

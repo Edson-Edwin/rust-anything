@@ -31,7 +31,7 @@ Rust, and the traps that made recorded cases differ.
 [swift.md](languages/swift.md).
 
 Tools: the `rust-anything` CLI, or the same steps as MCP tools (`rust-anything mcp`): `go`,
-`profile`, `analyze`, `bridge`, `refresh`, `record`, `build`, `diff`, `bench`, `shadow`, `gate`,
+`profile`, `analyze`, `bridge`, `refresh`, `record`, `explore`, `build`, `diff`, `bench`, `shadow`, `gate`,
 `enable`, `disable`, `report`, `rules`, `fuzz`, `map`, `log`, `package`, `selftest` (checks that `diff` and `gate` refuse planted wrong ports; not part of a port), for a whole app `app_record`, `app_replay`, `app_front_door`, `app_wire`, `app_lift`, `app_drift`, for the obligation registry `obligations`, `obligations_check` and
 `obligations_fallbacks` (the first two only read; the third writes only with `write` or `inputs`;
 none waives, attests or binds: those are the user's decisions and have no tool, see "Rules" in
@@ -126,6 +126,13 @@ rust-anything record <crate>                   # the original's behavior on edge
   A string argument there that holds JSON or base64 JSON gets cases with its inner values changed
   (dates in other shapes, numbers, strings), and `fuzz` varies them further.
 - If the original has no tests, `record` is the characterization suite: keep `cases.jsonl`.
+- A class (TS/JS, Python) is explored: `record` calls every method in every state the class
+  reaches (up to `--explore-states`, default 100) and records each transition followed by the calls
+  that tell the state it reaches from every other state, so a port that answers right but keeps the
+  wrong state fails `diff`. Before porting a class, read its states with `rust-anything explore
+  <crate>` (each by its shortest call sequence, with its fields): the port must keep what tells them
+  apart. When the small default arguments cannot reach the states that matter, set them in
+  `explore.json` in the crate (`{"Class": {"ctor": [[..]], "calls": {"method": [[..]]}}}`).
 
 **A port keeps behavior, bugs included.** Port a known bug as it is, and fix it in its own change
 once the port's `gate` passes, with each case the fix changes listed in `known-diffs.jsonl` and its

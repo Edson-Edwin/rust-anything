@@ -600,10 +600,29 @@ def shown_args(c):
     return c["args"] + [c["kwargs"]] if c.get("kwargs") else c["args"]
 
 
+def fields_of(instance):
+    try:
+        fields = dict(vars(instance)) if hasattr(instance, "__dict__") else {}
+        for klass in type(instance).__mro__:
+            slots = getattr(klass, "__slots__", ())
+            for name in (slots,) if isinstance(slots, str) else slots:
+                if name not in fields and hasattr(instance, name):
+                    fields[name] = getattr(instance, name)
+        text = json.dumps(enc(fields), ensure_ascii=False)
+        if len(text) <= 20000:
+            return json.loads(text)
+        import hashlib
+        return {"$sha256": hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def run_case(mod, c, rename=None):
     if c.get("class"):
         cls = getattr(mod, c["class"])
         results = []
+        snapshot = c.get("snapshot")
+        state = {}
         try:
             instance = cls(*call_args(c["ctor"], cls))
             results.append({"ok": True})
@@ -612,7 +631,9 @@ def run_case(mod, c, rename=None):
         except BaseException as e:  # noqa: BLE001
             results.append({"error": error_text(e)})
             return {"results": results}
-        for call in c["calls"]:
+        for i, call in enumerate(c["calls"]):
+            if snapshot == i:
+                state["state"] = fields_of(instance)
             try:
                 method = getattr(instance, call["method"])
                 results.append({"ok": enc(method(*call_args(call["args"], method)))})
@@ -620,7 +641,9 @@ def run_case(mod, c, rename=None):
                 raise
             except BaseException as e:  # noqa: BLE001
                 results.append({"error": error_text(e)})
-        return {"results": results}
+        if snapshot == len(c["calls"]):
+            state["state"] = fields_of(instance)
+        return {"results": results, **state}
     kwargs = case_kwargs(c)
     args = before = buffer = None
     try:

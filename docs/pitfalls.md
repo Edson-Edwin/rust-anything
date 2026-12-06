@@ -291,6 +291,16 @@ the model's context. Tools whose answer grows with the repository have a summary
 `result` pages the kept complete result. A new tool whose answer grows with its input gets a summary
 view too; measure its answer on a large repository (REA's, or ESLint's) before calling it done.
 
+**A class port that kept the wrong state passed every transition.** State exploration first recorded each
+transition once (a state's shortest call sequence plus one call) and checked only that call's answer. An LRU port
+whose `get` did not mark the key as recently used answered every `get` right and evicted the wrong key later, and
+passed all 356 cases. Each transition is now followed by the calls that tell the state it reaches from the
+others; plant a port that differs only in state after a call and see `diff` fail.
+
+**A state fingerprint sorted object keys.** `fuzz::norm` sorts keys so that two runtimes' objects compare equal,
+and used for states it merged a Python LRU's `{a, b}` and `{b, a}` dicts, whose order decides what is evicted.
+States compare numbers by value and keep key order (`explore::exact`).
+
 ## Numbers and claims
 
 **Benchmarks taken while other builds ran were off by a wide margin.** Run `bench` on a quiet

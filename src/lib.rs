@@ -39,6 +39,7 @@ pub mod drift;
 pub mod effects;
 pub mod enable;
 pub mod error_paths;
+pub mod explore;
 pub mod from_tests;
 pub mod front_door;
 pub mod front_door_http;

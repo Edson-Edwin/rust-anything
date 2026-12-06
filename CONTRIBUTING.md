@@ -77,6 +77,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/mime.rs`: mail headers and parts decoded for recording, in windows-1252, Latin-1 and
     the common charsets, with an unknown label kept as its bytes.
   - `tests/fuzz.rs`: `fuzz` and `record --pin-clock`.
+  - `tests/explore.rs`: `record`'s state exploration of TS and Python classes, a port that keeps
+    the wrong state failing `diff`, and `explore`'s text, JSON and DOT output.
   - `tests/audit.rs`: the audit log (`rust/audit.jsonl`) that `enable`/`disable` append to, and
     what `log` and the MCP `log` tool read back from it.
   - `tests/sandbox.rs`: `record --sandbox` and `app record --sandbox` (no network, read-only
@@ -221,6 +223,14 @@ Translations are welcome and community-maintained. Say which language you are ta
 4. Goes at the **end** of the language line, in `README.md` and in every translation. The line
    always starts English, Türkçe, Українська; the order of the languages already listed does not
    change.
+
+## Ideas from other projects
+
+`.github/upstreams.json` lists the projects whose ideas rust-anything rebuilt, each with the commit
+that was read. Every Monday the `upstream` workflow compares each one with its latest commit and,
+when it has moved, opens an issue "Upstream changed: <repo>" listing the new commits
+(`sh scripts/upstream.sh` prints the same without opening anything). Bring over what applies, then
+set `commit` to the one the issue names. Add an entry when a change rebuilds another project's idea.
 
 ## Open the pull request
 

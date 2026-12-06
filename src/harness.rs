@@ -98,6 +98,10 @@ pub struct RecordOutcome {
     /// recording, and no loss, since the original cannot be called with them.
     #[serde(skip_serializing_if = "is_zero")]
     pub inapplicable: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub explored: Vec<crate::explore::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_skipped: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -368,7 +372,7 @@ pub(crate) fn generate_cases_salted(
 
 /// The module a case of `file` is imported from: `--module` when given, else the file in the
 /// original's repository.
-fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
+pub(crate) fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
     let path = match opts.module {
         Some(m) => m
             .canonical()
@@ -662,6 +666,14 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
 /// (`--allow-dropped N`); `RUST_ANYTHING_ALLOW_DROPPED` raises it. With 0 a recording that lost
 /// an input fails and the previous one is kept.
 pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<RecordOutcome> {
+    record_exploring(opts, allowed, crate::explore::Bounds::default())
+}
+
+pub fn record_exploring(
+    opts: &RecordOptions,
+    allowed: usize,
+    explore: crate::explore::Bounds,
+) -> Result<RecordOutcome> {
     check_count(opts)?;
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
@@ -680,6 +692,15 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         decoded,
     } = generate_cases(opts, &manifest)?;
     check_original(opts.module, &manifest)?;
+    let explored = crate::explore::run_original(opts, &manifest, explore, None)?;
+    let mut cases = cases;
+    for graph in &explored {
+        cases.extend(graph.scenarios());
+    }
+    let explored: Vec<crate::explore::Summary> = explored
+        .iter()
+        .map(crate::explore::Graph::summary)
+        .collect();
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let _ = std::fs::remove_file(&timed_out_path);
@@ -726,6 +747,7 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
             "generated": generated,
             "dropped": dropped.len(),
             "inapplicable": inapplicable.len(),
+            "explored": explored,
         });
         // What the original ran under, so a later `diff` on another version can say so.
         if let Some(runtime) = crate::recording::runtime_identity(manifest.language) {
@@ -740,6 +762,11 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
+    outcome.explore_skipped = (explore.states > 0
+        && !crate::explore::explorable(&manifest).is_empty())
+    .then(|| crate::explore::unsupported(manifest.language))
+    .flatten();
+    outcome.explored = explored;
     outcome.nested = nested;
     outcome.decoded = decoded;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
@@ -955,6 +982,8 @@ fn summarize(
         generated: 0,
         dropped: Vec::new(),
         inapplicable: 0,
+        explored: Vec::new(),
+        explore_skipped: None,
     })
 }
 
@@ -2991,7 +3020,7 @@ const DATES: &[&str] = &[
 ];
 
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
-fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
+pub(crate) fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
     match s {
         Shape::Str => value(&RType::Str, rng),
         Shape::Num => value(&RType::F64, rng),
@@ -4104,6 +4133,7 @@ const changedArgs = (before, args) => {
 "#;
 
 const RECORD_JS: &str = r#"
+import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
@@ -4134,8 +4164,18 @@ const callRecord = async (call) => {
   }
 }
 // A class scenario: construct, then call each method in turn; every step's result is recorded.
+const fieldsOf = (instance) => {
+  try {
+    const text = JSON.stringify(enc(instance))
+    return text.length <= 20000 ? JSON.parse(text) : { $sha256: createHash('sha256').update(text).digest('hex') }
+  }
+  catch {
+    return null
+  }
+}
 const runScenario = async (Class, c) => {
   const results = []
+  let state
   let instance
   try {
     instance = new Class(...c.ctor.map(dec))
@@ -4143,14 +4183,16 @@ const runScenario = async (Class, c) => {
   }
   catch (error) {
     results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
-    return results
+    return { results, state }
   }
-  for (const call of c.calls) {
+  for (const [i, call] of c.calls.entries()) {
+    if (c.snapshot === i) state = fieldsOf(instance)
     const step = await callRecord(() => instance[call.method](...call.args.map(dec)))
     if (step === undefined) return undefined
     results.push(step)
   }
-  return results
+  if (c.snapshot === c.calls.length) state = fieldsOf(instance)
+  return { results, state }
 }
 for (const [index, c] of inputs.entries()) {
   if (progress) appendFileSync(progress, `${index}\n`)
@@ -4166,9 +4208,9 @@ for (const [index, c] of inputs.entries()) {
       process.exit(2)
     }
     pinCase(index)
-    const results = await runScenario(Class, c)
-    if (results === undefined) continue
-    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results }))
+    const run = await runScenario(Class, c)
+    if (run === undefined) continue
+    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results: run.results, ...(run.state !== undefined ? { state: run.state } : {}) }))
     continue
   }
   const fn = mod[c.fn] ?? mod.default?.[c.fn]

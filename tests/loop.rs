@@ -1210,7 +1210,10 @@ fn classes_are_bridged_recorded_and_replayed() {
         sandbox: false,
     })
     .unwrap();
-    assert_eq!(recorded.cases, 300);
+    let explored: Vec<&str> = recorded.explored.iter().map(|s| s.class.as_str()).collect();
+    assert_eq!(explored, ["TextStats", "LruCache"]);
+    let scenarios: usize = recorded.explored.iter().map(|s| s.scenarios).sum();
+    assert_eq!(recorded.cases, 300 + scenarios);
     // A JS stand-in with an LRU bug: `get` does not refresh recency.
     std::fs::write(
         dir.join("index.cjs"),

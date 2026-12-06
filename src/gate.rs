@@ -1928,6 +1928,7 @@ fn recording_check(
         ));
     }
     notes.extend(verified.notes.iter().cloned());
+    notes.extend(crate::explore::gate_notes(crate_dir, manifest));
     let how = match (verified.generated, verified.dropped) {
         (Some(g), Some(d)) => format!("; record generated {g} and dropped {d}"),
         _ => "; this recording does not say how many cases record dropped".to_string(),

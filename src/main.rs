@@ -209,6 +209,17 @@ enum Cmd {
         /// the old recording; `gate` then needs `--accept-dropped N` for the ones that were left out.
         #[arg(long, value_name = "N")]
         allow_dropped: Option<usize>,
+        /// Explore the states of each class (TS/JS and Python), up to N distinct states a class:
+        /// from the constructor, every method is called in every state reached, each state by
+        /// the shortest call sequence that reaches it. A state is the instance's own fields and
+        /// what each call answers there. Every transition is recorded, followed by the calls that
+        /// tell the state it reaches from every other state, so a port that answers right but
+        /// lands in the wrong state fails `diff`. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
     },
     /// 3b. Build the crate's native module for its language (napi-rs `.node` or wasm-bindgen output
     /// for TS/JS, a PyO3 extension for Python, a shared library for the others) or, with
@@ -323,6 +334,41 @@ enum Cmd {
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
+        /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
+        #[arg(long = "node-arg", allow_hyphen_values = true)]
+        node_args: Vec<String>,
+    },
+    /// Explore every state a class of the original reaches (TS/JS and Python): from the
+    /// constructor, call every method on small shared arguments in every state found, breadth
+    /// first, and list each state by its shortest call sequence, with its fields and how many
+    /// transitions each method has. Reads `explore.json` in the crate for chosen arguments and
+    /// bounds; changes nothing (`record` records every transition, followed by the calls that
+    /// tell the state it reaches from the others).
+    Explore {
+        /// Crate folder made by `bridge`.
+        #[arg(default_value = ".", value_parser = absolute)]
+        crate_dir: PathBuf,
+        /// Only this class.
+        #[arg(long)]
+        class: Option<String>,
+        /// Stop after this many distinct states of a class.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        states: usize,
+        /// The longest call sequence to follow.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        depth: usize,
+        /// Also write the state graph as Graphviz DOT to this file.
+        #[arg(long, value_name = "FILE")]
+        dot: Option<PathBuf>,
+        /// Print the states, transitions and calls as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Resolve npm packages the original imports from this folder's `node_modules`.
+        #[arg(long)]
+        resolve_from: Option<PathBuf>,
+        /// Run the original as `record --sandbox` does.
+        #[arg(long)]
+        sandbox: bool,
         /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
         #[arg(long = "node-arg", allow_hyphen_values = true)]
         node_args: Vec<String>,
@@ -1522,6 +1568,8 @@ fn run() -> Result<ExitCode> {
             no_pin_clock,
             sandbox,
             allow_dropped,
+            explore_states,
+            explore_depth,
         } => {
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
@@ -1630,9 +1678,14 @@ fn run() -> Result<ExitCode> {
                     sandbox,
                 };
                 match profile {
-                    Profile::Host => {
-                        harness::record_allowing_dropped(&opts, allow_dropped.unwrap_or(0))
-                    }
+                    Profile::Host => harness::record_exploring(
+                        &opts,
+                        allow_dropped.unwrap_or(0),
+                        rust_anything::explore::Bounds {
+                            states: explore_states,
+                            depth: explore_depth,
+                        },
+                    ),
                     Profile::Android => harness::record_android(&opts, device.as_deref()),
                 }
             })();
@@ -1650,6 +1703,15 @@ fn run() -> Result<ExitCode> {
             );
             for (name, n) in &outcome.per_function {
                 say!("  {name}: {n}");
+            }
+            for explored in &outcome.explored {
+                say!(
+                    "Explored the states of {}",
+                    rust_anything::explore::summary_line(explored)
+                );
+            }
+            if let Some(why) = &outcome.explore_skipped {
+                say!("Not explored: {why}");
             }
             if let Some(warning) = outcome.mostly_threw() {
                 say!("Warning: {warning}.");
@@ -2019,6 +2081,51 @@ fn run() -> Result<ExitCode> {
             }
             if f.failed > 0 {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::Explore {
+            crate_dir,
+            class,
+            states,
+            depth,
+            dot,
+            json,
+            resolve_from,
+            sandbox,
+            node_args,
+        } => {
+            let graphs = rust_anything::explore::explore_crate(&rust_anything::explore::Options {
+                crate_dir: &crate_dir,
+                class: class.as_deref(),
+                bounds: rust_anything::explore::Bounds { states, depth },
+                resolve_from: resolve_from.as_deref(),
+                node_args: &node_args,
+                sandbox,
+            })?;
+            if let Some(path) = &dot {
+                let text: String = graphs
+                    .iter()
+                    .map(rust_anything::explore::Graph::dot)
+                    .collect();
+                std::fs::write(path, text)
+                    .with_context(|| format!("writing {}", path.display()))?;
+            }
+            if json {
+                say!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": rust_anything::state::schema("explore"),
+                        "classes": graphs,
+                        "summaries": graphs.iter().map(rust_anything::explore::Graph::summary).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                for graph in &graphs {
+                    say!("{}", graph.report().trim_end());
+                }
+                if let Some(path) = &dot {
+                    say!("Wrote the state graph to {}", path.display());
+                }
             }
         }
         Cmd::Bench {

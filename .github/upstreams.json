@@ -1,0 +1,7 @@
+[
+  {
+    "repo": "mattzcarey/everystate",
+    "commit": "3217e0c9e1c12f4d2deca636c65895d94414af91",
+    "ported": "the state exploration in `record` and `explore` (`src/explore.rs`, #1228)"
+  }
+]
