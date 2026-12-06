@@ -35,7 +35,10 @@ Tools: the `rust-anything` CLI, or the same steps as MCP tools (`rust-anything m
 `enable`, `disable`, `report`, `rules`, `fuzz`, `map`, `log`, `package`, `selftest` (checks that `diff` and `gate` refuse planted wrong ports; not part of a port), for a whole app `app_record`, `app_replay`, `app_front_door`, `app_wire`, `app_lift`, `app_drift`, for the obligation registry `obligations`, `obligations_check` and
 `obligations_fallbacks` (the first two only read; the third writes only with `write` or `inputs`;
 none waives, attests or binds: those are the user's decisions and have no tool, see "Rules" in
-[whole-app.md](whole-app.md)), and for a new app `new` and `spec_check`.
+[whole-app.md](whole-app.md)), and for a new app `new` and `spec_check`. `analyze`, `obligations`
+and `obligations_check` answer with a summary and `delivery` facts when the whole answer is over
+the delivery budget (32,768 bytes); `result` reads the rest of such an answer by JSON pointer,
+`match` and pages, and `detail: "complete"` asks for all of it at once.
 If the MCP tools are not available, use the CLI; if `rust-anything` is not installed, ask the user
 to install it (`cargo install rust-anything`) and run
 `rust-anything setup`, then restart the agent. When a step fails because a runtime, the agent

@@ -15,12 +15,13 @@ Read-only.
 | `root` | string | yes | Repository root. |
 | `lang` | string |  | Source language; detected from the repository when omitted. |
 | `whole_app` | boolean |  | Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer for the grilling round. |
+| `detail` | string |  | How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size. |
 
 ## Scaffold unit crate
 
 Tool `bridge` · CLI `rust-anything bridge`
 
-Scaffold a Rust crate with stubs to port in src/port.rs. Generates napi-rs or wasm-bindgen bindings for TS/JS (with UTF-16 helpers for string offsets), PyO3 for Python, the C ABI for C, cgo for Go, a magnus extension for Ruby, JNI for Java and Kotlin, and a JSON dispatcher with wrappers for PHP, C#, PowerShell, and Swift. Never overwrites an existing folder. Read the repository's port rules (`rules`) before writing the port.
+Scaffold a Rust crate with stubs to port in src/port.rs. Generates napi-rs or wasm-bindgen bindings for TS/JS (with UTF-16 helpers for string offsets), PyO3 for Python, the C ABI for C, cgo for Go, a magnus extension for Ruby, JNI for Java and Kotlin, and a JSON dispatcher with wrappers for PHP, C#, PowerShell, and Swift. Never overwrites an existing folder. `kept` lists the exports that stay in the original, each with its file, line and reason: tell the user which stayed and why. Read the repository's port rules (`rules`) before writing the port.
 
 Runs rustfmt and gofmt on the generated code.
 
@@ -120,7 +121,7 @@ Runs the built port against recorded cases.
 
 Tool `profile` · CLI `rust-anything profile`
 
-Run a real workload (a command: node or python3 script, `go test -bench`, java, ruby) under the language's profiler and rank the repository's hot functions by inclusive time, with their callers, call counts and advice: what to port together, and which loops to batch (`bridge` with `batch`). Profile before porting: leaf functions called one at a time are slower in Rust.
+Run a real workload (a command: node or python3 script, `go test -bench`, java, ruby) under the language's profiler and rank the repository's hot functions by inclusive time, with their callers, call counts and advice: what to port together, and which loops to batch (`bridge` with `batch`). Compiled JavaScript whose script names a source map (`//# sourceMappingURL=`, tsc's `sourceMap`) is reported at the TypeScript source and line the map gives; `source_maps` lists each such script with its sources, why one could not be used, and sources edited since the build. Profile before porting: leaf functions called one at a time are slower in Rust.
 
 Runs the original's code or commands.
 
@@ -409,6 +410,22 @@ Runs the original's code or commands.
 | `skip_gate` | boolean |  | Do not run gate on the unit first. |
 | `check` | boolean |  | Build and replay (default true). |
 
+## Read a kept result
+
+Tool `result` · CLI `rust-anything result`
+
+Read a part of a complete result that was too large to give whole. A tool whose answer is over the delivery budget (`analyze`, `obligations`, `obligations_check`) gives its summary view and `delivery.result_id`; this tool reads the complete result it kept (for 7 days, in the user cache): `pointer` selects a part by JSON pointer (every item of a summary list has its own `at`), `match` keeps the items of a list whose fields have the given values, `offset` and `limit` page the list (`next_offset` is null on the last page). A list gives the items that fit the budget, each with its `at`; an object too large to give gives the outline of its keys. Read-only.
+
+Read-only.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | string | yes | The 64 hexadecimal digits of `delivery.result_id`. |
+| `pointer` | string |  | JSON pointer (RFC 6901) into the result, such as `/units/12` or `/obligations`; empty or omitted for the whole result. |
+| `match` | object |  | Keep the items of the selected list whose fields equal these values, such as `{"family": "flag"}`. |
+| `offset` | integer |  | The first item of the list to give (after `match`); the previous answer's `next_offset`. |
+| `limit` | integer |  | At most this many items, fewer when the budget is reached first. |
+
 ## List what the original offers
 
 Tool `obligations` · CLI `rust-anything obligations`
@@ -422,6 +439,7 @@ Read-only.
 | `repo` | string | yes | Repository root. |
 | `lang` | string |  | Source language; detected from the repository when omitted. |
 | `evidence` | boolean |  | Return the evidence (rust-anything/evidence@1) instead of the ledger. |
+| `detail` | string |  | How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size. |
 
 ## Check what blocks the lift
 
@@ -434,6 +452,7 @@ Read-only.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `repo` | string | yes | Repository root. |
+| `detail` | string |  | How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size. |
 
 ## Sort the front door's fallbacks
 

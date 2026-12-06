@@ -1152,6 +1152,9 @@ pub struct Outcome {
     pub language: crate::lang::Lang,
     pub files: Vec<String>,
     pub exports: Vec<String>,
+    /// The exports that stay in the original, each with where it is and why, as facts a caller
+    /// can read without parsing `notes` (which say the same in sentences).
+    pub kept: Vec<JsOnly>,
     pub notes: Vec<String>,
 }
 
@@ -2726,6 +2729,7 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
             .map(|f| f.name.clone())
             .chain(classes.iter().map(|c| format!("class {}", c.name)))
             .collect(),
+        kept: js_only,
         notes,
     })
 }
@@ -2954,6 +2958,7 @@ fn bridge_ffi(
         language: manifest.language,
         files: files.into_iter().map(|(p, _)| p).collect(),
         exports: manifest.exports.iter().map(|f| f.name.clone()).collect(),
+        kept: kept.to_vec(),
         notes,
     })
 }
@@ -3058,6 +3063,7 @@ fn bridge_c(
         language: manifest.language,
         files: files.into_iter().map(|(p, _)| p).collect(),
         exports: manifest.exports.iter().map(|f| f.name.clone()).collect(),
+        kept: kept.to_vec(),
         notes,
     })
 }
@@ -3699,6 +3705,65 @@ mod tests {
             outcome.exports.iter().any(|e| e == "identity"),
             "{:?}",
             outcome.exports
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_outcome_lists_each_kept_export_with_its_place_and_reason() {
+        let dir = crate::app::temp_dir("bridge-kept-outcome").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/calc.ts"),
+            "export function add(a: number, b: number): number { return a + b; }\n\
+             export function apply(f: (x: number) => number, x: number): number { return f(x); }\n\
+             export function twice(x: number): number { return x * 2; }\n",
+        )
+        .unwrap();
+        let outcome = bridge(&Options {
+            root: &dir,
+            unit: "src/calc.ts",
+            kind: Some(Kind::Napi),
+            out: Some(dir.join("rust/calc-rs")),
+            name: None,
+            force: false,
+            lang: None,
+            keep: vec!["twice: callers compare it by identity".into()],
+            batch: vec![],
+            allocator: Allocator::default(),
+            as_json: vec![],
+        })
+        .unwrap();
+        assert_eq!(outcome.exports, ["add"]);
+        let kept: Vec<(&str, &str, u32)> = outcome
+            .kept
+            .iter()
+            .map(|k| (k.name.as_str(), k.file.as_str(), k.line))
+            .collect();
+        assert_eq!(
+            kept,
+            [("apply", "src/calc.ts", 2), ("twice", "src/calc.ts", 3)]
+        );
+        assert!(
+            outcome.kept[0].reason.contains("function"),
+            "{:?}",
+            outcome.kept[0]
+        );
+        assert_eq!(outcome.kept[1].reason, "callers compare it by identity");
+        // The JSON the MCP `bridge` tool answers with carries the same facts, and the notes still
+        // say it in sentences.
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(json["kept"][0]["name"], "apply");
+        assert_eq!(json["kept"][1]["line"], 3);
+        assert!(
+            outcome.notes.iter().any(|n| n.contains("apply")),
+            "{:?}",
+            outcome.notes
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

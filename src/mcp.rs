@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::{analyze, app, bridge, front_door, gate, harness, lift, obligations, shadow};
+use crate::{analyze, app, bridge, delivery, front_door, gate, harness, lift, obligations, shadow};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION, "2025-03-26", "2024-11-05"];
@@ -297,8 +297,14 @@ fn tool_result(name: &str, mut value: Value) -> Value {
         );
         object.insert("ok".into(), json!(!failed));
     }
+    // A tool held to the delivery budget sends the text the budget measured: compact JSON.
+    let text = if delivery::has_summary(name) || name == "result" {
+        serde_json::to_string(&value)
+    } else {
+        serde_json::to_string_pretty(&value)
+    };
     json!({
-        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+        "content": [{ "type": "text", "text": text.unwrap_or_default() }],
         "structuredContent": value,
         "isError": failed == Some(true),
     })
@@ -738,6 +744,16 @@ const FAILURES: &[FailureKind] = &[
     },
     // Last: "no folder" and "No such file or directory" are what is left when nothing more
     // specific recognised the message, so this entry goes after all of them (issue #1470).
+    // A kept result that expired, was removed or changed: the tool that gave it runs again.
+    FailureKind {
+        code: "result_not_kept",
+        retryable: false,
+        matches: |t| t.starts_with("no kept result") || t.starts_with("the kept result"),
+        next: Some(
+            "Run the tool that gave the result id again, or call it with `detail: \"complete\"` for everything at once.",
+        ),
+        next_for_repo: None,
+    },
     FailureKind {
         code: "not_found",
         retryable: false,
@@ -897,6 +913,8 @@ const TOOL_META: &[ToolMeta] = &[
         [false, false, false, true],
     ),
     meta("app_wire", "Wire unit into app", [false, false, true, true]),
+    // Reads the kept result (and renews its age in the user cache); never the user's files.
+    meta("result", "Read a kept result", [true, false, true, false]),
     meta(
         "obligations",
         "List what the original offers",
@@ -960,11 +978,12 @@ fn tool_schemas() -> Value {
                 "root": { "type": "string", "description": "Repository root." },
                 "lang": { "type": "string", "enum": ["ts", "python", "c", "go", "ruby", "java", "kotlin", "php", "csharp", "powershell", "swift"], "description": "Source language; detected from the repository when omitted." },
                 "whole_app": { "type": "boolean", "description": "Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer for the grilling round." },
+                "detail": { "type": "string", "enum": ["auto", "summary", "complete"], "description": "How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size." },
             }, "required": ["root"] },
         },
         {
             "name": "bridge",
-            "description": "Scaffold a Rust crate with stubs to port in src/port.rs. Generates napi-rs or wasm-bindgen bindings for TS/JS (with UTF-16 helpers for string offsets), PyO3 for Python, the C ABI for C, cgo for Go, a magnus extension for Ruby, JNI for Java and Kotlin, and a JSON dispatcher with wrappers for PHP, C#, PowerShell, and Swift. Never overwrites an existing folder. Read the repository's port rules (`rules`) before writing the port.",
+            "description": "Scaffold a Rust crate with stubs to port in src/port.rs. Generates napi-rs or wasm-bindgen bindings for TS/JS (with UTF-16 helpers for string offsets), PyO3 for Python, the C ABI for C, cgo for Go, a magnus extension for Ruby, JNI for Java and Kotlin, and a JSON dispatcher with wrappers for PHP, C#, PowerShell, and Swift. Never overwrites an existing folder. `kept` lists the exports that stay in the original, each with its file, line and reason: tell the user which stayed and why. Read the repository's port rules (`rules`) before writing the port.",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "unit": { "type": "string", "description": "Unit id from analyze, or a source file inside a unit to bridge on its own." },
@@ -1039,7 +1058,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "profile",
-            "description": "Run a real workload (a command: node or python3 script, `go test -bench`, java, ruby) under the language's profiler and rank the repository's hot functions by inclusive time, with their callers, call counts and advice: what to port together, and which loops to batch (`bridge` with `batch`). Profile before porting: leaf functions called one at a time are slower in Rust.",
+            "description": "Run a real workload (a command: node or python3 script, `go test -bench`, java, ruby) under the language's profiler and rank the repository's hot functions by inclusive time, with their callers, call counts and advice: what to port together, and which loops to batch (`bridge` with `batch`). Compiled JavaScript whose script names a source map (`//# sourceMappingURL=`, tsc's `sourceMap`) is reported at the TypeScript source and line the map gives; `source_maps` lists each such script with its sources, why one could not be used, and sources edited since the build. Profile before porting: leaf functions called one at a time are slower in Rust.",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "command": { "type": "array", "items": { "type": "string" }, "description": "The workload, run in root: [\"node\", \"bench.mjs\"]." },
@@ -1240,12 +1259,24 @@ fn tool_schemas() -> Value {
             }, "required": ["repo", "unit"] },
         },
         {
+            "name": "result",
+            "description": "Read a part of a complete result that was too large to give whole. A tool whose answer is over the delivery budget (`analyze`, `obligations`, `obligations_check`) gives its summary view and `delivery.result_id`; this tool reads the complete result it kept (for 7 days, in the user cache): `pointer` selects a part by JSON pointer (every item of a summary list has its own `at`), `match` keeps the items of a list whose fields have the given values, `offset` and `limit` page the list (`next_offset` is null on the last page). A list gives the items that fit the budget, each with its `at`; an object too large to give gives the outline of its keys. Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "id": { "type": "string", "description": "The 64 hexadecimal digits of `delivery.result_id`." },
+                "pointer": { "type": "string", "description": "JSON pointer (RFC 6901) into the result, such as `/units/12` or `/obligations`; empty or omitted for the whole result." },
+                "match": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null"] }, "description": "Keep the items of the selected list whose fields equal these values, such as `{\"family\": \"flag\"}`." },
+                "offset": { "type": "integer", "minimum": 0, "description": "The first item of the list to give (after `match`); the previous answer's `next_offset`." },
+                "limit": { "type": "integer", "minimum": 1, "description": "At most this many items, fewer when the budget is reached first." },
+            }, "required": ["id"] },
+        },
+        {
             "name": "obligations",
             "description": "List what the original offers, read from its source: exports, commands, flags, routes, environment variables and the places where it fails on purpose (schema rust-anything/obligations@1); with `evidence`, the recorded cases linked to each obligation and the ones no case exercises, each with a candidate input (rust-anything/evidence@1). Read-only: nothing is written and nothing runs. Do not conclude that the original is listed in full: only exports can be `complete`; commands, flags, routes and environment variables are what the detectors recognised, and only a person can attest them. Do not conclude that a listed obligation is ported, or that one with a case is right: the list says what to exercise, not that it was. Waiving, attesting and binding cases to an obligation by hand (rust/obligations-bindings.toml) are decisions for the user, never yours.",
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string", "description": "Repository root." },
                 "lang": { "type": "string", "enum": ["ts", "python", "c", "go", "ruby", "java", "kotlin", "php", "csharp", "powershell", "swift"], "description": "Source language; detected from the repository when omitted." },
                 "evidence": { "type": "boolean", "description": "Return the evidence (rust-anything/evidence@1) instead of the ledger." },
+                "detail": { "type": "string", "enum": ["auto", "summary", "complete"], "description": "How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size." },
             }, "required": ["repo"] },
         },
         {
@@ -1253,6 +1284,7 @@ fn tool_schemas() -> Value {
             "description": "Say what blocks app_lift in a repository: obligations no recorded case exercises, families that are not complete and that nobody attested, expected-output files with a `...` line, and fallbacks no case or registry entry explains. Returns the standing (rust-anything/standing@1) plus `clear`, `lift_blockers` (one sentence per group, with the command that unblocks it) and `closed_by_binding`: the obligations a person closed by hand in rust/obligations-bindings.toml, with no ADR and whatever case they named (report them next to `waived` and `attested`). An open registry is the normal answer, not an error; a decisions or bindings file that cannot be read is an error, and so is a folder with no source of a supported language, nothing listed and nothing recorded (no case, no stored fallback and no bindings file). Read-only. `clear: true` means no listed blocker is left, not that the original was listed in full (an attestation is a person's word) nor that the port is right. Waiving an obligation, attesting a family and binding cases to an obligation by hand are decisions for a person, so there is no tool for them: ask the user, and never run `rust-anything obligations waive` or `attest`, or write a binding, on your own to make this clear.",
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string", "description": "Repository root." },
+                "detail": { "type": "string", "enum": ["auto", "summary", "complete"], "description": "How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size." },
             }, "required": ["repo"] },
         },
         {
@@ -1421,6 +1453,11 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// `detail`: how much of a result with a summary view to give; `auto` when absent.
+fn detail_arg(args: &Value) -> Result<delivery::Detail> {
+    opt_string(args, "detail")?.map_or(Ok(delivery::Detail::Auto), |d| delivery::Detail::parse(&d))
+}
+
 fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>> {
     match opt_u64(args, key)? {
         None => Ok(None),
@@ -1550,11 +1587,17 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let root = crate::rules::repo_of(&path("root")?);
             let lang = lang_arg(args)?;
             let whole_app = opt_bool(args, "whole_app")?.unwrap_or(false);
+            let detail = detail_arg(args)?;
             let mut report = analyze::analyze_opts(&root, lang)?;
             if whole_app {
                 report.whole_app = Some(crate::whole_app::whole_app(&root, &report));
             }
-            serde_json::to_value(report)?
+            delivery::deliver(
+                name,
+                serde_json::to_value(report)?,
+                detail,
+                &delivery::Budget::from_env(),
+            )
         }
         "bridge" => {
             let kind = kind_arg(args)?;
@@ -1801,7 +1844,10 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                     crate::recording::verify(
                         &crate_dir,
                         &m,
-                        crate::recording::VerifyOptions::default(),
+                        crate::recording::VerifyOptions {
+                            runtime: true,
+                            ..Default::default()
+                        },
                     )
                 })
                 .unwrap_or_default();
@@ -2116,16 +2162,49 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let repo = path("repo")?;
             let lang = lang_arg(args)?;
             let with_evidence = opt_bool(args, "evidence")?.unwrap_or(false);
+            let detail = detail_arg(args)?;
             let ledger = obligations::ledger(&repo, lang)?;
-            if with_evidence {
+            let complete = if with_evidence {
                 serde_json::to_value(obligations::evidence::evidence(&repo, &ledger)?)?
             } else {
                 serde_json::to_value(ledger)?
-            }
+            };
+            delivery::deliver(name, complete, detail, &delivery::Budget::from_env())
         }
         "obligations_check" => {
             let repo = path("repo")?;
-            check_standing(&repo, &crate::app::cli_path(&repo))?
+            let detail = detail_arg(args)?;
+            let complete = check_standing(&repo, &crate::app::cli_path(&repo))?;
+            delivery::deliver(name, complete, detail, &delivery::Budget::from_env())
+        }
+        "result" => {
+            let matches = match args.get("match") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Object(fields)) => fields
+                    .iter()
+                    .map(|(key, value)| {
+                        anyhow::ensure!(
+                            !value.is_object() && !value.is_array(),
+                            "`match` must map each field to a string, a number, a boolean or null, \
+                             not {value} for `{key}`"
+                        );
+                        Ok((key.clone(), value.clone()))
+                    })
+                    .collect::<Result<_>>()?,
+                Some(other) => {
+                    anyhow::bail!("`match` must be an object of field values, not {other}")
+                }
+            };
+            let limit = opt_usize(args, "limit")?;
+            anyhow::ensure!(limit != Some(0), "`limit` must be at least 1, not 0");
+            let select = delivery::Select {
+                id: req_string(args, "id")?,
+                pointer: opt_string(args, "pointer")?.unwrap_or_default(),
+                matches,
+                offset: opt_usize(args, "offset")?.unwrap_or(0),
+                limit,
+            };
+            delivery::select(&select, &delivery::Budget::from_env())?
         }
         "obligations_fallbacks" => {
             let repo = path("repo")?;
@@ -2964,6 +3043,7 @@ mod tests {
                 "app_replay",
                 "app_front_door",
                 "app_wire",
+                "result",
                 "obligations",
                 "obligations_check",
                 "obligations_fallbacks",

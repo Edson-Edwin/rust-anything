@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
+  when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
+  what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the
+  `result_id` and `next`, the call that reads the rest. The complete result is kept in the user
+  cache for 7 days, and the new `result` tool and `rust-anything result <id>` read any part of it
+  (`pointer`, `match`, `offset`, `limit`). `detail: "complete"` (CLI `--detail complete`, the CLI's
+  default) gives everything at once; `RUST_ANYTHING_RESULT_BUDGET_BYTES` sets the budget, `0` turns
+  it off. Before, on REA's repository (310 units, 25,148 obligations) they answered with 792,878,
+  7,556,188 and 7,379,362 bytes, which an agent's client moves out of the model's context; now with
+  23,431, 27,038 and 29,123.
+- `profile` reports compiled JavaScript at the source its source map names: a `tsc` build run as
+  `node dist/main.js` shows `scoreAll` at `src/score.ts:11`, in unit `src/score.ts`, with "port
+  it". A source in the map's `ignoreList` counts as a library; a map that cannot be used (missing,
+  on the network, an index map) leaves the frame at the compiled file, and `source_maps` in the
+  JSON says why; a source edited since the build is named, since the lines shown are those that
+  ran. Before, the time sat in `dist/`, outside every unit, and nothing was "port it".
+- `go` on a workload that runs compiled JavaScript says why it captured no calls (they are captured
+  in the TypeScript source, which the workload never loads) and how to capture them, and when Node
+  cannot load the source as a module it suggests `record --module` with the compiled script.
+  Before, it went on with generated cases only and said nothing.
+- A stale recording names its files: "src/a.ts changed since it was recorded (changed: util.ts
+  (imported); added: src/c.ts; removed: src/b.ts)". `recorded-from.json` keeps the SHA-256 of each
+  file next to the fingerprint, and a change the 64-bit fingerprint misses is still stale.
+  Recordings made before keep working, judged by their fingerprint. Before, it said only that the
+  unit changed.
+- `doctor` grades a runtime that runs but prints no version it can read as `unknown`, quoting what
+  it printed; for `cargo`, which is required, the report fails with `rustup update stable` as the
+  fix. Before, it was `ok`, past the minimum-version check it could not make.
+- `doctor` reads Java's version from the JVM's own banner when `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` is set. Before, it read the first number of the JVM's
+  "Picked up JAVA_TOOL_OPTIONS: ..." line, so behind a proxy (`-Dhttps.proxyHost=127.0.0.1`) every
+  Java was version 127 and passed the minimum of 17.
+- `record` saves the runtime it ran the original under (`node` and its version, `python3`, `java`,
+  the C compiler, ...) in `recorded-from.json`, and `diff` and `gate` add a note when they run under
+  another one: "the recording was made under `node` (v22.11.0) and this run uses `node` (v24.1.0):
+  a mismatch may come from the runtime rather than the port". It is a note, not a failure.
+- The MCP `bridge` answer lists the exports kept in the original as `kept`, each with its file,
+  line and reason. Before, the reasons were only in `notes`, as sentences.
+- `docs/research/rea-comparison.md` compares rust-anything with REA area by area, lists what was
+  taken from it and why, and ranks thirteen follow-ups with the REA files they come from.
+
 ## 5.2.0 (2026-12-06)
 
 - `app replay` and `app drift` on a folder that was never recorded name it and the command a

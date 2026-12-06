@@ -12,7 +12,7 @@ use crate::harness::{BenchRow, CASES, DiffOutcome};
 
 const WORK_DIR: &str = ".rust-anything";
 
-fn python() -> &'static str {
+pub(crate) fn python() -> &'static str {
     if Command::new("python3")
         .arg("--version")
         .output()
