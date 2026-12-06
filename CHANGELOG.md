@@ -936,7 +936,7 @@
 - A Python bridge raises a port's `Err("KeyError: 5")` with the key the text is the repr of
   (`5`, `(1, 'a')`, `None`, `b'x'`), and `Err("KeyError: ")` as a bare `KeyError()`, so `args`
   and the message are the original's. Before, only a str key's repr was read back, and any other
-  key was quoted again (`'5'`).
+  key was quoted again (`'5'`) (#1861).
 
 ## 5.1.1 (2026-12-02)
 
