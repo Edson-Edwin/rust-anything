@@ -4,7 +4,17 @@
 
 - A Python bridge raises a port's `Err("KeyError: 'D'")` as `KeyError('D')`, so its message is
   `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
-  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`.
+  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
+  (#1859).
+- `bridge` on C keeps an export that prints through a non-`static` helper of the same file in C
+  (``prints through helper `<name>` ``), as it already did for `static` helpers (#1727).
+- `record`, `diff`, `fuzz`, `bench`, `report` and `gate` now refuse `--node-arg` on non-TS/JS
+  crates before running, and `record`, `fuzz`, `bench` and `report` refuse `--resolve-from` the
+  same way, matching `--module` (#1661).
+- `analyze` on a mixed folder counts only the files of another language that that language's own
+  discovery finds, so it no longer points to `--lang` for Go files under a `_` folder, C# files
+  under `obj/` or Kotlin files under `build/`. Before, it counted every file with the extension,
+  and `--lang` then found no source (#1771).
 - The Port and Diff pages, the FAQ and the skill say that in a Swift crate a panic is a trap and
   matches a recorded trap, and only a trap. Before, they said a Rust panic never matches a
   recorded error, which is not what Swift crates do (#1655).

@@ -1452,19 +1452,148 @@ fn module_is_refused_for_a_python_crate() {
         String::from_utf8_lossy(&bridged.stderr)
     );
     let crate_dir = root.join("rust/words-rs");
+    let missing_dir = root.join("no-such-folder");
+    let missing = missing_dir.to_string_lossy().into_owned();
 
-    for args in [
-        vec!["record", "--count", "2", "--module", "built.js"],
-        vec!["diff", "--module", "built.js"],
+    for (args, flag) in [
+        (
+            vec!["record", "--count", "2", "--module", "built.js"],
+            "--module",
+        ),
+        (vec!["diff", "--module", "built.js"], "--module"),
+        (
+            vec!["record", "--count", "2", "--node-arg=--x"],
+            "--node-arg",
+        ),
+        (
+            vec!["record", "--count", "2", "--resolve-from", "."],
+            "--resolve-from",
+        ),
+        (
+            vec![
+                "record",
+                "--count",
+                "2",
+                "--node-arg=--no-such-node-flag",
+                "--resolve-from",
+                &missing,
+            ],
+            "--node-arg",
+        ),
+        (vec!["diff", "--node-arg=--x"], "--node-arg"),
+        (vec!["fuzz", "--node-arg=--x"], "--node-arg"),
+        (vec!["fuzz", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["bench", "--node-arg=--x"], "--node-arg"),
+        (vec!["bench", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["report", "--node-arg=--x"], "--node-arg"),
+        (vec!["report", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["gate", "--node-arg=--x"], "--node-arg"),
     ] {
         let mut cmd = common::cli();
         cmd.arg(args[0]).arg(&crate_dir).args(&args[1..]);
         let out = cmd.current_dir(&root).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(!out.status.success(), "{stderr}");
-        assert!(stderr.contains("--module is for TS/JS crates"), "{stderr}");
-        assert!(stderr.contains("Python"), "{stderr}");
+        assert!(!out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{flag} is for TS/JS crates")),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Python"), "{args:?}: {stderr}");
     }
+    // `--from-tests` is refused before the test command runs.
+    let marker = root.join("ran");
+    let marker_arg = marker.to_string_lossy().into_owned();
+    let from_tests = common::cli()
+        .arg("record")
+        .arg(&crate_dir)
+        .args([
+            "--from-tests",
+            "--node-arg=--x",
+            "--",
+            "python3",
+            "-c",
+            "import sys; open(sys.argv[1], 'w').close()",
+            &marker_arg,
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&from_tests.stderr);
+    assert!(!from_tests.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--node-arg is for TS/JS crates"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the test command ran before the refusal");
+
+    // Library entry points refuse `--node-arg` before reading cases or running the original.
+    let node_args = vec!["--x".to_string()];
+    let err = rust_anything::fuzz::held_out(&rust_anything::fuzz::HeldOutOptions {
+        crate_dir: &crate_dir,
+        cases: 2,
+        seed: Some(1),
+        node_args: &node_args,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--node-arg is for TS/JS crates"),
+        "{err:#}"
+    );
+    let err = rust_anything::harness::diff_full_with_counts(&rust_anything::harness::DiffOptions {
+        crate_dir: &crate_dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &node_args,
+        float_tolerance: None,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--node-arg is for TS/JS crates"),
+        "{err:#}"
+    );
+
+    // A lifted non-TS/JS crate still refuses `gate --node-arg` before running Cargo.
+    let app_dir = root.join("rust/app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        app_dir.join("rust-anything.json"),
+        serde_json::json!({
+            "schema": "rust-anything/front-door@1",
+            "name": "words-app",
+            "commands": [],
+            "lifted": true,
+            "units": [{
+                "name": "words",
+                "crate": "words-rs",
+                "path": "../words-rs",
+                "switch": "WORDS"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = rust_anything::front_door::State::load(&root).unwrap();
+    assert!(
+        state.lifted && state.units.iter().any(|u| u.crate_name == "words-rs"),
+        "{state:?}"
+    );
+    let lifted_gate = common::cli()
+        .args(["gate", "--node-arg=--x"])
+        .arg(&crate_dir)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&lifted_gate.stderr);
+    assert!(!lifted_gate.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--node-arg is for TS/JS crates"),
+        "{stderr}"
+    );
+    assert!(
+        !crate_dir.join(".rust-anything/last-gate.json").exists(),
+        "lifted gate ran before refusing --node-arg"
+    );
+
     // Nothing ran: no recording was written for the refused `record`.
     assert!(!crate_dir.join("cases.jsonl").exists());
     std::fs::remove_dir_all(&root).unwrap();

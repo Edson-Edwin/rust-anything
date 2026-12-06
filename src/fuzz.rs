@@ -500,6 +500,7 @@ fn nothing_recorded(crate_dir: &Path, generated: usize, seed: u64) -> anyhow::Er
 pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let manifest = Manifest::load(&crate_dir)?;
+    crate::harness::check_node_flags(None, opts.resolve_from, opts.node_args, &manifest)?;
     crate::harness::ensure_built(&crate_dir, &manifest)?;
     if opts.cases == 0 {
         bail!("`--cases` must be at least 1");
@@ -1101,6 +1102,7 @@ fn perturbed_cases(
 pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let manifest = Manifest::load(&crate_dir)?;
+    harness::check_node_flags(None, None, opts.node_args, &manifest)?;
     harness::ensure_built(&crate_dir, &manifest)?;
     anyhow::ensure!(opts.cases > 0, "held-out cases must be at least 1");
     let _lock = RecordingLock::take_recovered(&crate_dir)?;

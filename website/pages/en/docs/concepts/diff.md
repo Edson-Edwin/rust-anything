@@ -31,7 +31,7 @@ Copy `fn`, `args` and `actual` from `diff --json`. That case then passes only wi
 
 ## Stale recordings
 
-`record` saves a fingerprint of the original unit's files in `recorded-from.json`. When the original changes later, `diff` warns and `gate` fails until you record again, instead of passing against what the original used to do. If `gate` says the recording is stale, record again before porting further.
+`record` saves a fingerprint of the original unit's files in `recorded-from.json`. When the original changes later, `diff` reports a stale recording (and exits 1, even when every case matches) and `gate` fails until you record again, instead of passing against what the original used to do. If `gate` says the recording is stale, record again before porting further.
 
 ## When the port stalls
 
