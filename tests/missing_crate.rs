@@ -166,22 +166,27 @@ fn app_spec_map_and_obligations_name_a_missing_folder_once() {
 
 #[test]
 fn app_wire_and_lift_name_a_folder_with_no_front_door_once() {
-    // The folder is there, `app front-door` has not run: say so with the folder in the command,
-    // no operating system error, and not the `not_found` code a missing folder gets.
+    // The folder is there, `app front-door` has not run: `app wire` says so with the folder in the
+    // command, `app lift` names the step that comes first, and neither gives an operating system
+    // error or the `not_found` code a missing folder gets.
     let dir = missing("no-front-door");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.display().to_string();
     // The commands canonicalize the folder (macOS's temp folder sits behind a symlink).
     let real = rust_anything::walk::Canonical::canonical(dir.as_path()).unwrap();
-    let hint = format!(
+    let front_door = format!(
         "no front door in {}: run `rust-anything app front-door {}` first",
         rust_anything::app::cli_path(real.join("rust/app")),
         rust_anything::app::cli_path(&real),
     );
-    for args in [
-        vec!["app", "wire", &path, "some-unit"],
-        vec!["app", "lift", &path],
+    // A lift with nothing recorded names `app record`, not the front door: `app front-door`
+    // refuses until there is a recording, so sending the user there would be a dead end
+    // (`lift::tests::a_lift_with_nothing_to_lift_names_the_step_that_comes_first`).
+    let nothing_recorded = "no recorded cases: run `app record` first".to_string();
+    for (args, hint) in [
+        (vec!["app", "wire", &path, "some-unit"], &front_door),
+        (vec!["app", "lift", &path], &nothing_recorded),
     ] {
         let out = common::cli().args(&args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);

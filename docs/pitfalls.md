@@ -762,6 +762,13 @@ mode bits, so in a container that runs as root the write succeeds and the three 
 failure as the environment before reading it as a regression, and make a new test's write fail in a
 way root cannot get past (a folder where the file should be).
 
+**Two changes merged the same day each kept its own test, and main failed one.** A test added
+with one merge expected `app lift` on an empty folder to name `app front-door`; a fix merged beside
+it made that lift name `app record` (the front door refuses until something is recorded), with a
+unit test of its own. Neither branch contained the other, so each was green alone, and no CI run on
+main finished its `check` job to show the clash. After merging two branches, run the full suite on
+the merge; when two tests pin one message, keep the one whose change states the reason.
+
 **A test stopped a front door with `Child::kill` and its original stayed.** The HTTP front door
 runs the original in a process group of its own and stops it when it ends; SIGKILL gives it no
 chance to, so every full `cargo test` left three `node server.js` listening. A test that starts a
