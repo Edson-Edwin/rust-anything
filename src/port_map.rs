@@ -348,6 +348,7 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
             recording::VerifyOptions {
                 per_export: false,
                 accept_dropped: crate::gate::tests_baseline(dir).and_then(|b| b.dropped_accepted),
+                runtime: false,
             },
         )
         .problems
@@ -801,7 +802,7 @@ mod tests {
             "exports": [{"name": "f", "file": "lib.ts", "line": 1, "params": [], "returns": "number", "is_async": false}],
         }))
         .unwrap();
-        let fingerprint = recording::fingerprint(&m).unwrap();
+        let fingerprint = recording::snapshot(&m).unwrap();
         recording::save_recorded_from(
             &dir,
             &m,

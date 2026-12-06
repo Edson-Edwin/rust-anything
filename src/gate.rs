@@ -1832,6 +1832,7 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
             crate::recording::VerifyOptions {
                 per_export: whole,
                 accept_dropped: None,
+                runtime: false,
             },
         );
         pre.problems.extend(verified.problems);
@@ -1898,6 +1899,7 @@ fn recording_check(
         crate::recording::VerifyOptions {
             per_export: true,
             accept_dropped: opts.accept_dropped,
+            runtime: true,
         },
     );
     let mut problems = verified.problems.clone();

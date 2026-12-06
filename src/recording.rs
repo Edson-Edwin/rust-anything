@@ -38,6 +38,26 @@ pub fn accepted_line(passed: usize, total: usize, accepted: usize) -> String {
 /// FNV-1a over the unit's files (relative path and contents, in path order): stable across Rust
 /// versions and platforms, unlike `DefaultHasher`.
 pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
+    snapshot(m).map(|s| (s.hash, s.files))
+}
+
+/// What `record` keeps of the original's unit: the FNV-1a `fingerprint`, which recordings have
+/// always carried, and the SHA-256 of each file, so a stale recording names the files that
+/// changed and a change that keeps the 64-bit fingerprint is still seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub hash: String,
+    pub files: usize,
+    /// SHA-256 of each file as the original wrote it, by its path from the repository root.
+    pub digests: std::collections::BTreeMap<String, String>,
+}
+
+/// Key under which `recorded-from.json` keeps [`Snapshot::digests`].
+const FILE_DIGESTS: &str = "file_sha256";
+
+/// The unit's files and what they hold now; `None` when the unit is not there or a file of it
+/// cannot be read.
+pub fn snapshot(m: &Manifest) -> Option<Snapshot> {
     let unit = m.root.join(&m.unit);
     let mut files: Vec<std::path::PathBuf> = if unit.is_file() {
         vec![unit.clone()]
@@ -66,14 +86,145 @@ pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     };
+    let mut digests = std::collections::BTreeMap::new();
     for file in &files {
         let relative = file.strip_prefix(&m.root).unwrap_or(file);
         eat(relative.to_string_lossy().replace('\\', "/").as_bytes());
         eat(&[0]);
-        eat(&original_bytes(file)?);
+        let bytes = original_bytes(file)?;
+        eat(&bytes);
         eat(&[0]);
+        digests.insert(digest_key(relative), sha256_hex(&bytes));
     }
-    Some((format!("{hash:016x}"), files.len()))
+    Some(Snapshot {
+        hash: format!("{hash:016x}"),
+        files: files.len(),
+        digests,
+    })
+}
+
+/// How a file is named in [`Snapshot::digests`]: its path from the repository root with `/`,
+/// `.` and `..` resolved, as a person would write it. A file outside the root (a unit given
+/// through `..`) keeps only its name: `recorded-from.json` is committed, and a path on this
+/// machine must not reach it.
+fn digest_key(relative: &Path) -> String {
+    use std::path::Component;
+    if relative.has_root() {
+        let name = relative
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        return format!("(outside the repository)/{name}");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for c in relative.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    parts.push("..".into());
+                }
+            }
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    parts.join("/")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The files that differ between the digests `record` saved and the unit as it is now.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FileChanges {
+    pub changed: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl FileChanges {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// What changed in the unit's files since `record`, from the digests `recorded-from.json` keeps;
+/// `None` for a recording made before they were kept, or one whose digests are not readable.
+pub fn file_changes(saved: &Value, now: &Snapshot) -> Option<FileChanges> {
+    let then = saved.get(FILE_DIGESTS)?.as_object()?;
+    let mut changes = FileChanges::default();
+    for (file, digest) in &now.digests {
+        match then.get(file).map(Value::as_str) {
+            None => changes.added.push(file.clone()),
+            Some(Some(was)) if was == digest => {}
+            // A digest that is not text is not this file's.
+            Some(_) => changes.changed.push(file.clone()),
+        }
+    }
+    changes.removed = then
+        .keys()
+        .filter(|f| !now.digests.contains_key(*f))
+        .cloned()
+        .collect();
+    Some(changes)
+}
+
+/// The stale-recording problem: the unit changed since `record`, and which of its files did when
+/// the recording kept their digests. A file outside the unit is marked `(imported)`: the recording
+/// covers what the unit imports, so a change there makes it stale too.
+fn stale_reason(m: &Manifest, crate_dir: &Path, changes: Option<&FileChanges>) -> String {
+    const SHOWN: usize = 5;
+    let unit = digest_key(Path::new(&m.unit));
+    let name = |file: &String| {
+        if *file == unit || file.starts_with(&format!("{unit}/")) {
+            file.clone()
+        } else {
+            format!("{file} (imported)")
+        }
+    };
+    let list = |what: &str, files: &[String]| -> Option<String> {
+        if files.is_empty() {
+            return None;
+        }
+        let mut shown: Vec<String> = files.iter().take(SHOWN).map(name).collect();
+        if files.len() > SHOWN {
+            shown.push(format!("{} more", files.len() - SHOWN));
+        }
+        Some(format!("{what} {}", shown.join(", ")))
+    };
+    let which = changes
+        .map(|c| {
+            [
+                list("changed:", &c.changed),
+                list("added:", &c.added),
+                list("removed:", &c.removed),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ")
+        })
+        .filter(|w| !w.is_empty())
+        .map_or_else(String::new, |w| format!(" ({w})"));
+    format!(
+        "{} changed since it was recorded{which}: re-run `rust-anything record {}` so the port is \
+         checked against what the original does now",
+        m.unit,
+        crate::app::cli_path(crate_dir)
+    )
+}
+
+/// Whether the unit is no longer what `saved` (the parsed `recorded-from.json`) recorded: the
+/// fingerprint differs, or a file's digest does.
+fn stale_against(saved: &Value, now: &Snapshot, m: &Manifest, crate_dir: &Path) -> Option<String> {
+    let changes = file_changes(saved, now);
+    let differs = saved["fingerprint"].as_str() != Some(now.hash.as_str())
+        || changes.as_ref().is_some_and(|c| !c.is_empty());
+    differs.then(|| stale_reason(m, crate_dir, changes.as_ref()))
 }
 
 /// The file as the original wrote it: without any block `enable` put there, this unit's or
@@ -133,27 +284,80 @@ fn cases_hash(text: &str, n: usize) -> String {
     format!("{hash:016x}")
 }
 
+/// What the original ran under when it was recorded: the program its harness starts (or compiles
+/// it with) and the first line that program prints about its version. `record` saves it as
+/// `runtime` in `recorded-from.json`. `None` when the program does not run or prints nothing.
+pub fn runtime_identity(lang: crate::lang::Lang) -> Option<Value> {
+    let (program, args) = runtime_program(lang);
+    let banner = crate::doctor::probe(&program, args)?;
+    (!banner.is_empty()).then(|| json!({ "program": program, "version": banner }))
+}
+
+/// The program each harness runs the original with, and the arguments that print its version.
+fn runtime_program(lang: crate::lang::Lang) -> (String, &'static [&'static str]) {
+    use crate::lang::Lang;
+    match lang {
+        Lang::Ts => ("node".into(), &["--version"]),
+        Lang::Python => (crate::harness_py::python().into(), &["--version"]),
+        Lang::C => (crate::harness_c::compiler().into(), &["--version"]),
+        Lang::Go => ("go".into(), &["version"]),
+        Lang::Ruby => ("ruby".into(), &["--version"]),
+        Lang::Java | Lang::Kotlin => ("java".into(), &["-version"]),
+        Lang::Php => ("php".into(), &["--version"]),
+        Lang::Csharp => ("dotnet".into(), &["--version"]),
+        Lang::Powershell => ("pwsh".into(), &["--version"]),
+        Lang::Swift => (crate::harness_swift::swiftc(), &["--version"]),
+    }
+}
+
+/// The note for a recording made under another runtime than `now`, or `None` when they agree or
+/// either is unknown. Not a failure: most results do not depend on the version, and a port is
+/// usually checked on the machine that recorded it. When one does (Unicode tables, `Intl`, sort
+/// stability, float printing), a mismatch would otherwise be blamed on the port.
+fn runtime_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<String> {
+    let was = saved.get("runtime")?;
+    let (was_program, was_version) = (was["program"].as_str()?, was["version"].as_str()?);
+    let now = now?;
+    let (program, version) = (now["program"].as_str()?, now["version"].as_str()?);
+    if (was_program, was_version) == (program, version) {
+        return None;
+    }
+    Some(format!(
+        "the recording was made under `{was_program}` ({was_version}) and this run uses \
+         `{program}` ({version}): a mismatch may come from the runtime rather than the port. Record \
+         again under the runtime the app runs on (`rust-anything record {}`) to compare like with \
+         like",
+        crate::app::cli_path(crate_dir)
+    ))
+}
+
 /// Saves the fingerprint of the original next to `cases.jsonl`, with how much of it the recorded
 /// cases ran when that was measured, and the recorded cases' own hash.
 pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>) -> Result<()> {
-    let Some(fingerprint) = fingerprint(m) else {
+    let Some(snapshot) = snapshot(m) else {
         return Ok(());
     };
-    save_recorded_from(crate_dir, m, &fingerprint, coverage, json!({}))
+    save_recorded_from(crate_dir, m, &snapshot, coverage, json!({}))
 }
 
-/// Writes `recorded-from.json` in one step: `fingerprint` (taken before the recording ran), the
-/// comparison settings, the hash of `cases.jsonl` as it is now, the coverage, and the fields of
-/// `counts` (`generated`, `dropped`). A reader sees the old file or the whole new one.
+/// Writes `recorded-from.json` in one step: the `snapshot` of the unit (taken before the
+/// recording ran: its fingerprint and each file's digest), the comparison settings, the hash of
+/// `cases.jsonl` as it is now, the coverage, and the fields of `counts` (`generated`, `dropped`).
+/// A reader sees the old file or the whole new one.
 pub(crate) fn save_recorded_from(
     crate_dir: &Path,
     m: &Manifest,
-    (hash, files): &(String, usize),
+    snapshot: &Snapshot,
     coverage: Option<&Value>,
     counts: Value,
 ) -> Result<()> {
     let path = crate_dir.join(RECORDED_FROM);
-    let mut saved = json!({ "unit": m.unit, "files": files, "fingerprint": hash });
+    let mut saved = json!({
+        "unit": m.unit,
+        "files": snapshot.files,
+        "fingerprint": snapshot.hash,
+        FILE_DIGESTS: snapshot.digests,
+    });
     // What the comparison allowed when the recording was made: a later change to either setting
     // (a hand edit of rust-anything.json) fails `verify` instead of loosening every diff.
     saved["loosened"] = json!({
@@ -446,20 +650,14 @@ fn spans(lines: impl Iterator<Item = usize>) -> String {
 }
 
 /// Why the recording no longer describes the original, if it does not: the unit's files changed
-/// since `record`. `None` when they did not, or when there is nothing to compare (a recording
-/// made before fingerprints, or the original not at hand).
+/// since `record`, named when the recording kept their digests. `None` when they did not, or
+/// when there is nothing to compare (a recording made before fingerprints, or the original not at
+/// hand).
 pub fn stale(crate_dir: &Path, m: &Manifest) -> Option<String> {
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
-    let (now, _) = fingerprint(m)?;
-    (saved["fingerprint"].as_str()? != now).then(|| {
-        format!(
-            "{} changed since it was recorded: re-run `rust-anything record {}` so the port is \
-             checked against what the original does now",
-            m.unit,
-            crate::app::cli_path(crate_dir)
-        )
-    })
+    saved["fingerprint"].as_str()?;
+    stale_against(&saved, &snapshot(m)?, m, crate_dir)
 }
 
 /// Why `cases.jsonl` is no longer what `record` wrote, if it is not: its recorded lines were
@@ -519,6 +717,10 @@ pub struct VerifyOptions {
     /// `record` dropped this many cases and the caller has looked at them
     /// (`gate --accept-dropped N`).
     pub accept_dropped: Option<u64>,
+    /// Compare the runtime the recording was made under with the one on this machine now, and
+    /// note a difference (`diff`, `gate`). Off where the check would start a program per crate
+    /// for nothing the caller prints (`map`).
+    pub runtime: bool,
 }
 
 /// Marks a recording made before `recorded-from.json` kept fingerprints: `"legacy_recording":
@@ -595,6 +797,12 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
         Some(saved) => {
             v.generated = saved["generated"].as_u64();
             v.dropped = saved["dropped"].as_u64();
+            if opts.runtime && saved.get("runtime").is_some() {
+                let now = runtime_identity(m.language);
+                if let Some(note) = runtime_note(saved, now.as_ref(), crate_dir) {
+                    v.notes.push(note);
+                }
+            }
             let has_hash = saved["fingerprint"].is_string()
                 && saved["cases"].is_u64()
                 && saved["cases_hash"].is_string();
@@ -607,7 +815,7 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                     )));
                 }
             } else {
-                match fingerprint(m) {
+                match snapshot(m) {
                     // `try_exists`: a parent folder that denies access makes `exists()` say
                     // false, which would read as an absent unit; only `Ok(false)` is absent.
                     None if !matches!(m.root.join(&m.unit).try_exists(), Ok(false)) => v.problems.push(format!(
@@ -619,14 +827,11 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                         "the original unit {} was not found, so the stale-recording check did not run",
                         m.unit
                     )),
-                    Some((now, _)) if saved["fingerprint"].as_str() != Some(now.as_str()) => {
-                        v.problems.push(format!(
-                            "{} changed since it was recorded: re-run `rust-anything record {dir}` so the \
-                             port is checked against what the original does now",
-                            m.unit
-                        ));
+                    Some(now) => {
+                        if let Some(reason) = stale_against(saved, &now, m, crate_dir) {
+                            v.problems.push(reason);
+                        }
                     }
-                    Some(_) => {}
                 }
                 let n = usize::try_from(saved["cases"].as_u64().unwrap_or(0)).unwrap_or(0);
                 let hash = saved["cases_hash"].as_str().unwrap_or_default();
@@ -1603,7 +1808,7 @@ mod verify_tests {
     #[test]
     fn the_counts_are_saved_in_the_same_write_as_the_fingerprint() {
         let (dir, m) = recorded("fingerprint-counts");
-        let fingerprint = fingerprint(&m).unwrap();
+        let fingerprint = snapshot(&m).unwrap();
         std::fs::write(
             dir.join("lib.ts"),
             "export function f(x: number) { return -x }\n",
@@ -1622,7 +1827,7 @@ mod verify_tests {
                 .unwrap();
         let v = verify(&dir, &m, VerifyOptions::default());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(saved["fingerprint"], json!(fingerprint.0));
+        assert_eq!(saved["fingerprint"], json!(fingerprint.hash));
         assert_eq!(
             (saved["generated"].as_u64(), saved["dropped"].as_u64()),
             (Some(4), Some(1))
@@ -1636,10 +1841,250 @@ mod verify_tests {
         );
     }
 
+    /// A TypeScript unit `src/` with two files, one importing `util.ts` from outside the unit,
+    /// recorded.
+    fn recorded_folder(tag: &str) -> (std::path::PathBuf, Manifest) {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/a.ts"),
+            "import { u } from \"../util\";\nexport function f(x: number) { return u(x) }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/b.ts"), "export function g() { return 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("util.ts"),
+            "export function u(x: number) { return x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::harness::CASES),
+            "{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n",
+        )
+        .unwrap();
+        let m: Manifest = serde_json::from_value(json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [{"name": "f", "file": "src/a.ts", "line": 2, "params": [], "returns": "number", "is_async": false}],
+        }))
+        .unwrap();
+        save_fingerprint(&dir, &m, None).unwrap();
+        (dir, m)
+    }
+
+    fn saved(dir: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(RECORDED_FROM)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_recording_keeps_each_files_digest_by_its_path_from_the_root() {
+        let (dir, m) = recorded_folder("digests-kept");
+        let saved = saved(&dir);
+        let root = dir.to_string_lossy().into_owned();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let files: Vec<&String> = saved[FILE_DIGESTS].as_object().unwrap().keys().collect();
+        assert_eq!(files, ["src/a.ts", "src/b.ts", "util.ts"]);
+        assert_eq!(
+            saved[FILE_DIGESTS]["util.ts"],
+            json!(sha256_hex(b"export function u(x: number) { return x }\n"))
+        );
+        assert_eq!(saved["files"], json!(3));
+        assert!(
+            !saved.to_string().contains(&root),
+            "no path of this machine in a committed file: {saved}"
+        );
+        assert_eq!(m.unit, "src");
+    }
+
+    #[test]
+    fn a_stale_recording_names_the_files_that_changed() {
+        let (dir, m) = recorded_folder("digests-stale");
+        std::fs::write(
+            dir.join("util.ts"),
+            "export function u(x: number) { return -x }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.join("src/b.ts")).unwrap();
+        std::fs::write(dir.join("src/c.ts"), "export const c = 1;\n").unwrap();
+        let v = verify(&dir, &m, VerifyOptions::default());
+        let stale = stale(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let reason = v
+            .problems
+            .iter()
+            .find(|p| p.contains("changed since it was recorded"))
+            .unwrap_or_else(|| panic!("stale: {:?}", v.problems));
+        assert!(
+            reason.contains(
+                "src changed since it was recorded (changed: util.ts (imported); added: src/c.ts; \
+                 removed: src/b.ts)"
+            ),
+            "{reason}"
+        );
+        assert_eq!(stale.as_deref(), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn a_change_that_keeps_the_fingerprint_is_stale_by_its_digest() {
+        // The fingerprint is 64 bits of FNV-1a: an edit can be made to keep it. Writing the new
+        // fingerprint into the recording stands for such an edit; the file's digest still differs.
+        let (dir, m) = recorded_folder("digests-collision");
+        std::fs::write(dir.join("src/b.ts"), "export function g() { return 2 }\n").unwrap();
+        let mut forged = saved(&dir);
+        forged["fingerprint"] = json!(fingerprint(&m).unwrap().0);
+        std::fs::write(dir.join(RECORDED_FROM), forged.to_string()).unwrap();
+        let v = verify(&dir, &m, VerifyOptions::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.contains("changed since it was recorded (changed: src/b.ts)")),
+            "{:?}",
+            v.problems
+        );
+    }
+
+    #[test]
+    fn a_recording_made_before_digests_is_judged_by_its_fingerprint() {
+        let (dir, m) = recorded_folder("digests-legacy");
+        let mut older = saved(&dir);
+        older.as_object_mut().unwrap().remove(FILE_DIGESTS);
+        std::fs::write(dir.join(RECORDED_FROM), older.to_string()).unwrap();
+        let unchanged = verify(&dir, &m, VerifyOptions::default());
+        std::fs::write(dir.join("src/b.ts"), "export function g() { return 2 }\n").unwrap();
+        let changed = verify(&dir, &m, VerifyOptions::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(unchanged.ok(), "{:?}", unchanged.problems);
+        assert!(
+            changed.problems.iter().any(|p| p
+                .starts_with("src changed since it was recorded: re-run `rust-anything record")),
+            "{:?}",
+            changed.problems
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_changed_files_is_cut_with_a_count() {
+        let m: Manifest = serde_json::from_value(json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": "/repo",
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        let changes = FileChanges {
+            changed: (1..=7).map(|n| format!("src/f{n}.ts")).collect(),
+            ..FileChanges::default()
+        };
+        let reason = stale_reason(&m, Path::new("/repo/rust/src-rs"), Some(&changes));
+        assert!(
+            reason.contains(
+                "(changed: src/f1.ts, src/f2.ts, src/f3.ts, src/f4.ts, src/f5.ts, 2 more)"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_recording_made_under_another_runtime_is_noted_not_failed() {
+        let dir = Path::new("/repo/rust/a-rs");
+        let saved = json!({ "runtime": { "program": "node", "version": "v22.11.0" } });
+        let same = json!({ "program": "node", "version": "v22.11.0" });
+        let newer = json!({ "program": "node", "version": "v24.1.0" });
+        assert_eq!(runtime_note(&saved, Some(&same), dir), None);
+        let note = runtime_note(&saved, Some(&newer), dir).unwrap();
+        assert!(
+            note.contains("made under `node` (v22.11.0) and this run uses `node` (v24.1.0)")
+                && note.contains("`rust-anything record /repo/rust/a-rs`"),
+            "{note}"
+        );
+        // Another program for the same language (`python` where it was `python3`) is a
+        // difference too.
+        let python3 = json!({ "runtime": { "program": "python3", "version": "Python 3.12.3" } });
+        let python = json!({ "program": "python", "version": "Python 3.12.3" });
+        assert!(runtime_note(&python3, Some(&python), dir).is_some());
+        // Nothing to compare: a recording from before, or no runtime that runs now (the harness
+        // will say that itself).
+        assert_eq!(runtime_note(&json!({}), Some(&newer), dir), None);
+        assert_eq!(runtime_note(&saved, None, dir), None);
+    }
+
+    #[test]
+    fn verify_notes_the_runtime_only_when_asked() {
+        let Some(now) = runtime_identity(crate::lang::Lang::Ts) else {
+            eprintln!("skipped: node does not run here");
+            return;
+        };
+        assert_eq!(now["program"], "node");
+        let (dir, m) = recorded_folder("runtime-note");
+        let mut recorded = saved(&dir);
+        recorded["runtime"] = json!({ "program": "node", "version": "v0.0.1 (not this one)" });
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let asked = verify(
+            &dir,
+            &m,
+            VerifyOptions {
+                runtime: true,
+                ..VerifyOptions::default()
+            },
+        );
+        let quiet = verify(&dir, &m, VerifyOptions::default());
+        recorded["runtime"] = now.clone();
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let same = verify(
+            &dir,
+            &m,
+            VerifyOptions {
+                runtime: true,
+                ..VerifyOptions::default()
+            },
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            asked.ok(),
+            "a runtime note is not a problem: {:?}",
+            asked.problems
+        );
+        assert!(
+            asked
+                .notes
+                .iter()
+                .any(|n| n.contains("made under `node` (v0.0.1 (not this one))")),
+            "{:?}",
+            asked.notes
+        );
+        assert!(
+            !quiet.notes.iter().any(|n| n.contains("made under")),
+            "{:?}",
+            quiet.notes
+        );
+        assert!(
+            !same.notes.iter().any(|n| n.contains("made under")),
+            "{:?}",
+            same.notes
+        );
+    }
+
+    #[test]
+    fn digest_keys_are_paths_a_person_writes() {
+        assert_eq!(digest_key(Path::new("src/../util.ts")), "util.ts");
+        assert_eq!(digest_key(Path::new("./a/./b.ts")), "a/b.ts");
+        assert_eq!(digest_key(Path::new("../x.ts")), "../x.ts");
+        assert_eq!(
+            digest_key(Path::new("/home/someone/x.ts")),
+            "(outside the repository)/x.ts"
+        );
+    }
+
     fn per_export() -> VerifyOptions {
         VerifyOptions {
             per_export: true,
-            accept_dropped: None,
+            ..VerifyOptions::default()
         }
     }
 

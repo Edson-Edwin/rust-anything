@@ -671,7 +671,7 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
     };
     let manifest = Manifest::load(opts.crate_dir)?;
     check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,
@@ -722,16 +722,21 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         crate::recording::node_coverage(&coverage_dir, &manifest)
     };
     if let Some(fingerprint) = &fingerprint {
+        let mut counts = serde_json::json!({
+            "generated": generated,
+            "dropped": dropped.len(),
+            "inapplicable": inapplicable.len(),
+        });
+        // What the original ran under, so a later `diff` on another version can say so.
+        if let Some(runtime) = crate::recording::runtime_identity(manifest.language) {
+            counts["runtime"] = runtime;
+        }
         crate::recording::save_recorded_from(
             opts.crate_dir,
             &manifest,
             fingerprint,
             coverage.as_ref(),
-            serde_json::json!({
-                "generated": generated,
-                "dropped": dropped.len(),
-                "inapplicable": inapplicable.len(),
-            }),
+            counts,
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
@@ -877,7 +882,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     let _lock = crate::fuzz::RecordingLock::take_recovered(opts.crate_dir)?;
     let manifest = Manifest::load(opts.crate_dir)?;
     check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,

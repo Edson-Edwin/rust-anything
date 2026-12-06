@@ -81,6 +81,13 @@ command and the call, and `go` passes over a function that mostly waits (and sto
 is most of the run). An asynchronous `spawn` or `exec` waits while the thread is idle, so it
 makes nothing look hot and is not listed.
 
+**`profile` put compiled TypeScript in `dist/`.** `node --cpu-prof` names the script that ran, so a
+`tsc` build's hottest function was reported in `dist/score.js`, outside every unit, and neither
+`profile` nor `go` could say "port it". `profile` now places a frame of compiled JavaScript at the
+source its source map names (`src/sourcemap.rs`), and says when a map could not be used and why;
+`go` says that a workload running `dist/` captures no calls in the source. Place a frame at its
+source before judging which unit owns it, and test a compiled workload next to a source one.
+
 **`bridge` scaffolded a function as pure that read app state through another.** Each export was
 judged by its own signature, so `instance()` stayed in Java for returning `Config` while
 `getContinuationQuery`, which calls it, was bridged with a clean `String -> String`. Plugins now
@@ -121,6 +128,15 @@ saved at `record` time, not read from a file the same edit can change.
 compared it with anything; the cheat guard read recorded values and tests, not what the port
 calls. `gate` now has `spawns` (and `runtime`). A guard against a cheat is not finished until a planted port that
 does it, and one that does it with the escape hatch's mark, are both refused (`selftest`).
+
+**`doctor` passed a runtime whose version it could not read.** `grade` returned `ok` when the
+banner held no version, so a required `cargo` that printed something unexpected passed the
+minimum-version check it never made. It is `unknown` now, and a required one fails the report. A
+check that reads a value to compare must fail closed when it finds none. The same check read the
+wrong value where one was found: with `JAVA_TOOL_OPTIONS` set, `java -version` first prints
+"Picked up JAVA_TOOL_OPTIONS: ... -Dhttps.proxyHost=127.0.0.1", and Java's version became 127.
+Read a version from the line the program wrote about itself (`doctor::banner_line`), and test the
+parser on a banner from a machine behind a proxy.
 
 **A planted bug can be refused for the wrong reason.** A planted port that did not build, or one
 that a tolerance could not forgive (whole numbers match exactly), looked like a catch. Each
@@ -200,6 +216,14 @@ recording against the number of input lines.
 to stdout, so the replay's stdout differed. Java test apps run with `-XX:-UsePerfData`; an app
 recorded on a busy machine needs it too.
 
+**Java CLI cases held the container, not the program.** In a container with `JAVA_TOOL_OPTIONS` set
+(a proxy) and no locale, `java_cli_records_and_replays` and `java_cli_lifts_to_pure_rust` failed:
+every recorded stderr began with "Picked up JAVA_TOOL_OPTIONS: ...", and under the POSIX locale
+the JVM decoded `héllo` from argv as ASCII, so the original printed 6 for its length and the Rust
+front door 5. Both pass with `env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS LANG=C.UTF-8`. Record a
+JVM program under the locale and options it runs with in production, and read the first lines of
+a recorded stderr before trusting it.
+
 **A broken port passed because its case was never recorded.** Recording drops a case whose
 result JSON cannot hold (a PHP string that is not UTF-8). The only `html_entity_decode` input with
 `&#39;` also decoded `&nbsp;` to a lone Latin-1 byte, so a port that wrongly decoded `&#39;` passed.
@@ -259,6 +283,13 @@ compares the error messages and re-raises the original's exception.
 a failed gate, a stale diff or a mismatching `go` as success. `tool_result` sets `isError` and
 `verdict` from the result of every tool that gives one; add a tool with a verdict to
 `verdict_failed`.
+
+**`analyze` and `obligations` answered an agent with megabytes.** Run on REA's repository, they gave
+792,878 and 7,556,188 bytes of JSON, while Claude Code moves an MCP result over 25,000 tokens out of
+the model's context. Tools whose answer grows with the repository have a summary view
+(`delivery::view_schema`): over the budget the answer is the summary with `delivery` facts, and
+`result` pages the kept complete result. A new tool whose answer grows with its input gets a summary
+view too; measure its answer on a large repository (REA's, or ESLint's) before calling it done.
 
 ## Numbers and claims
 
@@ -722,6 +753,14 @@ and skips without it; to run those tests, put a current Ruby first on `PATH` (Ho
 other tests were starting processes; a child forked during the write still held the file open for
 writing, so exec failed. Write a script that a test runs from a separate process (`cp` from a text
 file) and never rewrite one that already ran.
+
+**Tests that need a write to fail passed only for a normal user.** Three tests make a file or folder
+read-only to force a failed write (`a_failed_put_back_names_where_each_recording_is`,
+`a_failed_write_puts_back_the_files_already_written`,
+`a_publish_that_fails_after_the_case_files_leaves_the_previous_recording_intact`); root ignores the
+mode bits, so in a container that runs as root the write succeeds and the three fail. Read such a
+failure as the environment before reading it as a regression, and make a new test's write fail in a
+way root cannot get past (a folder where the file should be).
 
 **A test stopped a front door with `Child::kill` and its original stayed.** The HTTP front door
 runs the original in a process group of its own and stops it when it ends; SIGKILL gives it no

@@ -168,6 +168,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything report <crate>` | `REPORT.md` and a card for a pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Port a whole CLI or server |
 | `rust-anything obligations <repo>` | What the original offers, and with `--check` what still blocks `app lift` |
+| `rust-anything result <id>` | Read part of a result too large to give whole (`--detail summary` or `auto` keeps it), by JSON pointer, `--match` and pages |
 | `rust-anything rules <repo> --add "<rule>"` | Behavior you corrected, kept by every later port |
 | `rust-anything map <repo>` | Every unit, its crate, cases and last diff |
 | `rust-anything log <repo>` | Every switch on or off, wire, lift and gate result, from `rust/audit.jsonl` |

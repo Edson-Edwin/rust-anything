@@ -40,6 +40,20 @@ fn a_changed_original_makes_the_recording_stale() {
     run(&["record".as_ref(), crate_dir.as_os_str()]);
     let manifest = Manifest::load(&crate_dir).unwrap();
     assert!(crate_dir.join(recording::RECORDED_FROM).is_file());
+    // The recording says what it ran under, so a later diff on another Python can say so.
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir.join(recording::RECORDED_FROM)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            saved["runtime"]["program"].as_str(),
+            Some("python3" | "python")
+        ) && saved["runtime"]["version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("Python 3")),
+        "{saved}"
+    );
     let fresh = recording::stale(&crate_dir, &manifest);
     std::fs::write(
         root.join("twice.py"),

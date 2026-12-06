@@ -72,6 +72,12 @@ enum Cmd {
         /// declared) with its crate, pieces in port order, and decisions for the user.
         #[arg(long)]
         whole_app: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete report for `rust-anything result`; `auto` does
+        /// what the MCP tool does, the complete report when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json")]
+        detail: Option<rust_anything::delivery::Detail>,
     },
     /// 2. Scaffold a Rust crate with bindings for one unit.
     Bridge {
@@ -633,6 +639,12 @@ enum Cmd {
         /// Print the machine-readable ledger (schema `rust-anything/obligations@1`).
         #[arg(long)]
         json: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete result for `rust-anything result`; `auto` does
+        /// what the MCP tools do, the complete result when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json", conflicts_with = "write")]
+        detail: Option<rust_anything::delivery::Detail>,
         /// Link each obligation to the recorded cases that exercise it, and list the ones with
         /// no case, each with a candidate input. With `--json` it prints the evidence (schema
         /// `rust-anything/evidence@1`); with `--write` it also writes
@@ -649,6 +661,29 @@ enum Cmd {
         /// others are listed in the notes with the reason; an explicit binding still holds.
         #[arg(long)]
         evidence: bool,
+    },
+    /// Read a part of a result that was too large to give whole: `analyze`, `obligations` and
+    /// `obligations --check` with `--detail summary` or `auto` keep the complete result (7 days,
+    /// in the user cache) and print its id as `delivery.result_id`. Prints JSON.
+    /// `rust-anything result <id> --pointer /obligations --match family=flag`
+    Result {
+        /// The 64 hexadecimal digits of `delivery.result_id`.
+        id: String,
+        /// JSON pointer (RFC 6901) into the result, such as `/units/12`; the whole result when
+        /// omitted. Every item of a summary list carries its own as `at`.
+        #[arg(long, default_value = "")]
+        pointer: String,
+        /// Keep the items of the selected list whose field has this value: `field=value`, the
+        /// value read as JSON when it is a number, a boolean, null or a quoted string. Repeatable.
+        #[arg(long = "match", value_name = "FIELD=VALUE", value_parser = parse_match)]
+        matches: Vec<(String, serde_json::Value)>,
+        /// The first item of the list to give (after `--match`): the previous answer's
+        /// `next_offset`.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// At most this many items, fewer when the delivery budget is reached first.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
     },
     /// Check the language runtimes, the agent setup and the MCP server, with the command that
     /// fixes each problem. Exits 1 when something required is missing.
@@ -1373,6 +1408,7 @@ fn run() -> Result<ExitCode> {
             out,
             lang,
             whole_app,
+            detail,
         } => {
             // Said here, not under "analyzing X", so the path is named once (#267).
             if !root
@@ -1396,7 +1432,13 @@ fn run() -> Result<ExitCode> {
                 report.whole_app = if nothing_to_port { None } else { Some(planned) };
             }
             let mut text = if json {
-                serde_json::to_string_pretty(&report)? + "\n"
+                let delivered = rust_anything::delivery::deliver(
+                    "analyze",
+                    serde_json::to_value(&report)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                serde_json::to_string_pretty(&delivered)? + "\n"
             } else {
                 let title = root
                     .canonical()
@@ -1797,7 +1839,10 @@ fn run() -> Result<ExitCode> {
                 Ok(m) => rust_anything::recording::verify(
                     &crate_dir,
                     &m,
-                    rust_anything::recording::VerifyOptions::default(),
+                    rust_anything::recording::VerifyOptions {
+                        runtime: true,
+                        ..Default::default()
+                    },
                 ),
                 // A manifest that cannot be read leaves nothing to check the recording against:
                 // that is a failure, not a pass.
@@ -2527,6 +2572,7 @@ fn run() -> Result<ExitCode> {
             check: true,
             json,
             lang,
+            detail,
             ..
         } => {
             if let Some(lang) = lang {
@@ -2548,7 +2594,13 @@ fn run() -> Result<ExitCode> {
             }
             let standing = rust_anything::obligations::standing::check(&repo)?;
             if json {
-                say!("{}", serde_json::to_string_pretty(&standing)?);
+                let delivered = rust_anything::delivery::deliver(
+                    "obligations_check",
+                    serde_json::to_value(&standing)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else {
                 say_raw!(
                     "{}",
@@ -2567,7 +2619,16 @@ fn run() -> Result<ExitCode> {
             json,
             evidence,
             check: false,
+            detail,
         } => {
+            let deliver = |value: serde_json::Value| {
+                rust_anything::delivery::deliver(
+                    "obligations",
+                    value,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                )
+            };
             let ledger = rust_anything::obligations::ledger(&repo, lang)?;
             if evidence {
                 let found = rust_anything::obligations::evidence::evidence(&repo, &ledger)?;
@@ -2577,7 +2638,8 @@ fn run() -> Result<ExitCode> {
                     let path = rust_anything::obligations::evidence::write_evidence(&repo, &found)?;
                     say!("Wrote {}", path.display());
                 } else if json {
-                    say!("{}", serde_json::to_string_pretty(&found)?);
+                    let delivered = deliver(serde_json::to_value(&found)?);
+                    say!("{}", serde_json::to_string_pretty(&delivered)?);
                 } else {
                     say_raw!(
                         "{}",
@@ -2587,13 +2649,34 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             if json {
-                say!("{}", serde_json::to_string_pretty(&ledger)?);
+                let delivered = deliver(serde_json::to_value(&ledger)?);
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else if write {
                 let path = rust_anything::obligations::write(&repo, &ledger)?;
                 say!("Wrote {}", path.display());
             } else {
                 say_raw!("{}", rust_anything::obligations::text(&ledger));
             }
+        }
+        Cmd::Result {
+            id,
+            pointer,
+            matches,
+            offset,
+            limit,
+        } => {
+            let select = rust_anything::delivery::Select {
+                id,
+                pointer,
+                matches,
+                offset,
+                limit: limit.map(usize::try_from).transpose()?,
+            };
+            let part = rust_anything::delivery::select(
+                &select,
+                &rust_anything::delivery::Budget::from_env(),
+            )?;
+            say!("{}", serde_json::to_string_pretty(&part)?);
         }
         Cmd::Doctor { json } => {
             let report = rust_anything::doctor::run();
@@ -3188,6 +3271,10 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
 
 /// A path argument made absolute: the tools run compilers and cargo from scratch folders, where
 /// a relative crate path points nowhere.
+fn parse_match(arg: &str) -> Result<(String, serde_json::Value), String> {
+    rust_anything::delivery::parse_match(arg).map_err(|e| e.to_string())
+}
+
 fn absolute(arg: &str) -> Result<PathBuf, String> {
     std::path::absolute(arg).map_err(|e| e.to_string())
 }
