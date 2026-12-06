@@ -6,6 +6,10 @@
   `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
   again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
   (#1859).
+- `shadow` names the folder it could not create and the file it could not write, as
+  `analyze -o` does: `--out notes.txt/shout_shadow.py` under a file now says
+  `creating notes.txt: File exists (os error 17)`. Before, it printed the OS error alone, which
+  read as if the shadow module were already there (#1749).
 - `bridge` on C keeps an export that prints through a non-`static` helper of the same file in C
   (``prints through helper `<name>` ``), as it already did for `static` helpers (#1727).
 - `record`, `diff`, `fuzz`, `bench`, `report` and `gate` now refuse `--node-arg` on non-TS/JS
