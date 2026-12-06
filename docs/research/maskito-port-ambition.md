@@ -13,9 +13,10 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `88727c49` (23:24:24). The agent
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `686ee821` (23:49:17). The agent
 has run `analyze`, `bridge` and `record`, fixed a recorder bug in rust-anything, and is writing the
-port's JS-semantics layer; `build`, `diff`, `bench` and `gate` have not run yet. Note: from 23:15:43
+port (≈10 Rust modules) and, through a subagent, a V8-exact regex crate; one hour in, `build`,
+`diff`, `bench` and `gate` have not run yet. Note: from 23:15:43
 the transcript also carries events of a background subagent the porting agent started (building a
 V8-exact regex engine); rows below say "session" where the two cannot be told apart.
 
@@ -56,6 +57,18 @@ V8-exact regex engine); rows below say "session" where the two cannot be told ap
 | 23:18:52–23:20:09 | `9f16ef67`…`ff387deb` | Read rust-anything internals again: held-out string pool, `change_char`, napi `Utf16String`, batch codegen, generated `js.rs` | ≈9 | 1:17 | discoverability (I7, I20) |
 | 23:20:59 | `3d57661f` | Pin environment facts by hand: "en-US UTC", number printing above 1e21 | 1 | – | manual (I14) |
 | 23:21:45–23:23:53 | `fc2d6e2a`, `92f8b324`, `8ce2923e`, `9137bbac` | Write the port's JS layer: `port/jstr.rs` (UTF-16 strings), `port/err.rs`, `port/jnum.rs` (Number/BigInt, adds `num-bigint`), `port/jdate.rs` (ECMAScript Date in UTC) | 5 | 2:08 | manual (I12) |
+| 23:24:49–23:26:44 | `54fbd258`, `1f7c5981` | Write `port/core.rs` (`maskitoTransform`, pipes, mask model) and `port/kutil.rs` | 2 | 2:00 | porting |
+| 23:25:30–23:31:31 | `e396dbe2`, `5ed90baf`, `52688f77`, `2a64497a`, `2bada3c9`, `c31eec4a` | Probe V8's limits by hand: "65535 captures => THROW SyntaxError ... Too many captures", "cap 20000 exec => THROW SyntaxError ... Stack overflow", "a?{4000000} => THROW RangeError Maximum call stack size exceeded"; one probe ran past its 2-minute limit and was killed | 6 | ≈6 | scope (I21) |
+| 23:30:06–23:30:33 | `8cc7c3c0`, `7d0cea47` | Check Rust's Unicode tables against V8 (Unicode 17, 0 diffs) and generate identifier tables from V8 (9.6 s) | 2 | 0:27 | manual (I12) |
+| 23:30:46 | `4ee94d39` | **Second compaction**, 23 minutes after the first | – | – | I18 |
+| 23:30:50–23:34:11 | `80024023`…`0cf4ef44` | Re-read plugins, the scratch notes (`masks-dt.txt` in 3 slices), the adapter (4 slices), `MaskModel` | ≈15 | ≈3:20 | re-reading (I18) |
+| 23:32:43–23:32:58 | `c67c315e`…`68d263f3` | Read the generated `index.cjs` and `js.rs` to decode `$date`/`$bigint`/`$num`/`$utf16` markers by hand in the port (`port/jsv.rs`, 23:40) | 4 | 0:15 | codegen gap (I23) |
+| 23:34:58–23:36:25 | `77acd650`…`21c595d8` | Read `src/fuzz.rs` and `src/harness.rs` (third time) to learn how held-out inputs are drawn; conclusion (`6d68be7d`): "Fresh held-out inputs include NaN/±Infinity numbers, random separator strings and random regex sources, so the port must match V8 on all of those" | 7 | 1:30 | I21, I7 |
+| 23:38:38–23:39:35 | `0d7cd8dd`…`3456615e` | Read `regress`'s API; write `port/rx.rs` ("the JS `RegExp` facade with `lastIndex` semantics and a compile cache, temporarily backed by `regress`") | 4 | 0:57 | I12 |
+| 23:39:23–23:43:17 | `59b4e801`…`59cac78f` | (subagent) create `/home/user/work/jsre`, generate tables from V8, write a "faithful port of V8's `RegExpParserImpl`" (`src/parser.rs`) | ≈6 | 4:00 | I12 |
+| 23:44:41–23:47:31 | `65679f08`, `2749fb97`, `4541214b` | Write `port/kproc.rs`, `port/ktime.rs`, `port/kdate.rs` | 3 | 2:50 | porting |
+| 23:45:07 | `dd5586d4` | **Third compaction** (the transcript does not say whether it is the main agent or the regex subagent) | – | – | I18 |
+| 23:45:15–23:49:17 | `96bffaeb`…`ccdc1554` | Read V8's parser again in 70–340-line slices (`ParseDisjunction`, captures, `GetSubstitution`, `ParseIntervalQuantifier`, ...) | ≈20 | 4:00 | I12 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -311,7 +324,8 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   for the next encoding bug, in any language.
 
 ### I18. Context is the scarcest resource: the session compacted after 19 minutes
-- **Observed**: compaction at 23:07:14 (`6f7e951d`), 19 minutes after the task began; afterwards
+- **Observed**: compactions at 23:07:14 (`6f7e951d`), 23:30:46 (`4ee94d39`) and 23:45:07
+  (`dd5586d4`, possibly the subagent): roughly every 15–25 minutes. After the first one, afterwards
   the agent re-read maskito's core, kit and its own adapter (`bc01cff6`…`ecf6f9ed`, ≈12 calls) and
   again rust-anything internals (`9f16ef67`…`ff387deb`). Before it, the context was filled by
   `cat` of source folders (I6), rust-anything source (I7) and, after it, V8 sources (I12).
@@ -348,6 +362,64 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   manual step and one staleness risk fewer in every monorepo port (all Nx/Angular-style repos use
   path aliases).
 
+### I21. Let the port's domain be declared, and show what each choice costs
+- **Observed**: the adapter accepts `RegexSpec {source, flags}` from callers ("a pattern of fixed
+  characters and regex sources"), and `gate`'s held-out step draws fresh values for every declared
+  type. After reading the generator a third time (23:34:58–23:36:25) the agent concluded (`6d68be7d`):
+  "Fresh held-out inputs include NaN/±Infinity numbers, random separator strings and random regex
+  sources, so the port must match V8 on all of those." From then on the session probes V8's limits
+  ("65535 captures", "Stack overflow" at 20,000 nested groups, `a?{4000000}` → "Maximum call stack
+  size exceeded") and ports V8's regex parser line by line. maskito's own kit builds its regexes
+  from a handful of templates plus the user's separators; what its users write in a `mask` regex is
+  a different, much larger domain.
+- **What exists**: `fuzz --generator <command>` replaces the built-in generator
+  (`src/main.rs:312`, `src/fuzz.rs:650`) — but `gate`'s held-out step has no such option
+  (`grep generator src/gate.rs` finds nothing), and neither the skill nor `typescript.md` mentions
+  `--generator`. The pitfall entry on held-out inputs says they are drawn by `conforms` against the
+  declared TypeScript types, so the only lever today is the TS types of the adapter.
+- **Proposal**: (a) a domain file next to the crate (`domain.ts` exporting `inDomain(...args)` or
+  JSDoc constraints on the adapter's types: `@pattern`, `@maxLength`, `@enum`), honoured by
+  `record`, `fuzz` and `gate`'s held-out step alike, with every rejected draw counted and printed so
+  narrowing is never silent; (b) `bridge` prints a "domain cost" line per parameter from the risks
+  scan: "`mask.source: string` reaches `new RegExp(...)`: the port must reproduce V8's RegExp parser
+  and its errors for every string; narrow it or accept that". The choice stays the user's; the tool
+  makes it visible before an hour is spent.
+- **Where**: `src/fuzz.rs` (`conforms`), `src/gate.rs`, `src/harness.rs` (generation), `src/bridge.rs`,
+  `src/risks.rs`. **Effort**: M.
+- **Expected**: the single largest scope multiplier seen so far. With a domain of "regexes maskito
+  itself builds plus a listed set of user masks" the regex work is `regress` plus a few traps; with
+  "any string" it is a V8 parser port. Orders of magnitude in effort, decided in one line.
+
+### I22. Diff one function at a time, from the first minute
+- **Observed**: one hour in, ≈2,000+ lines of port written across `core.rs`, `kutil.rs`, `kproc.rs`,
+  `ktime.rs`, `kdate.rs`, `jstr.rs`, `jnum.rs`, `jdate.rs`, `rx.rs`, `jsv.rs`, and not one `diff`
+  run (`06de07b8`: "1983 total" at 23:31, before kproc/ktime/kdate). The CLI's `diff` has no option to
+  pick functions (`src/main.rs` `Diff`: `--module`, `--ignore-key-order`, `--float-tolerance`,
+  `--shapes`, `--json`, `--node-arg`), and a crate with `unimplemented!` in other functions still has
+  to build.
+- **Proposal**: `diff --fn parseNumber` (and `--fn 'transform:kind=number'` to filter cases by an
+  argument path), printing "parseNumber 229/229, others not ported" — so the agent ports
+  `parseNumber`/`stringifyNumber` first (small, no regex) and gets a green signal in minutes, then
+  grows. The skill would say: port leaves first, diff each.
+- **Where**: `src/main.rs`, `src/harness.rs` (diff driver filters `cases.jsonl`). **Effort**: S.
+- **Expected**: the first correctness signal moves from "after the whole port" to minutes after
+  starting; bugs are found while the code is fresh, not after two compactions.
+
+### I23. Decode the bridge's markers in generated code, not by hand
+- **Observed** (23:32:43–23:40:03): the agent read `index.cjs` and `js.rs` to learn the markers and
+  wrote `port/jsv.rs`: "decodes the bridge's JSON markers into JS values with key order kept, which
+  the adapter's checks need" — because the adapter's parameters (`MaskSpec`, a union of six param
+  objects with `bigint | number`, `Date`, optional fields) arrive as JSON with `$bigint`, `$date`,
+  `$num`, `$undefined` markers.
+- **Proposal**: `bridge` generates Rust types for the adapter's declared TS types (a `MaskSpec`
+  enum tagged by `kind`, `NumberParams` with `Option<JsNumeric>`, `Option<JsDate>`) with serde
+  impls that read the markers, and the validation the adapter does (`required`, `oneOf`) becomes
+  serde errors with V8-identical messages where the adapter throws them. `port.rs` signatures then
+  take `MaskSpec`, not `serde_json::Value`.
+- **Where**: `src/codegen.rs`, `src/ts/shape.rs` (it already parses the shapes). **Effort**: M.
+- **Expected**: removes a hand-written decoding layer in every port with structured parameters; one
+  less place where port and recorder can disagree.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -380,20 +452,22 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 23:24.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 23:49.
 
 | Rank | Idea | Why |
 |---:|---|---|
-| 1 | I12 `js-compat` runtime crate | the biggest block of work in this port so far; every TS port needs part of it |
-| 2 | I1 plan only published packages | S effort, every monorepo, 4 of 10 recommendations were noise here |
-| 3 | I15 record quality report + literals mined from specs | S–M, every port; 36% of these cases threw |
-| 4 | I2 seam discovery + SCC units | removes the first manual reading phase for options-object libraries |
-| 5 | I3 generated adapter | 3 of 3 TS libraries ported so far needed a hand-written one (here 1.5 min, but only after ≈10 min of reading) |
-| 6 | I13 pin TZ/locale/runtime in the recording | S, every Date/Intl port |
-| 7 | I18 context budget (`explain`, crate notes) | compaction after 19 minutes, then a re-reading pass |
-| 8 | I9 prebuilt binary | 3:22 + 1:47 of rust-anything builds so far |
-| 9 | I14 `probe` command | 4 hand-written probes in 20 minutes |
-| 10 | I8 compile-once handles | likely decides whether the port is faster at all |
+| 1 | I21 declared domain + domain cost | one decision here turned "use `regress`" into "port V8's regex parser"; gate's held-out step cannot be narrowed today |
+| 2 | I12 `js-compat` runtime crate | the biggest block of work in this port; every TS port needs part of it |
+| 3 | I22 `diff --fn` | S effort; no correctness signal after an hour of porting |
+| 4 | I1 plan only published packages | S effort, every monorepo, 4 of 10 recommendations were noise |
+| 5 | I15 record quality report + literals mined from specs | S–M, every port; 36% of these cases threw |
+| 6 | I18 context budget | three compactions in an hour, each followed by re-reading |
+| 7 | I2 seam discovery + SCC units | removes the first manual reading phase |
+| 8 | I3 generated adapter | 3 of 3 TS libraries ported so far needed one |
+| 9 | I13 pin TZ/locale/runtime in the recording | S, every Date/Intl port |
+| 10 | I23 typed parameters from the adapter's types | M, every port with structured params |
 
-Also strong: I4 (`--from-tests --through`), I17 (errors with paths, S), I19 (UTF-16 mode), I20
-(path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5, I11.
+Also strong: I9 (prebuilt binary), I14 (`probe`), I8 (compile-once handles), I4
+(`--from-tests --through`), I17 (errors with paths, S), I19 (UTF-16 mode), I20 (path aliases), I6
+(brief), I10 (status by language), I7 (docs on generators, incl. the undocumented
+`fuzz --generator`), I5, I11.
