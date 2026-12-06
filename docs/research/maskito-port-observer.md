@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `b1d60689` (23:36:41).
+Coverage so far: events from the first (22:48:27) up to `80085a90` (23:58:29). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -52,6 +52,15 @@ Coverage so far: events from the first (22:48:27) up to `b1d60689` (23:36:41).
 | 23:30:46 | `4ee94d39` | Second context compaction (23 minutes after the first). |
 | 23:34:58–23:36:25 | `77acd650`…`21a6e4a9` | Reads `src/fuzz.rs` and `src/harness.rs` again to learn what held-out inputs look like (F8). |
 | 23:36:33 | `6d68be7d` | Concludes: "Fresh held-out inputs include NaN/±Infinity numbers, random separator strings and random regex sources, so the port must match V8 on all of those." |
+| 23:39:06 | `8bbe0bfd` | Main agent writes `rx.rs`, a JS `RegExp` facade with `lastIndex` semantics, "temporarily backed by `regress`". |
+| 23:39:23–23:43:17 | `59b4e801`…`59cac78f` | Sub-agent creates `/home/user/work/jsre`, generates Unicode identifier tables from Node itself, writes a port of V8's `RegExpParserImpl` (non-Unicode mode). |
+| 23:40:35 | `4086c576` | A V8 message probe runs under the default `node` (prints `v22.23.5`), not Node 24 (F1). |
+| 23:44:41–23:51:03 | `65679f08`, `2749fb97`, `4541214b`, `bf781be1` | Main agent writes `kproc.rs` (shared kit processors), `ktime.rs`, `kdate.rs`, and the number mask module. |
+| 23:45:07 | `dd5586d4` | A compaction (by the events that follow, the regex sub-agent's). |
+| 23:52:49 | `681a4c8b` | Main agent's third compaction (~22 minutes after the second); it re-reads its own port files to recover. |
+| 23:53:12 | `9e892a16` | "now writing the adapter (input checks with the exact JS error messages)" (F9). |
+| 23:56:09, 23:58:05 | `8203c25c`, `ecb464fc` | Sub-agent writes the regex compiler (AST to flat program) and a heap-based backtracking matcher. |
+| 23:57:33–23:58:29 | `060262e9`…`80085a90` | Main agent reads `src/codegen.rs`, `src/wire.rs`, `src/fuzz.rs` to learn how `Vec<u16>` strings cross, and analyses `cases.jsonl` with Python to see which argument types occur (F8, F10). |
 
 ## 2. Friction log
 
@@ -222,6 +231,49 @@ Coverage so far: events from the first (22:48:27) up to `b1d60689` (23:36:41).
   re-read rust-anything's generator source (F8). Context is going to V8 source and maskito source as
   well as rust-anything's, so not all of it is rust-anything's to fix.
 
+### F9. The adapter's own input checks became part of what must be ported
+- **When**: 23:53:12 (`9e892a16`), 23:53:13 (`a0b0af82`), and the adapter's checks read at 23:32:00–23:32:06.
+- **Observation**: the adapter (`projects/rust-adapter/src/maskito.ts`, written by the agent to make
+  maskito bridgeable) validates every field (`checkDateTimeParams`, `fields({...})`, `oneOf(...)`) and
+  throws `TypeError`s such as `params.locale is not supported`. Because the adapter is the bridged unit,
+  the port must reproduce those checks and messages exactly; the agent is now porting code it wrote
+  itself an hour earlier, on top of maskito.
+- **Category**: missing feature (design gap).
+- **Interpretation**: the adapter pattern (also used for Fuse.js, `demo/real-world/fuse-rs/adapter`) has
+  two layers: plain-data conversion and validation, then the library call. Only the second is the
+  library's behaviour. rust-anything has no way to say "this part stays in JS before the call".
+- **Proposals**: a documented adapter shape with a `guard` section that the generated `index.cjs` runs
+  in JS before calling Rust (the glue already has `GUARD_CJS` and per-function `guards` in
+  `src/codegen.rs` ~1490), so the port receives already-validated data; or `bridge --keep-guards <file>`
+  that runs a JS validator in the binding layer. Document it in `languages/typescript.md` next to the
+  adapter advice. Expected effect: the port shrinks to the library, and `diff` still compares the errors
+  (they come from the same JS).
+
+### F10. Understanding the recording needed ad-hoc Python
+- **When**: 23:05:01, 23:12:20, 23:57:52–23:58:29 (`3e1cbaf1`, `28715fa9`, `04a71f0d`, `97134915`).
+- **Observation**: to decide parameter types the agent wrote Python one-liners over `cases.jsonl`:
+  count `$utf16` markers and where they sit (`transform .ok`, `stringifyNumber .ok`), tabulate
+  argument kinds per function (`205 ('parseDate', ('str', 'obj'))`, `11 ('parseDate', ('str', 'list'))`),
+  check that `transformEach` items are all strings.
+- **Category**: missing feature.
+- **Proposal**: `rust-anything cases <crate> --stats` (or a section in `record`'s output and the
+  bridge `README.md`): per function, the JSON kinds seen per argument path, the markers used (`$utf16`,
+  `$bigint`, `$num`, `$date`), throw share and top error types. This answers "what Rust type does this
+  parameter need" without scripts (`src/recording.rs`, `src/main.rs`).
+
+### F1 (update)
+- 23:40:35 (`4086c576`): the regex sub-agent probed V8 error messages with the default `node`, which
+  printed `v22.23.5`, while maskito and the recording use Node 24. The `PATH` fix the main agent made
+  at 22:51 did not carry to the sub-agent's shells. A message that differs between V8 versions would be
+  ported from the wrong oracle. This strengthens the proposal: record the Node version in
+  `recorded-from.json` and have `diff`/`gate` warn when the `node` they start differs.
+
+### F5 (update)
+- Third main-agent compaction at 23:52:49 (`681a4c8b`), ~22 minutes after the second; the agent
+  rebuilds its state by re-reading its own port files (`8c90e953`…`d6469902`). Compactions now come
+  every ~20 minutes, so anything rust-anything can answer in a short command output instead of source
+  reading saves repeated work.
+
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
   task list (analyze → adapter/bridge/record → port → gate/bench → docs) follows the skill's order.
@@ -240,12 +292,15 @@ Coverage so far: events from the first (22:48:27) up to `b1d60689` (23:36:41).
 ## 4. Top improvements (running ranking)
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
    (F7). ~1,500 hand-written lines before the first maskito function; every TS port needs a subset.
-2. Regex support: let a `RegExp` cross as data and ship or name a V8-compatible engine with its known
-   divergences (F6). The largest single cost of this port: a sub-agent re-implementing V8's regex.
-3. Input shaping: one generator shared by `record`/`fuzz`/held-out, a post-record summary of what was
-   drawn and what threw, and a doc of the generator's choices (F8).
-4. Merge the TS recorder's lone-surrogate fix and name file/line/function in recording parse errors (F3).
-5. Context cost: compact docs instead of `src/harness.rs` reading; a short STATUS summary (F5).
-6. Node version mismatch detection against `engines.node`, and Node version in the recording (F1).
-7. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
-8. MCP server availability in cloud sessions / `doctor` (F2).
+2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (or a named crate with known
+   divergences) (F6). Largest single cost: a sub-agent is re-implementing V8's regex parser, compiler
+   and matcher.
+3. Input shaping: one generator for `record`/`fuzz`/held-out, a post-record summary of what was drawn
+   and what threw, a doc of the generator's choices (F8), and `cases --stats` (F10).
+4. Keep adapter validation in the JS glue (guards) so the port is only the library (F9).
+5. Merge the TS recorder's lone-surrogate fix; name file/line/function in recording parse errors (F3).
+6. Record the Node version and warn on mismatch, incl. `engines.node` in `doctor`/`analyze` (F1).
+7. Context cost: short docs/commands in place of reading `src/harness.rs`/`src/fuzz.rs`; a short
+   STATUS summary (F5). Compactions every ~20 minutes.
+8. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
+9. MCP server availability in cloud sessions / `doctor` (F2).
