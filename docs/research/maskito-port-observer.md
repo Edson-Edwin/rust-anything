@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `d41412be` (22:52:12).
+Coverage so far: events from the first (22:48:27) up to `f18728ab` (23:13:56).
 
 ## 1. Timeline
 
@@ -29,7 +29,21 @@ Coverage so far: events from the first (22:48:27) up to `d41412be` (22:52:12).
 | 22:51:42 | `16c2c625` | Starts this observer session. |
 | 22:51:50–22:52:02 | `14192948`, `d0f68ea0` | Reads maskito core (`MaskModel`, processors, utils) and kit number mask source by hand. |
 | 22:52:06 | `90e9ad71` | Runs maskito core Jest: 7 suites pass (~4 s). |
-| 22:52:12 | `be7c218d` | Runs kit and phone Jest (result pending at time of writing). |
+| 22:52:12 | `be7c218d` | Runs kit and phone Jest: all green (core 60, kit 1,275, phone 36 tests). |
+| 22:53:33 | `ed188657` | CLI built (~3.5 min); symlinks it into `/root/.local/bin`; `rust-anything analyze .` in 0.09 s. |
+| 22:53:35 | `0dfe2e1a`, `1a68a98e` | Reads the plan: 10 packages, 298 files, 106 units; 78 ready, 25 caution, 0 blocked, 3 keep. |
+| 22:54:28 | `735fc8be` | Hand-written JS baseline bench of maskito via an esbuild bundle (e.g. number transform 107,763 ns/call, date transform 9,593 ns/call). |
+| 22:55:27–22:56:35 | `b6e0aa35`…`1ba938ac` | Reads kit date/time/date-time/date-range masks, plugins and phone (libphonenumber-js) source by hand. |
+| 22:58:12–23:01:11 | `b3dbc66e`…`3206f581` | Reads rust-anything internals: Fuse.js demo adapter, `src/ts/shape.rs`, `src/fuzz.rs` (held-out), `src/harness.rs` value generator, generated `js.rs`. |
+| 23:02:27–23:02:46 | `99ca1bad`, `0df76c8b` | Own probes of V8 behaviour (`Intl.DateTimeFormat` years, number printing, Annex B regex syntax). |
+| 23:04:20 | `02f5754a` | Writes a plain-data adapter `projects/rust-adapter/src/maskito.ts` (a `MaskSpec` instead of options full of closures and RegExps). |
+| 23:04:31 | `74e62de3` | `rust-anything bridge . projects/rust-adapter/src/maskito.ts --kind napi --name maskito-rs --end-state bindings --batch transform:value`: 12 exports, none kept in TS. |
+| 23:04:48 | `a24111a2` | Bundles the adapter with esbuild (did not try `record` on the `.ts` first, see F4). |
+| 23:04:52 | `fec208fe` | `record --module ... --messages` fails in 0.7 s: `error: unexpected end of hex escape at line 1 column 482` (F3). |
+| 23:07:14 | `6f7e951d` | Porting agent's context compacted (about 19 minutes in; see F5). |
+| 23:07:16–23:12:14 | `ff4c8b72`…`235b6210` | Diagnoses and fixes rust-anything's TS recorder and shadow for lone surrogates in error messages; adds a regression test in `tests/loop.rs`, and checks it fails without the fix. |
+| 23:12:20 | `b4cad3b1` | Rebuilds the CLI; the recording holds 2,630 cases over 12 functions, 6 with `$utf16`. |
+| 23:13:04–23:13:56 | `0d1bf287`…`f18728ab` | Evaluates the `regress` crate (ECMAScript regex) against V8 with a hand-written differential script: 82/86 agree (F6). |
 
 ## 2. Friction log
 
@@ -64,14 +78,103 @@ Coverage so far: events from the first (22:48:27) up to `d41412be` (22:52:12).
   the MCP server starts; consider `rust-anything doctor` saying when the MCP server binary is missing
   from PATH.
 
+### F3. `record` failed on an error message that holds a lone surrogate (tool bug, fixed by the agent in rust-anything)
+- **When**: 23:04:52–23:12:14 (about 7.5 minutes, ~30 tool calls), events `fec208fe`, `545f81e9`, `9ceb78c8`, `8dacf074`, `0d9002c9`, `807e2825`, `ff4c8b72`…`235b6210`.
+- **Trying to**: record the adapter on generated inputs.
+- **What happened**: `rust-anything record rust/maskito-rs --module .../maskito.mjs --messages` printed only
+  `error: unexpected end of hex escape at line 1 column 482` and stopped after 0.7 s. The message names
+  no file and no case. The agent checked every JSON file the run left (`cases.jsonl`,
+  `.rust-anything/record-part.jsonl`, `coverage/*.json`, `record-inputs.json`) with a Python script, and then
+  grepped for `\ud83d`-style escapes. The cause: the generated string pool holds emoji, the adapter
+  builds a `RegExp` from a string cut inside a surrogate pair, and V8's `SyntaxError` message quotes
+  the pattern, e.g. `"error":"Invalid regular expression: /^([\\key_name-1])?(\ud83d?\ude00?)/: Range out of order ..."`.
+  `JSON.stringify` writes the lone surrogate as `\ud83d`, which serde_json refuses.
+- **Resolved**: yes, by changing rust-anything itself on the porting branch: a `thrownMessage` helper in the
+  TS driver (`src/harness.rs`, `ERROR_JS`) turns lone surrogates into U+FFFD with `toWellFormed()`, as the Java
+  driver's `message` already does (`src/codegen_java.rs`); same in `src/shadow.rs`; new test
+  `an_error_message_with_a_lone_surrogate_is_recorded_as_a_port_can_give_it` in `tests/loop.rs`. The
+  agent checked the test fails with the fix removed (`235b6210`). The test first failed for an
+  unrelated reason (`no built library in .../pkg (run rust-anything build ... first)`, `fbab5803`), and the
+  agent had to switch to a different fixture helper.
+- **Category**: tool bug + unclear error message.
+- **Proposals**:
+  1. Merge the fix (on branch `claude/eloquent-brown-o2ljuc`) upstream; the inputs `record` generates
+     itself (emoji in `STRINGS`, `src/harness.rs`) are what triggered it, so any TS unit that echoes an
+     argument in an error message can hit it.
+  2. Every place that reads a recording file with serde_json should wrap the error with the file name
+     and the line, and quote the start of the line (`src/recording.rs`, the case readers in
+     `src/harness.rs`): "cases.jsonl line 568 (fn transform): unexpected end of hex escape at column 482".
+     That turns a ~7-minute hunt into one read.
+  3. A test that bridges a fixture whose function throws `new RegExp(s)` on the generated string pool,
+     for every language whose driver encodes JSON itself (the Java driver had this; TS did not).
+
+### F4. Bundled the adapter with esbuild instead of letting `record` resolve tsconfig paths (possible discoverability gap)
+- **When**: 23:04:37 (`6dc767f3`), 23:04:48 (`a24111a2`).
+- **Observation**: the agent wrote "Node can't run the TS directly (path aliases), so I'll bundle the
+  adapter with esbuild and record from the bundle", and recorded with `--module .../dist/maskito.mjs`.
+  It did not try `record` on the `.ts` first.
+- **Interpretation**: rust-anything's TS driver already has a resolve hook for tsconfig `paths`
+  (`src/harness.rs` around line 3863, `src/ts/tsconfig.rs`), and `languages/typescript.md` line 58 offers
+  `--module dist/x.mjs` or `--node-arg=--import=tsx` without saying that path aliases are handled. Not yet
+  known whether the hook would have worked for maskito (its tsconfig extends `@taiga-ui/tsconfig`).
+  A bundle also means a later edit to maskito's source is not seen by the recording's fingerprint
+  unless the bundle is rebuilt.
+- **Category**: unclear docs (tentative).
+- **Proposal**: in `skills/rust-anything/languages/typescript.md`, say in the `record` section that
+  tsconfig `paths` aliases are resolved by the driver and when a bundle is still needed; if `--module`
+  points at a bundle, have `record` say that the fingerprint covers the unit's `.ts`, not the bundle, and
+  that the bundle must be rebuilt after edits.
+
+### F5. The porting agent's context filled within ~19 minutes
+- **When**: compaction at 23:07:14 (`6f7e951d`).
+- **Observation**: before it, the agent read `docs/STATUS.md` (46 KB, persisted), `docs/types.md`, much of
+  maskito's source (one output was 34.7 KB, persisted at 22:56:20) and several large spans of
+  `src/harness.rs`, `src/fuzz.rs`, `src/codegen.rs` to learn how inputs are generated and how values cross.
+- **Category**: slow step / docs (context cost).
+- **Interpretation**: some of the rust-anything reading answered questions a short doc could:
+  "which generator makes inputs for a TS object type, and what strings are in its pool"
+  (`src/harness.rs` `STRINGS`, `value`), "how do Date/BigInt cross" (`$date`, `$bigint` markers).
+- **Proposal**: a compact "how values are generated and encoded" page (or a `rust-anything explain inputs
+  <crate>` that prints the generator's choices per parameter for a bridged crate), linked from
+  `languages/typescript.md`; and a short STATUS summary at the top of `docs/STATUS.md` so agents need
+  not load 46 KB.
+
+### F6. No help for regex-heavy code: the agent is evaluating a JS regex engine by hand
+- **When**: 23:13:04–23:13:56 (ongoing), events `0d1bf287`, `a3fe2f1b`, `c28f3112`, `49780aad`, `ce589713`, `f18728ab`.
+- **Observation**: maskito masks are built from `RegExp`s (the adapter passes regex sources as strings).
+  `docs/types.md` lists `RegExp` as refused, so the adapter was needed. To port, the agent picked the
+  `regress` crate and wrote its own differential script against V8 (`cmp.mjs`, 86 Annex-B and
+  case-folding patterns): `82/86 agree`. Disagreements: `\u{2}` without `u` flag, and `i`-flag folding
+  of `ſ`, `ı`, `\w` vs `ſ` (regress matches, V8 does not).
+- **Category**: missing feature / maskito-inherent.
+- **Proposal**: rust-anything already knows regex traps (`src/risks.rs` `REGEX_TRAPS`, and pitfalls on
+  .NET casing). Ship a recommended JS-compatible regex path for TS ports: name `regress` in
+  `languages/typescript.md` with its known divergences from V8, and add a `$regexp` marker (source +
+  flags) so a `RegExp` parameter can cross the bridge as data instead of forcing an adapter
+  (`src/codegen.rs` `MARKERS`, `docs/types.md`). The 86-pattern table the agent wrote is a ready
+  regression suite for such a helper.
+
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
   task list (analyze → adapter/bridge/record → port → gate/bench → docs) follows the skill's order.
 - `docs/real-world.md` served as a worked example (vercel/ms, Fuse.js) for a library port with an
   adapter.
+- `analyze` ran in 0.09 s on 298 files and grouped them into 106 units with a status each (22:53:33).
+- `bridge` on the adapter produced a clean scaffold in about a second: 12 exports, none kept in TS,
+  `--batch transform:value` accepted (23:04:31). The agent's note: "The scaffold came out clean".
+- `record` generated 2,630 cases over 12 functions once the surrogate bug was fixed, with
+  `dropped.json` showing nothing dropped and `timed-out.json` empty: the files the agent needed to
+  rule things out were there.
+- The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
+  and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
 ## 4. Top improvements (running ranking)
-1. Detect a Node version mismatch with the project's `engines.node` in `doctor`/`analyze`, and record
-   the Node version with the recording (F1). Impact: medium (silent behaviour differences between
-   Node versions); frequency: every project with `engine-strict`.
-2. Make the MCP server available in cloud sessions, or say clearly in `doctor` that it is not (F2).
+1. Merge the TS recorder's lone-surrogate fix and name the file and line in every recording parse
+   error (F3). Hit on the first `record` of the port; cost ~7.5 minutes and an edit to rust-anything.
+2. Let a `RegExp` cross the bridge as data (`$regexp` marker) and document a V8-compatible regex
+   crate with its known divergences (F6). Removes the need for an adapter on regex-built APIs.
+3. Detect a Node version mismatch with the project's `engines.node` and record the Node version (F1).
+4. A compact doc (or command) on how inputs are generated and values encoded, and a short STATUS
+   summary, to keep agents from reading `src/harness.rs` and 46 KB of STATUS (F5).
+5. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
+6. Make the MCP server available in cloud sessions, or say clearly in `doctor` that it is not (F2).
