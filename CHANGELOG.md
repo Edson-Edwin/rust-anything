@@ -933,6 +933,10 @@
   `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
   again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
   (#1859).
+- A Python bridge raises a port's `Err("KeyError: 5")` with the key the text is the repr of
+  (`5`, `(1, 'a')`, `None`, `b'x'`), and `Err("KeyError: ")` as a bare `KeyError()`, so `args`
+  and the message are the original's. Before, only a str key's repr was read back, and any other
+  key was quoted again (`'5'`).
 
 ## 5.1.1 (2026-12-02)
 

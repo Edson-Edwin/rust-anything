@@ -471,7 +471,7 @@ def make(rebuild):
     let text = text.to_string();
     match kind {
         "TypeError" => e::PyTypeError::new_err(text),
-        "KeyError" => e::PyKeyError::new_err(str_from_repr(&text).unwrap_or(text)),
+        "KeyError" => key_error(text),
         "IndexError" => e::PyIndexError::new_err(text),
         "OverflowError" => e::PyOverflowError::new_err(text),
         "ZeroDivisionError" => e::PyZeroDivisionError::new_err(text),
@@ -486,36 +486,22 @@ def make(rebuild):
     }
 }
 
-fn str_from_repr(text: &str) -> Option<String> {
-    let quote = text.chars().next().filter(|&q| q == '\'' || q == '"')?;
-    let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == quote {
-            return None;
-        }
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let hex = |chars: &mut std::str::Chars<'_>, n: usize| -> Option<char> {
-            let digits: String = chars.take(n).collect();
-            (digits.len() == n).then_some(())?;
-            char::from_u32(u32::from_str_radix(&digits, 16).ok()?)
-        };
-        out.push(match chars.next()? {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'x' => hex(&mut chars, 2)?,
-            'u' => hex(&mut chars, 4)?,
-            'U' => hex(&mut chars, 8)?,
-            e @ ('\\' | '\'' | '"') => e,
-            _ => return None,
-        });
+fn key_error(text: String) -> PyErr {
+    if text.is_empty() {
+        return pyo3::exceptions::PyKeyError::new_err(());
     }
-    Some(out)
+    let key = Python::attach(|py| {
+        let key = py
+            .import("ast")
+            .ok()?
+            .call_method1("literal_eval", (&text,))
+            .ok()?;
+        (key.repr().ok()?.extract::<String>().ok()? == text).then(|| key.unbind())
+    });
+    match key {
+        Some(key) => pyo3::exceptions::PyKeyError::new_err((key,)),
+        None => pyo3::exceptions::PyKeyError::new_err(text),
+    }
 }
 
 /// The native module, kept so `error()` can name `_unpickled_error` for pickle.
