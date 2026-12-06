@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `f18728ab` (23:13:56).
+Coverage so far: events from the first (22:48:27) up to `b1d60689` (23:36:41).
 
 ## 1. Timeline
 
@@ -44,6 +44,14 @@ Coverage so far: events from the first (22:48:27) up to `f18728ab` (23:13:56).
 | 23:07:16–23:12:14 | `ff4c8b72`…`235b6210` | Diagnoses and fixes rust-anything's TS recorder and shadow for lone surrogates in error messages; adds a regression test in `tests/loop.rs`, and checks it fails without the fix. |
 | 23:12:20 | `b4cad3b1` | Rebuilds the CLI; the recording holds 2,630 cases over 12 functions, 6 with `$utf16`. |
 | 23:13:04–23:13:56 | `0d1bf287`…`f18728ab` | Evaluates the `regress` crate (ECMAScript regex) against V8 with a hand-written differential script: 82/86 agree (F6). |
+| 23:15:41 | `4ff32b02` | Starts a background sub-agent to build "a self-contained Rust implementation of JavaScript's `RegExp` ... matching Node 24's V8 exactly" in `/home/user/work/jsre` (F6). |
+| 23:16:03 | `8b532d5c` | Re-records with the fixed CLI: `Recorded 2630 cases (946 threw)`. |
+| 23:16:07–23:21:38 | `b914d623`…`f38023c7` | Downloads V8 sources (regexp parser, compiler, builtins, `string.cc`) from the Node v24.22.3 tree and reads them in chunks (mostly the sub-agent's events, interleaved in the transcript). |
+| 23:20:59–23:26:24 | `3d57661f`…`52688f77` | Probes V8 limits: number printing, locale/TZ (`en-US UTC`), capture limits, stack overflow sizes. |
+| 23:21:45–23:26:44 | `fc2d6e2a`…`1f7c5981` | Writes a JS-semantics substrate by hand in the port: `jstr.rs` (UTF-16 strings, 422 lines), `err.rs`, `jnum.rs` (Number/BigInt, adds `num-bigint`), `jdate.rs`, `core.rs`, `kutil.rs`: 1,983 lines by 23:31 (F7). |
+| 23:30:46 | `4ee94d39` | Second context compaction (23 minutes after the first). |
+| 23:34:58–23:36:25 | `77acd650`…`21a6e4a9` | Reads `src/fuzz.rs` and `src/harness.rs` again to learn what held-out inputs look like (F8). |
+| 23:36:33 | `6d68be7d` | Concludes: "Fresh held-out inputs include NaN/±Infinity numbers, random separator strings and random regex sources, so the port must match V8 on all of those." |
 
 ## 2. Friction log
 
@@ -154,6 +162,66 @@ Coverage so far: events from the first (22:48:27) up to `f18728ab` (23:13:56).
   (`src/codegen.rs` `MARKERS`, `docs/types.md`). The 86-pattern table the agent wrote is a ready
   regression suite for such a helper.
 
+### F6 (update, 23:15–23:36): the regex gap became a V8 regex engine project
+- `4ff32b02` (23:15:41): the agent delegated "a self-contained Rust implementation of JavaScript's
+  `RegExp` and the regex-taking `String.prototype` methods, matching Node 24's V8 exactly" to a
+  sub-agent, after `regress` disagreed with V8 on 4/86 patterns. From 23:16 the transcript is full of
+  V8 source reading (`regexp-parser.cc`, 3,288 lines; `regexp-compiler.cc`; `regexp-replace.tq`;
+  `string.cc` `GetSubstitution`), downloaded from `raw.githubusercontent.com/nodejs/node/v24.22.3/deps/v8`.
+- Interpretation: this is the single largest cost of the port so far, and it comes from two things
+  rust-anything could change: no `RegExp` crossing (adapter needed) and inputs that exercise the regex
+  parser on arbitrary strings (F8). Every TS library that builds regexes from user data will hit it.
+
+### F7. The agent hand-wrote a JS runtime layer (strings, numbers, dates, errors) inside the port
+- **When**: 23:21:45–23:31:12, events `fc2d6e2a` (`jstr.rs`), `92f8b324` (`err.rs`), `49110177`
+  (`cargo add num-bigint`), `8ce2923e` (`jnum.rs`), `9137bbac` (`jdate.rs`), `1f7c5981` (`kutil.rs`).
+- **Observation**: before porting a single maskito function, the agent wrote ~1,500 lines of
+  JS-semantics helpers: UTF-16 strings as `Vec<u16>` with `slice`/`indexOf`/`replace`/`padStart` and
+  `GetSubstitution` (`$&`, `$1`), JS error classes, `String(n)` / `Number(s)` / `BigInt(s)` and mixed
+  BigInt-Number comparison, `Date` time-value math with V8's `MakeDay` limits. It probed V8 for each
+  (`p2.js`…`p9.js`). The generated `src/js.rs` it inspected (`051d7c3b`) offers JSON codec helpers,
+  `sort`, `utf16_string`, number output, but not these operations.
+- **Category**: missing feature.
+- **Interpretation**: rust-anything's earlier ports (Prettier, Fuse.js, vercel/ms, x18n) each needed
+  parts of the same layer; `docs/pitfalls.md` already records lessons for number formatting (zmij) and
+  `.NET` casing that such a layer would encode once.
+- **Proposal**: a published runtime crate (e.g. `rust-anything-js`) that `bridge` adds for TS units
+  and that the TS guide points to: UTF-16 `JsString` with the `String.prototype` methods and exact
+  `GetSubstitution`, `Number::toString`/`parseFloat`/`Number()` coercion, BigInt parse/compare, `Date`
+  math (UTC and local with a fixed TZ), `Intl` subsets that are fixed under `en-US`, and error kinds that
+  map to the `error_type` the recorder keeps. Seed it from `src/codegen.rs`'s `js.rs` template and
+  the demo ports. Files: new crate under `crates/`, `src/codegen.rs` (dependency + re-export),
+  `skills/rust-anything/languages/typescript.md`.
+
+### F8. Generated and held-out inputs made the port's scope "all of V8" (input shaping)
+- **When**: 23:18:51–23:19:00 (`03401ee6`, `9f16ef67`), 23:34:58–23:36:33 (`77acd650`…`6d68be7d`).
+- **Observation**: the adapter types mask patterns and separators as `string`; the generator fills
+  them from its pool (emoji, Greek, paths) and the held-out step perturbs them, so recorded cases are
+  dominated by odd inputs: 946 of 2,630 cases threw (`8b532d5c`), many with V8 `SyntaxError: Invalid
+  regular expression` messages. With `--messages` (the agent's choice) the port must reproduce V8's
+  regex parse errors on random strings. The agent read `src/fuzz.rs` (`change_char`, `perturb_value`,
+  `from_generator`) and `src/harness.rs` (`generate_cases_salted`, `args_for`, `shaped`, `STRINGS`) twice
+  to learn this, across a compaction.
+- **Category**: missing feature + unclear docs.
+- **Interpretation**: the check is doing its job (a port must match on what the signature allows), but
+  the only lever offered is the signature. `fuzz --generator COMMAND` exists (`src/main.rs` ~316); the
+  agent did not find whether `record` and `gate`'s held-out step can use the same generator.
+- **Proposals**:
+  1. Print, after `record`, a per-function summary of what the generator drew (share of throws, top
+     error messages): "transform: 41% threw, 312 x SyntaxError Invalid regular expression". That
+     surfaces "your inputs mostly test the error path" immediately (`src/harness.rs`, record outcome).
+  2. Let one input generator serve `record`, `fuzz` and `gate`'s held-out step, configured once in
+     `rust-anything.json` (e.g. `"generator": "node gen.mjs"`), and document it in the TS guide.
+  3. A short doc section "what the generator draws for each TS type" (strings pool, numbers incl.
+     NaN/±Infinity, unions, objects) so agents do not read `src/harness.rs`/`src/fuzz.rs` (see F5).
+  4. In the TS guide, state the trade-off of `--messages`: exact error messages make every throwing
+     input a parity target.
+
+### F5 (update)
+- Second compaction at 23:30:46 (`4ee94d39`), ~42 minutes into the session; after it the agent
+  re-read rust-anything's generator source (F8). Context is going to V8 source and maskito source as
+  well as rust-anything's, so not all of it is rust-anything's to fix.
+
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
   task list (analyze → adapter/bridge/record → port → gate/bench → docs) follows the skill's order.
@@ -165,16 +233,19 @@ Coverage so far: events from the first (22:48:27) up to `f18728ab` (23:13:56).
 - `record` generated 2,630 cases over 12 functions once the surrogate bug was fixed, with
   `dropped.json` showing nothing dropped and `timed-out.json` empty: the files the agent needed to
   rule things out were there.
+- Re-recording after the fix was one command and 1 s: `Recorded 2630 cases (946 threw)` with a per-function count.
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
 ## 4. Top improvements (running ranking)
-1. Merge the TS recorder's lone-surrogate fix and name the file and line in every recording parse
-   error (F3). Hit on the first `record` of the port; cost ~7.5 minutes and an edit to rust-anything.
-2. Let a `RegExp` cross the bridge as data (`$regexp` marker) and document a V8-compatible regex
-   crate with its known divergences (F6). Removes the need for an adapter on regex-built APIs.
-3. Detect a Node version mismatch with the project's `engines.node` and record the Node version (F1).
-4. A compact doc (or command) on how inputs are generated and values encoded, and a short STATUS
-   summary, to keep agents from reading `src/harness.rs` and 46 KB of STATUS (F5).
-5. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
-6. Make the MCP server available in cloud sessions, or say clearly in `doctor` that it is not (F2).
+1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
+   (F7). ~1,500 hand-written lines before the first maskito function; every TS port needs a subset.
+2. Regex support: let a `RegExp` cross as data and ship or name a V8-compatible engine with its known
+   divergences (F6). The largest single cost of this port: a sub-agent re-implementing V8's regex.
+3. Input shaping: one generator shared by `record`/`fuzz`/held-out, a post-record summary of what was
+   drawn and what threw, and a doc of the generator's choices (F8).
+4. Merge the TS recorder's lone-surrogate fix and name file/line/function in recording parse errors (F3).
+5. Context cost: compact docs instead of `src/harness.rs` reading; a short STATUS summary (F5).
+6. Node version mismatch detection against `engines.node`, and Node version in the recording (F1).
+7. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
+8. MCP server availability in cloud sessions / `doctor` (F2).
