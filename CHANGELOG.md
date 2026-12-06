@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A Python bridge raises a port's `Err("KeyError: 'D'")` as `KeyError('D')`, so its message is
+  `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
+  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`.
 - The Port and Diff pages, the FAQ and the skill say that in a Swift crate a panic is a trap and
   matches a recorded trap, and only a trap. Before, they said a Rust panic never matches a
   recorded error, which is not what Swift crates do (#1655).
