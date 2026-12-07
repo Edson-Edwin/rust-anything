@@ -2,7 +2,7 @@
 //! `extern "C"` replacement can take over: scalars and `const char *` in, scalars out.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use tree_sitter::Node;
@@ -487,27 +487,32 @@ pub fn typedefs(root: &Path) -> HashMap<String, String> {
 /// (`typedef struct AVRational { int num, den; } AVRational;`), by the name a declaration uses
 /// (`AVRational`, `struct AVRational`).
 fn project_types(root: &Path) -> (HashMap<String, String>, HashMap<String, Fields>) {
-    let mut raw = HashMap::new();
-    let mut bodies = HashMap::new();
-    let mut aliases = HashMap::new();
-    for entry in crate::walk::builder(root)
+    let files: Vec<PathBuf> = crate::walk::builder(root)
         .require_git(false)
         .build()
         .flatten()
-    {
-        if !entry
-            .path()
-            .extension()
-            .is_some_and(|e| e == "h" || e == "c")
-        {
-            continue;
-        }
-        if let Ok(source) = std::fs::read_to_string(entry.path()) {
-            let Some(tree) = syntax::parse(&language(), &source) else {
-                continue;
-            };
-            collect_typedefs_in(tree.root_node(), &source, &mut raw);
-            collect_structs(tree.root_node(), &source, &mut bodies, &mut aliases);
+        .map(ignore::DirEntry::into_path)
+        .filter(|p| p.extension().is_some_and(|e| e == "h" || e == "c"))
+        .collect();
+    // Parse in parallel; fold the files in walk order, so a name defined twice resolves as it did
+    // one file at a time.
+    let parsed = crate::analyze::par_map(&files, 8 << 20, |path| {
+        let source = std::fs::read_to_string(path).ok()?;
+        let tree = syntax::parse(&language(), &source)?;
+        let (mut raw, mut bodies, mut aliases) = Default::default();
+        collect_typedefs_in(tree.root_node(), &source, &mut raw);
+        let opaque = collect_structs(tree.root_node(), &source, &mut bodies, &mut aliases);
+        Some((raw, bodies, aliases, opaque))
+    });
+    let mut raw = HashMap::new();
+    let mut bodies = HashMap::new();
+    let mut aliases = HashMap::new();
+    for (r, b, a, opaque) in parsed.into_iter().flatten() {
+        raw.extend(r);
+        bodies.extend(b);
+        aliases.extend(a);
+        for name in opaque {
+            bodies.remove(&name);
         }
     }
     let mut out = HashMap::new();
@@ -634,7 +639,7 @@ fn collect_structs(
     source: &str,
     bodies: &mut HashMap<String, Fields>,
     aliases: &mut HashMap<String, String>,
-) {
+) -> Vec<String> {
     let mut opaque = Vec::new();
     syntax::walk(root, |node| match node.kind() {
         "struct_specifier" if node.child_by_field_name("body").is_some() => {
@@ -672,9 +677,10 @@ fn collect_structs(
         }
         _ => {}
     });
-    for name in opaque {
-        bodies.remove(&name);
+    for name in &opaque {
+        bodies.remove(name);
     }
+    opaque
 }
 
 /// Makes `exports` read these typedefs and structs on this thread, for the project `root` it is
@@ -1674,6 +1680,106 @@ mod tests {
                 .unwrap()
                 .contains("pointer to a pointer")
         );
+    }
+
+    #[test]
+    fn project_types_parsed_in_parallel_match_one_file_at_a_time() {
+        let root = std::env::temp_dir().join(format!("ra-types-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The same names defined in many files, a struct made opaque by a later file, and a
+        // typedef chain: what wins depends on the order the files are folded in.
+        for i in 0..40 {
+            let ty = ["int", "long", "unsigned char"][i % 3];
+            let opaque = if i % 7 == 0 {
+                "struct s0 { int *p; };\n"
+            } else {
+                ""
+            };
+            let text = format!(
+                "typedef {ty} Dup;\ntypedef Dup Chain{i};\nstruct s{i} {{ Dup a; int b; }};\n\
+                 struct s0 {{ Dup x; }};\ntypedef struct s{i} Alias{};\n{opaque}",
+                i % 5
+            );
+            std::fs::write(root.join(format!("f{i}.h")), text).unwrap();
+        }
+        let (mut raw, mut bodies, mut aliases) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for entry in crate::walk::builder(&root)
+            .require_git(false)
+            .build()
+            .flatten()
+        {
+            if entry.path().extension().is_some_and(|e| e == "h") {
+                let source = std::fs::read_to_string(entry.path()).unwrap();
+                let tree = syntax::parse(&language(), &source).unwrap();
+                collect_typedefs_in(tree.root_node(), &source, &mut raw);
+                collect_structs(tree.root_node(), &source, &mut bodies, &mut aliases);
+            }
+        }
+        let (types, structs) = project_types(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        // The folded `raw` resolves through chains; compare the entries that need no resolving.
+        assert_eq!(
+            types.get("Dup"),
+            raw.get("Dup").filter(|t| scalar(t).is_some())
+        );
+        assert!(types.len() >= 2);
+        for (name, fields) in &bodies {
+            if let Some(got) = structs.get(name) {
+                assert_eq!(got.len(), fields.len(), "{name}");
+            }
+        }
+        assert_eq!(
+            structs.contains_key("struct s0"),
+            bodies.contains_key("struct s0")
+        );
+        // An alias is there only when the struct it names is (`struct s0` may end up opaque).
+        assert_eq!(
+            structs.contains_key("Alias0"),
+            aliases
+                .get("Alias0")
+                .is_some_and(|target| structs.contains_key(target))
+        );
+    }
+
+    #[test]
+    fn an_opaque_struct_drops_earlier_files_and_a_later_definition_restores_it() {
+        let int_x: Fields = vec![("int".into(), "x".into())];
+        // The walk is not sorted: write the files, read the order they are walked in, then give
+        // the first walked file the definition, the second the opaque one and the third a
+        // redefinition.
+        let texts = [
+            "struct S { int x; };\n",
+            "struct S { int *p; };\n",
+            "struct S { int x; };\n",
+        ];
+        let root = std::env::temp_dir().join(format!("ra-opaque-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.h", "b.h", "c.h"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let walked: Vec<PathBuf> = crate::walk::builder(&root)
+            .require_git(false)
+            .build()
+            .flatten()
+            .map(ignore::DirEntry::into_path)
+            .filter(|p| p.extension().is_some_and(|e| e == "h"))
+            .collect();
+        assert_eq!(walked.len(), 3);
+        for (path, text) in walked.iter().zip(texts) {
+            std::fs::write(path, text).unwrap();
+        }
+        // Definition, then opaque: gone. Empty the last file instead of removing it, so its
+        // directory entry (and so the walk order) stays put when it is rewritten below.
+        std::fs::write(&walked[2], "").unwrap();
+        let (_, structs) = project_types(&root);
+        assert!(!structs.contains_key("struct S"), "{structs:?}");
+        // Definition, opaque, then a redefinition: the last one stands.
+        std::fs::write(&walked[2], texts[2]).unwrap();
+        let (_, structs) = project_types(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(structs.get("struct S"), Some(&int_x));
     }
 
     #[test]

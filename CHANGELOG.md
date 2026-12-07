@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `obligations` on a Python repository is 11 to 20% faster, with the same ledger: each file is
+  parsed once and the facts, the surface and the imports read from that tree, instead of four
+  times, and the tree walks no longer allocate a list per node. django 6.1.4 and sympy 1.14.0 give
+  byte-identical `obligations --json` and `--evidence` output (#1878 by @kolinabir).
+- `analyze` no longer runs files in languages other than TypeScript through the TypeScript type
+  scanner, and on a Python project it reads each unit's exports on up to 8 threads. The output is
+  byte-identical. Median of 5 runs: on django `analyze` went from 1.27 s to 0.85 s, on sympy from
+  3.15 s to 1.60 s (#1871 by @kolinabir).
+- `analyze`, `obligations` and `bridge` are faster on large C repositories, with the same output.
+  The typedefs and structs of the project were read by parsing every `.c` and `.h` file one after
+  the other before the scan; they are now parsed on up to 8 threads and applied in the same order.
+  Median of 3 runs on redis: `obligations` 5.4 s to 3.5 s, `analyze --whole-app` 3.3 s to 1.6 s
+  (#1870 by @kolinabir).
 - The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
   when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
   what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the
