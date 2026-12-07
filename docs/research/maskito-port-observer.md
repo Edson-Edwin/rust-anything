@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `a6386a9f` (00:33:35, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -85,6 +85,13 @@ Coverage so far: events from the first (22:48:27) up to `a6386a9f` (00:33:35, 20
 | 00:31:37–00:32:05 | `7446084d`, `476be123` | Measures mimalloc by hand in `prof.rs`: "mimalloc buys only 15–20%. The real cost is the work itself". |
 | 00:32:30–00:32:49 | `7fdc4a03`, `34122dae` | Per-call profile of `parseDate`: 26% ISO formatting with `format!`, 15% param validation, 13% number parsing. |
 | 00:33:13 | `db1d74dc` | "The engine has passed 200,000 random cases against V8 with zero differences" (regex sub-agent); reads its API to swap out `regress`. |
+| 00:33:43 | `5f32e210` | jsre vs V8 on 9,640 maskito-derived patterns: 0 differ. |
+| 00:33:58 | `b10623bb` | "jsre is self-contained with flat `super::` paths, so it can be vendored as a module (a path dependency would be refused by the cheat guard)" (F18). Drafts a new `rx.rs` on jsre. |
+| 00:35:27–00:36:29 | `b9f5d571`…`17f704a8` | Extends the wire fix to the input direction (tag 8 both ways, marker-shaped plain objects fall back to JSON) and the test; checks red without it ("Error: the JSON path ran"). |
+| 00:36:38–00:39:45 | `1c2cd32d`, `a12c9fb4` | CLI release rebuild (2 min 59 s) + `refresh` + `build` + `diff`: "Same 93 regex-message differences, nothing new" (F19). |
+| 00:39:56–00:42:37 | `0f9dc373`…`6cf6c6e2` | Optimises the port: UTF-16 literals built at compile time (`w!` macro), allocation-free param checks; "Wall-clock is too noisy with the machine loaded, so I'll compare callgrind instruction counts instead"; `parseTime` 105.0M → 77.8M instructions, `parseDate` 143.6M → 127.9M. |
+| 00:42:00 | `ce1555b3` | Regex sub-agent's full-BMP case-folding comparison: 65,536 code units, `differ: 0` (15 min 17 s). |
+| 00:42:14 | `9f4cb8ad` | jsre bench: `/^\d{2}\/\d{2}$/` exec 31–39 ns. |
 
 ## 2. Friction log
 
@@ -413,6 +420,41 @@ Coverage so far: events from the first (22:48:27) up to `a6386a9f` (00:33:35, 20
   call stack size exceeded`: maskito inputs can reach V8's stack limits in several places, so a per-case
   timeout in `diff` matters for this kind of library beyond the one recursion found at 00:13.
 
+### F18. The cheat guard refuses a path dependency, so a reusable helper crate must be copied into the port
+- **When**: 00:33:58 (`b10623bb`), 00:36:33 (`efe14c21`, a scratch crate testing `src/port/jsre/` as a module).
+- **Observation**: the regex engine was written as its own crate (`/home/user/work/jsre`, with its own
+  tests and oracle). To use it, the agent plans to vendor its sources under `src/port/jsre/` because
+  "a path dependency would be refused by the cheat guard". The sub-agent was instructed to keep
+  `super::`-only paths for exactly this reason (`b909e37d`: "The module tree is flat and uses
+  `super::`/`self::` paths only, so the files can be copied into another crate as a module").
+- **Category**: missing feature (guard design).
+- **Interpretation**: the guard refuses path dependencies so that a port cannot hide a lookup table
+  in another crate (`docs/pitfalls.md`, "The cheat guard stopped reading where a heuristic said to").
+  Vendoring keeps the guard's view but duplicates the crate and its tests, and makes F7's shared
+  runtime crate impossible to depend on by path.
+- **Proposal**: let the guard follow path dependencies (scan their `.rs` files with the same rules,
+  print them in the verdict) instead of refusing them, or accept crates from crates.io plus an allowlist
+  in `rust-anything.json` (`"trusted_deps": ["jsre"]`) that `gate` prints. Files: `src/gate.rs` (or the
+  cheat guard module), `docs/pitfalls.md` entry update.
+
+### F19. Every fix to rust-anything cost a 2–3 minute release rebuild before the port could be re-checked
+- **When**: 22:50:08 (initial, ~3.5 min), 23:12:20 (1 min 47 s), 00:23:36 (1 min 59 s), 00:36:38 (2 min 59 s).
+- **Observation**: the agent rebuilt `rust-anything` in release mode after each change to the tool
+  (F3, F15 twice), then `refresh`/`build`/`diff`. Four rebuilds so far, ~10 minutes, partly in parallel
+  with other work.
+- **Category**: slow step.
+- **Proposal**: a documented dev loop for changing rust-anything while porting: `cargo build` (debug)
+  is enough for `refresh`/`diff` (codegen and drivers are not hot), or a `[profile.release]` with
+  `incremental = true`/`codegen-units` tuned for local edits; say so in `CONTRIBUTING.md`. Also, the
+  generated glue templates could be read from disk in a dev mode (`RUST_ANYTHING_TEMPLATES=src/`) so
+  a template fix needs no rebuild at all.
+
+### F16 (update)
+- 00:41:30 (`1b72f717`): "Wall-clock is too noisy with the machine loaded, so I'll compare callgrind
+  instruction counts instead". The agent switched to instruction counts on its own; `bench` offers no
+  such mode. Proposal addition: `bench --instructions` (callgrind or `perf stat -e instructions`) for
+  stable comparisons on a shared machine.
+
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
   task list (analyze → adapter/bridge/record → port → gate/bench → docs) follows the skill's order.
@@ -437,25 +479,27 @@ Coverage so far: events from the first (22:48:27) up to `a6386a9f` (00:33:35, 20
 - `bench` refused to count functions whose cases do not match ("their time is the cost of failing,
   not of the work"), which kept a misleading number out of the overall.
 - The red-without-fix habit held for the second tool fix too (F15).
+- The regex sub-agent's oracle approach (V8 as the oracle, generators for random/dense/maskito-derived/
+  string/class/full-BMP cases, a `diff.js` that names the first differing field) mirrors
+  rust-anything's own record/diff discipline at a lower level, and reached 0 differences on
+  200,000+ random cases and all 65,536 BMP code units.
 - Re-recording after the fix was one command and 1 s: `Recorded 2630 cases (946 threw)` with a per-function count.
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
 ## 4. Top improvements (running ranking)
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
-   (F7). ~1,500 hand-written lines before the first maskito function, now also the hot path in the
-   profile (`format!` in ISO dates, number parsing).
-2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). The sub-agent's `jsre`
-   (200,000 random cases, 0 differences) and its oracle are a ready candidate.
+   (F7), usable as a dependency, which needs F18.
+2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6); `jsre` and its oracle
+   are a ready candidate.
 3. `diff` per-case timeout and progress (F12).
-4. Generated glue bugs found by this port: lone surrogates in error messages (F3), markers on the
-   binary wire (F15). Both fixed on the porting branch with tests; merge them.
-5. `bench`: load check and a port-only timing column so advice distinguishes crossing cost from
-   port cost (F16).
-6. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
+4. Merge the two generated-glue fixes made on the porting branch (F3, F15), with their tests.
+5. Let the cheat guard scan path dependencies instead of refusing them (F18).
+6. `bench`: load check, port-only timing, instruction-count mode (F16).
+7. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
    per-group mismatch examples / `diff --group` (F8, F10, F14).
-7. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
-8. Keep adapter validation in the JS glue (F9).
-9. Batches over `Vec<u16>`, `refresh --no-batch`, allocator not tied to batches (F11, F17).
-10. Context cost: short docs/commands instead of source reading; compactions every ~20 minutes (F5).
-11. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
+8. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
+9. Keep adapter validation in the JS glue (F9).
+10. Batches over `Vec<u16>`, `refresh --no-batch`, allocator not tied to batches (F11, F17).
+11. Faster dev loop when fixing rust-anything mid-port (F19); context cost (F5).
+12. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
