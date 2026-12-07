@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `a409c5f2` (~01:01, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -99,6 +99,11 @@ Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 20
 | 00:46:11 | `8a5573fd` | Compaction (the sub-agent's, by the events that follow). |
 | 00:48:18–00:52:03 | `d0ba75b2`…`d799c589` | Changes rust-anything's batch codegen (`src/codegen_batch.rs`): `Vec<u16>` results (napi), structured parameters read as JSON markers; restores the `transform:value` batch, which brings mimalloc back; checks batch vs per-item on 50 specs and a lone-surrogate result; extends `tests/native.rs` (F11, F17). |
 | 00:51:12–00:51:15 | `aed4f089`, `11b36ec5` | Before changing `napi_string_batches_cross_joined` (which pinned "a lone-surrogate item silently became U+FFFD"), searches `DECISIONS.md` for a recorded decision (L6: lossless codec). |
+| 00:52:23–00:54:06 | `f4cda944`…`9c8e7fbc` | Batch test fails once on napi's own conversion (`Unknown JS variables cannot be represented as a serde_json::Value`); fixed; unit test for the generator added. |
+| 00:55:34 | `bb043b18` | Compaction (main agent). Afterwards it greps its own session log again to recover context (`34f0cbb6`, 00:56:20). |
+| 00:55:51–00:56:08 | `a6534516`…`589b0983` | Updates `docs/how-it-works.md` (batch section) and the `--batch` help text in `src/main.rs` for code-unit results, structured parameters and the lone-surrogate refusal. |
+| 00:56:29–01:00:29 | `70b99a88`…`647cdeaf` | Adds a per-case watchdog to `diff` in rust-anything: the driver reports each case it starts (`src/process.rs` `output_watched`, `PROGRESS_END`; `DIFF_JS` in `src/harness.rs`), and a new test `diff_stops_a_port_that_loops` in `tests/loop.rs` plants `while (n === 7) {}` (F12). |
+| 00:57:19–01:01:06 | `838e4e0a`…`ce941322` | Regex sub-agent restructures jsre's VM for the maskito workload: e.g. `exec /^[\,\б\ю\.]/ on ""` 324 → 111 instructions. |
 
 ## 2. Friction log
 
@@ -345,6 +350,8 @@ Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 20
   list such cases first. Lost: ~13 minutes, most of it waiting.
 
 ### F13. The recording does not remember how it was made
+- **Second occurrence**: 00:56:20 (`34f0cbb6`), after another compaction, the agent read its own
+  session log with Python to recover what it had been doing.
 - **When**: 00:16:21–00:16:46, events `420ee0f1`, `40927a4e`, `6056c62a`, `0fa2c18c`, `430ba0a4`.
 - **Observation**: after several compactions, to re-record with extra inputs the agent needed the
   flags it had used (`--module .../dist/maskito.mjs --messages`). `recorded-from.json` keeps the unit,
@@ -436,6 +443,16 @@ Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 20
   the batch feature had not been exercised with UTF-16 or marker-bearing data before; the joined-string
   path replaced lone surrogates without a word, which contradicts L6.
 
+### F12 (update 2): the agent is adding the watchdog to `diff` itself
+- 00:56:29 (`70b99a88`): "Checking how `diff` runs its driver, to see whether it can get the hung-case
+  watchdog that `record` already has (a gap the maskito port ran into)." 00:57:36 (`eeb52dec`): "Adding a
+  per-case watchdog to `diff` (a looping port currently hangs it with no hint of which case), then a test
+  that plants a port looping on one input." Implementation in `src/process.rs` (`Watched`,
+  `output_watched`) and `src/harness.rs` (`DIFF_JS` reports each case it starts); test
+  `diff_stops_a_port_that_loops` in `tests/loop.rs` (running at 01:00). Fourth rust-anything change on
+  the porting branch. Note: the Java/Go/C# drivers already honour `RUST_ANYTHING_PROGRESS`
+  (`src/codegen_go.rs:2029`, `src/codegen_csharp.rs:888`); the Node `diff` driver did not.
+
 ### F12 (update)
 - At 00:32:41 (`6c20c357`) the agent probed V8 on `/(?:a?){99999999999}/` and saw `RangeError: Maximum
   call stack size exceeded`: maskito inputs can reach V8's stack limits in several places, so a per-case
@@ -515,17 +532,17 @@ Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 20
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
    (F7), usable as a dependency, which needs F18.
 2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). `jsre` made the port
-   reach 16,256/16,256; it and its oracle are a ready candidate.
-3. Merge the generated-glue fixes made on the porting branch (F3 lone surrogates in errors, F15
-   markers on the binary wire, F11/F17 batches with `Vec<u16>` and marker parameters), with their
-   tests. Three tool bugs found by one real port.
-4. `diff` per-case timeout and progress (F12).
-5. Let the cheat guard scan path dependencies instead of refusing them (F18).
-6. `bench`: load check, port-only timing, instruction-count mode (F16).
-7. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
+   reach 16,256/16,256.
+3. Merge the four rust-anything changes made on the porting branch, each with a test that fails
+   without it: lone surrogates in recorded errors (F3), markers on the binary wire (F15), batches with
+   `Vec<u16>` results and marker parameters (F11/F17), `diff` per-case watchdog (F12).
+4. Let the cheat guard scan path dependencies instead of refusing them (F18).
+5. `bench`: load check, port-only timing, instruction-count mode (F16).
+6. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
    per-group mismatch examples / `diff --group` (F8, F10, F14).
-8. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
-9. Keep adapter validation in the JS glue (F9).
-10. `refresh --no-batch` and an error that says what to do; allocator not tied to batches (F11, F17).
-11. Faster dev loop when fixing rust-anything mid-port (F19); context cost (F5).
-12. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
+7. Save the record command (+ Node version, TZ) and `record --again`; a session-state note an agent can
+   reread after compaction (F13, F1, F5).
+8. Keep adapter validation in the JS glue (F9).
+9. `refresh --no-batch` and an error that says what to do; allocator not tied to batches (F11, F17).
+10. Faster dev loop when fixing rust-anything mid-port (F19).
+11. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
