@@ -1,6 +1,7 @@
 {
   "observed_session": "session_01Hb684KH9ocnKBjJoP1nH6Q",
-  "last_event_id": "a409c5f2-8391-4092-a9c5-6a1cbcf85686",
-  "last_event_time": "2026-12-07T01:01:06Z",
-  "quiet_checks": 0
+  "last_event_id": "e600e550-599d-472c-9cb4-ef49df13eb75",
+  "last_event_time": "2026-12-07T01:43:32Z",
+  "quiet_checks": 0,
+  "final_summary_requested_later": true
 }
