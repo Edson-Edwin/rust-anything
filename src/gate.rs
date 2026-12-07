@@ -2055,6 +2055,7 @@ fn recording_check(
         ));
     }
     notes.extend(verified.notes.iter().cloned());
+    notes.extend(crate::recording::one_zone_note(crate_dir, manifest));
     notes.extend(crate::explore::gate_notes(crate_dir, manifest));
     let how = match (verified.generated, verified.dropped) {
         (Some(g), Some(d)) => format!("; record generated {g} and dropped {d}"),
@@ -5311,6 +5312,27 @@ mod guard_tests {
             "{notes:?}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gate_says_a_unit_that_reads_local_time_was_recorded_in_one_zone() {
+        let (dir, m) = crate_with("gate-one-zone", "1");
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => new Date(x).getHours()\n",
+        )
+        .unwrap();
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        let mut notes = Vec::new();
+        let c = recording_check(&dir, &m, &GateOptions::default(), &mut notes).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(c.passed, "a note, not a failure: {c:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("reads local time (lib.ts:1)")),
+            "{notes:?}"
+        );
     }
 
     /// A repository `R` and its crate `R/rust/unit` bridged for `src/a.ts` (exports `f` and `g`),

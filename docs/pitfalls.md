@@ -402,7 +402,11 @@ port read them as UTC; the 16,256 cases, recorded with `TZ=UTC`, matched, as the
 any port that ignores the zone. Record and replay code that reads local time in more than one zone
 (one with summer time and an offset that is not whole hours, one where midnight falls in a gap)
 before calling it the same, with inputs at the zone's changes of offset (the Maskito crate's
-`scripts/zone-edges.mjs` writes them).
+`scripts/zone-edges.mjs` writes them). Nothing in the tool knew the zone: `recorded-from.json` did
+not save it, and `diff` replayed in whatever zone the shell had, so a recording made in UTC and
+replayed in Berlin failed a right port with no word of why. `record` now saves `time_zone`, `verify`
+notes a run in another zone (DECISIONS R8), and `gate` notes a TS/JS unit that reads local time.
+A note is all the tool can give: one recording holds one zone.
 
 **A value the original makes when its module loads was made at the first call.** Maskito makes its
 default min and max dates and its `Intl.DateTimeFormat` in the zone its module loads in, and keeps

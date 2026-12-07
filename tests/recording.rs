@@ -125,6 +125,90 @@ fn diff_on_a_stale_recording_exits_1_even_when_every_case_matches() {
     assert_eq!(stale.status.code(), Some(1), "{stale:?}");
 }
 
+#[test]
+fn diff_names_the_time_zone_of_a_recording_made_in_another() {
+    if !common::have("python3") {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("rust-anything-zone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"clock\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("clock.py"),
+        "import time\n\n\ndef hour(t: int) -> int:\n    return time.localtime(t).tm_hour\n",
+    )
+    .unwrap();
+    let crate_dir = root.join("port");
+    let run = |tz: &str, args: &[&std::ffi::OsStr]| {
+        common::cli().env("TZ", tz).args(args).output().unwrap()
+    };
+    let bridged = run(
+        "UTC",
+        &[
+            "bridge".as_ref(),
+            root.as_os_str(),
+            "clock.py".as_ref(),
+            "--out".as_ref(),
+            crate_dir.as_os_str(),
+        ],
+    );
+    assert!(bridged.status.success(), "{bridged:?}");
+    let recorded = run("UTC", &["record".as_ref(), crate_dir.as_os_str()]);
+    assert!(recorded.status.success(), "{recorded:?}");
+    let from = crate_dir.join(recording::RECORDED_FROM);
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&from).unwrap()).unwrap();
+    // A port that follows the zone, as the original does.
+    common::mark_built(&crate_dir);
+    let lib = Manifest::load(&crate_dir).unwrap().lib_name();
+    std::fs::write(
+        crate_dir.join("python").join(lib).join("__init__.py"),
+        "import time\n\n\ndef hour(t):\n    return time.localtime(t).tm_hour\n",
+    )
+    .unwrap();
+    let same = run("UTC", &["diff".as_ref(), crate_dir.as_os_str()]);
+    let other = run("Asia/Kolkata", &["diff".as_ref(), crate_dir.as_os_str()]);
+    // A recording made before `record` saved the zone.
+    let zone = saved.as_object_mut().unwrap().remove("time_zone");
+    std::fs::write(&from, saved.to_string()).unwrap();
+    let older = run("UTC", &["diff".as_ref(), crate_dir.as_os_str()]);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(zone, Some(serde_json::json!({ "TZ": "UTC" })));
+    let [same, other, older] = [same, other, older].map(|out| {
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    });
+    assert_eq!(same.0, Some(0), "{}", same.1);
+    assert!(!same.1.contains("time zone"), "{}", same.1);
+    // The port is right and fails: the cases hold UTC hours. The note says why.
+    assert_eq!(other.0, Some(1), "{}", other.1);
+    assert!(
+        other.1.contains(
+            "Note: the recording was made in `TZ=UTC` and this run is in `TZ=Asia/Kolkata`"
+        ) && other.1.contains("run with `TZ` set to `UTC`"),
+        "{}",
+        other.1
+    );
+    assert!(!other.1.contains("Recording problem:"), "{}", other.1);
+    // Neither stale nor changed: said, and passed.
+    assert_eq!(older.0, Some(0), "{}", older.1);
+    assert!(
+        older
+            .1
+            .contains("Note: the recording does not say which time zone it was made in"),
+        "{}",
+        older.1
+    );
+    assert!(!older.1.contains("Recording problem:"), "{}", older.1);
+}
+
 fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
         "rust-anything-from-tests-{name}-{}",
