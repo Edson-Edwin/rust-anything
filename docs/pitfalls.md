@@ -124,6 +124,16 @@ tested against the JSON path on the same value, with the JSON functions made to 
 version put tag 8 in the `wire.rs` that Go, Java and Kotlin crates share: their `serde_json` has
 no `unbounded_depth` and their readers know no tag 8, and their crates stopped building. It is in
 the JS ending of the file (`wire::wire_rs`); after changing `WIRE_RS`, run the Go and Java tests.
+A typed result shaped like a marker (a map whose one key is `$date`) then became a `Date` on the
+wire only, since the JSON path writes typed results with `to_plain_json`, which escapes it: the
+wire reads markers where the JSON path does (a port that names `serde_json::Value`) and writes
+other results with `write_dyn_plain`.
+
+**Generated JS called a helper that another block defines.** The wire's fallback for a `Date` or a
+BigInt calls the codec's `enc`, and `index.cjs` left the codec out when no export needed the JSON
+path: a crate whose exports take native types threw `ReferenceError: enc is not defined` on such a
+value. A generated block that calls a helper of another block emits it under the same condition;
+generate the file of a crate that needs only that block and look for each helper's definition.
 
 **A batch parameter went through napi's own conversion.** A `serde_json::Value` query parameter
 of a batch was converted by napi, which turns a `Date` into `{}` and throws on a BigInt ("Unknown
@@ -135,7 +145,9 @@ UTF-8, so a lone surrogate became U+FFFD where a plain call refuses it; maskito'
 hold one (a split emoji), and the batch's answers differed from the recording. An item with one
 now throws a `TypeError` naming its index, and a function whose result may hold one returns
 `Vec<u16>`, which crosses as UTF-16 (napi only). `napi_string_batches_cross_joined` pinned the old
-behaviour and was changed with it.
+behaviour and was changed with it. The batch's other `String` parameters (of `run` and `rank`)
+still went through napi until review: a check on one argument of a call covers every argument of
+that type.
 
 ## Checking the checks
 
@@ -258,7 +270,9 @@ given, so maskito building `new RegExp(s)` from a string split inside an emoji t
 holding half of it, written to JSON as `"\ud83d"`; every reader of `cases.jsonl` then failed
 ("unexpected end of hex escape"). The recorder and `shadow` keep such a message with U+FFFD in
 its place, which is what a port's Rust `String` can say. Read a fresh recording back with the
-crate's reader, not only count its lines.
+crate's reader, not only count its lines. What a function prints (`stdout`) was left raw by the
+same fix and found by review: a fix for one text field of a recorded line covers every text field
+the line holds.
 
 **`diff` waited for ever on a port that looped.** `record` stopped a case past its time limit, but
 `diff` ran the port with none, so a port that looped inside a regex on one of 16,256 cases hung
@@ -333,6 +347,12 @@ marked block.
 `try`, so its exception left the shadow before Rust ran and `calls` stayed 0 for validation
 failures, the likeliest place for a port to differ. The shadow runs Rust after an exception too,
 compares the error messages and re-raises the original's exception.
+
+**A new message read as an older kind of failure.** The MCP server sorts failures by their words,
+and `diff`'s watchdog stop says "still running after", so it answered a retryable `timed_out` that
+named `RUST_ANYTHING_COMMAND_TIMEOUT`, while a retry loops on the same case and the limit is
+`RUST_ANYTHING_CASE_TIMEOUT`. A new message that holds another kind's words gets its own kind ahead
+of it in `mcp::FAILURES`, matched on a constant the writer uses (`harness::DIFF_STOPPED`).
 
 **An MCP tool answered "failed verdict" with `isError: false`.** A client that reads the flag saw
 a failed gate, a stale diff or a mismatching `go` as success. `tool_result` sets `isError` and

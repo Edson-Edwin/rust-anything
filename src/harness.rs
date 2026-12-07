@@ -3718,6 +3718,26 @@ pub(crate) fn scratch_cwd(cmd: &mut Command) -> Result<Option<Scratch>> {
     Ok(Some(Scratch(dir)))
 }
 
+/// The words that tell `diff`'s watchdog stop from a command that ran out of time: the MCP server
+/// reads them (`mcp::FAILURES`), since retrying the same port on the same case loops again.
+pub(crate) const DIFF_STOPPED: &str = "and diff was stopped";
+
+/// What `diff` says when its watchdog stops a port on the case at `index` (from 0).
+pub(crate) fn case_stopped(
+    index: usize,
+    name: &str,
+    shown: &str,
+    timeout: std::time::Duration,
+) -> String {
+    format!(
+        "case {} of {CASES} (`{name}`) was still running after {}s {DIFF_STOPPED}: the port loops \
+         on it, or is far slower on it than the original. The case:\n{shown}\n\
+         Set RUST_ANYTHING_CASE_TIMEOUT (seconds) to allow longer.",
+        index + 1,
+        crate::process::seconds_text(timeout)
+    )
+}
+
 /// Runs the diff driver with a watchdog: a case still running after [`case_timeout`] (a port that
 /// loops on an input, or is far slower on it than the original) stops the run, and the error names
 /// the case instead of leaving `diff` waiting for ever.
@@ -3744,13 +3764,7 @@ fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
             if shown.len() < line.len() {
                 shown.push_str(" ...");
             }
-            bail!(
-                "case {} of {CASES} (`{name}`) was still running after {}s and diff was stopped: \
-                 the port loops on it, or is far slower on it than the original. The case:\n{shown}\n\
-                 Set RUST_ANYTHING_CASE_TIMEOUT (seconds) to allow longer.",
-                index + 1,
-                crate::process::seconds_text(timeout)
-            );
+            bail!(case_stopped(index, name, &shown, timeout));
         }
     };
     if !output.status.success() {
@@ -4177,7 +4191,9 @@ const captureStdout = () => {
     if (typeof done === 'function') done()
     return true
   }
-  return () => { stream.write = original; return text }
+  // Node prints a lone surrogate as U+FFFD, and JSON has no room for one: the text is kept as the
+  // program prints it, as `thrownMessage` keeps a message.
+  return () => { stream.write = original; return text.isWellFormed() ? text : text.toWellFormed() }
 }
 const encodeArgs = (args) => args.map(a => enc(a))
 // The encoded arguments after the call when they are not what they were before it.

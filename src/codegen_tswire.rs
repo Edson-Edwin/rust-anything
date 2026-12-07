@@ -655,6 +655,14 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
                 let Some(w) = rust_write(t, &f.ret, "out", &schema, 0) else {
                     continue;
                 };
+                // A typed result crosses the JSON path through `to_plain_json`, which escapes an
+                // object shaped like a marker: the wire keeps it a plain object too (review of
+                // the Maskito port).
+                let w = if crate::codegen::uses_json_value(api, &f.ret) {
+                    w
+                } else {
+                    w.replace("wire::write_dyn(", "wire::write_dyn_plain(")
+                };
                 if w.contains(&schema) {
                     let _ = writeln!(
                         statics,
@@ -879,6 +887,59 @@ mod tests {
         }
         for hidden in ["\n        let w: f64", "\n        let r: f64"] {
             assert!(!lib.contains(hidden), "{lib}");
+        }
+    }
+
+    /// Review of the Maskito port: napi wires every synchronous export, and a parameter typed
+    /// `any` whose port type is native (`f64`) needs no JSON wrapper, so `index.cjs` left out the
+    /// codec while the wire called `enc`, `MARKERS` and `revive`; a `Date` argument threw
+    /// `ReferenceError: enc is not defined`.
+    #[test]
+    fn the_codec_the_wire_calls_is_in_index_cjs_when_no_export_needs_the_json_path() {
+        let m = Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/nonexistent-rust-anything"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: vec![ExportedFn {
+                name: "twice".into(),
+                file: "a.ts".into(),
+                line: 1,
+                params: vec![crate::ts::exports::Param {
+                    name: "n".into(),
+                    ts_type: "any".into(),
+                    ..Default::default()
+                }],
+                returns: "any".into(),
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "/// Port of `twice`\npub fn twice(n: f64) -> f64 {\n    n * 2.0\n}\n",
+        );
+        let cjs = crate::codegen::index_cjs(&m, &api) + &index_cjs(&m, &api);
+        assert!(cjs.contains("// `twice`: binary wire"), "{cjs}");
+        for (used, defined) in [
+            ("enc(", "const enc = "),
+            ("MARKERS.", "const MARKERS = "),
+            ("revive(", "const revive = "),
+        ] {
+            assert!(cjs.contains(used), "{used} {cjs}");
+            assert!(
+                cjs.contains(defined),
+                "{defined} is not in index.cjs:\n{cjs}"
+            );
         }
     }
 

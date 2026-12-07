@@ -79,24 +79,31 @@
 - TS/JS `diff` stops a port that is still running one case after `RUST_ANYTHING_CASE_TIMEOUT`
   seconds (10 by default) and names the case: "case 4211 of cases.jsonl (`name`) was still running
   after 10s and diff was stopped", with the case's arguments. Before, `diff` waited for ever on a
-  port that looped on one case, with nothing to say which. The other languages' `diff` drivers have
-  no such limit yet.
+  port that looped on one case, with nothing to say which. The MCP server answers such a stop with
+  `case_timed_out`, which is not retryable, since a retry runs the same port on the same case. The
+  other languages' `diff` drivers have no such limit yet.
 - The binary wire of JS crates carries BigInt, `Date`, `Map`, `Set`, `Buffer` and `Uint8Array`
   values both ways, as JSON text with the markers the JSON path uses, and an object shaped like a
-  marker (`{ $date: 'x' }`) crosses escaped. Before, a port's `{"$date": ...}` result reached JS as a
-  plain object with a `$date` key, and the app's `{ $date: 'x' }` was read in Rust as a date. Go,
+  marker (`{ $date: 'x' }`) crosses escaped, also in a crate where no export needs the JSON path,
+  and a typed result shaped like one (a map whose one key is `$date`) arrives as the plain object
+  the JSON path gives.
+  Before, a port's `{"$date": ...}` result reached JS as a plain object with a `$date` key, and the
+  app's `{ $date: 'x' }` was read in Rust as a date. Go,
   Java and Kotlin crates keep the wire as it was.
-- `--batch` parameters other than the items cross as a plain call's do. Before, napi converted a
-  `serde_json::Value` parameter itself: a `Date` became `{}` and a BigInt threw "Unknown JS variables
-  cannot be represented".
+- `--batch` parameters other than the items cross as a plain call's do, and are read as a plain call
+  reads them (a typed one with `from_plain_json`, so `undefined` for an `Option<Opts>` is `None` and
+  an `$object` escape is unwrapped). Before, napi converted a `serde_json::Value` parameter itself:
+  a `Date` became `{}` and a BigInt threw "Unknown JS variables cannot be represented".
 - A `--batch` with `String` items refuses an item that holds a lone surrogate with a `TypeError`
-  naming its index, as a plain call refuses one, and a batch function that returns `Vec<u16>`
+  naming its index, as a plain call refuses one, and so do the `String` parameters of `run`, `rank`
+  and `runJoined` (naming the method and the argument); a batch function that returns `Vec<u16>`
   crosses as UTF-16, so a result with a lone surrogate (maskito's masks can cut an emoji in half)
   arrives as JS made it (napi). Before, items and results went through UTF-8 and a lone surrogate
   became U+FFFD without a word. `bridge --batch` says which Rust types items and results take.
 - `record` and `shadow` keep an error message that holds a lone surrogate (V8 quoting half an
-  emoji from `new RegExp(s)`) with U+FFFD in its place. Before, the message was written as
-  `"\ud83d"` and every reader of `cases.jsonl` failed with "unexpected end of hex escape".
+  emoji from `new RegExp(s)`) with U+FFFD in its place, and `record` and `diff` keep what a function
+  prints the same way, as Node prints it. Before, the text was written as `"\ud83d"` and every
+  reader of `cases.jsonl` failed with "unexpected end of hex escape".
 
 ## 5.2.0 (2026-12-06)
 
