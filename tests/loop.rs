@@ -741,6 +741,185 @@ export function boom(): number {
     assert_eq!(recorded[0]["error_type"], "RangeError");
 }
 
+/// A V8 message quotes what it was given, so an original that builds a message (or a `RegExp`)
+/// from a string split by code units throws text with a lone surrogate. Written as JSON, `\ud83d`
+/// alone made every reader of the recording fail ("unexpected end of hex escape") after the run.
+/// The message is recorded with U+FFFD in its place, which is what a port's Rust `String` can say,
+/// and `diff --messages` passes the port that says it.
+#[test]
+fn an_error_message_with_a_lone_surrogate_is_recorded_as_a_port_can_give_it() {
+    if !common::have("node") {
+        return;
+    }
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-lone-surrogate-message-{}",
+        std::process::id()
+    )));
+    std::fs::write(
+        root.join("half.ts"),
+        "export function half(s: string): string {\n  throw new RangeError(`bad: ${s.slice(0, 1)}`)\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("rust/half-rs");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "half.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("half-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    // A JS stand-in replaces the compiled module; an empty `.node` marks the crate as built.
+    let lib = Manifest::load(&dir).unwrap().lib_name();
+    std::fs::write(dir.join(format!("{lib}.node")), "").unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(&inputs, "{\"fn\":\"half\",\"args\":[\"\u{1F600}x\"]}\n").unwrap();
+    let mut manifest = Manifest::load(&dir).unwrap();
+    manifest.messages = true;
+    manifest.save(&dir).unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 2,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    });
+    let text = std::fs::read_to_string(dir.join(harness::CASES)).unwrap_or_default();
+    // What a Rust port gives: the half pair as U+FFFD.
+    std::fs::write(
+        dir.join("index.cjs"),
+        "exports.half = s => { throw new RangeError(`bad: ${s.slice(0, 1).toWellFormed()}`) }",
+    )
+    .unwrap();
+    let diffed = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    });
+    // A port that drops the replacement character says something else: it must still fail.
+    std::fs::write(
+        dir.join("index.cjs"),
+        "exports.half = s => { throw new RangeError('bad: ') }",
+    )
+    .unwrap();
+    let wrong = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    });
+    drop(root);
+
+    recorded.unwrap();
+    let cases: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    let emoji = cases
+        .iter()
+        .find(|c| c["args"][0] == "\u{1F600}x")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(emoji["error"], "bad: \u{FFFD}");
+    assert_eq!(emoji["error_type"], "RangeError");
+    let diffed = diffed.unwrap();
+    assert_eq!((diffed.passed, diffed.failed), (cases.len(), 0), "{text}");
+    let wrong = wrong.unwrap();
+    assert!(wrong.failed >= 1, "{text}");
+}
+
+/// A port that loops on one recorded input left `diff` waiting for ever, with nothing to say which
+/// case it was on (a maskito port looped inside a regex on one of 16,256 cases). The driver now
+/// reports each case it starts, and a case past `RUST_ANYTHING_CASE_TIMEOUT` stops the run with
+/// an error that names it.
+#[test]
+fn diff_stops_a_port_that_loops_on_one_case_and_names_it() {
+    if !common::have("node") {
+        return;
+    }
+    let root = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-diff-loops-{}", std::process::id())),
+    );
+    std::fs::write(
+        root.join("twice.ts"),
+        "export function twice(n: number): number {\n  return n * 2\n}\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let bridged = Command::new(bin)
+        .arg("bridge")
+        .arg(&*root)
+        .arg("twice.ts")
+        .args(["--kind", "napi"])
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let dir = root.join("rust/twice-rs");
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\":\"twice\",\"args\":[1]}\n{\"fn\":\"twice\",\"args\":[7]}\n{\"fn\":\"twice\",\"args\":[3]}\n",
+    )
+    .unwrap();
+    let recorded = Command::new(bin)
+        .arg("record")
+        .arg(&dir)
+        .arg("--inputs")
+        .arg(&inputs)
+        .output()
+        .unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    // A JS stand-in replaces the compiled module; an empty `.node` marks the crate as built.
+    let lib = Manifest::load(&dir).unwrap().lib_name();
+    std::fs::write(dir.join(format!("{lib}.node")), "").unwrap();
+    let diff = |port: &str| {
+        std::fs::write(dir.join("index.cjs"), port).unwrap();
+        let started = std::time::Instant::now();
+        let out = Command::new(bin)
+            .arg("diff")
+            .arg(&dir)
+            .env("RUST_ANYTHING_CASE_TIMEOUT", "1")
+            .output()
+            .unwrap();
+        (out, started.elapsed())
+    };
+    // It stops by itself after a minute, so that a broken watchdog fails this test (on the time
+    // taken) instead of hanging it, and leaves no node process behind.
+    let (looping, took) = diff(
+        "const until = Date.now() + 60000\n\
+         exports.twice = n => { while (n === 7 && Date.now() < until) {} return n * 2 }",
+    );
+    let (fine, _) = diff("exports.twice = n => n * 2");
+    drop(root);
+
+    let said = String::from_utf8_lossy(&looping.stderr).into_owned()
+        + &String::from_utf8_lossy(&looping.stdout);
+    assert!(!looping.status.success(), "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "{took:?}: {said}"
+    );
+    assert!(said.contains("was still running after 1s"), "{said}");
+    assert!(said.contains("`twice`") && said.contains("[7]"), "{said}");
+    assert!(said.contains("RUST_ANYTHING_CASE_TIMEOUT"), "{said}");
+    assert!(
+        fine.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&fine.stdout),
+        String::from_utf8_lossy(&fine.stderr)
+    );
+}
+
 #[test]
 fn diff_replays_large_strings_with_lone_surrogates() {
     if !common::have("node") {

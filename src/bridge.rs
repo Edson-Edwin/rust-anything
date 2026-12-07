@@ -2148,7 +2148,7 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
         files.push(("src/js.rs".into(), codegen::JS_RS.to_string()));
     }
     if crate::codegen_tswire::uses_wire(&manifest, &fns) {
-        files.push(("src/wire.rs".into(), crate::wire::WIRE_RS.into()));
+        files.push(("src/wire.rs".into(), crate::wire::wire_rs(true)));
     }
     let extension = manifest.kind == Kind::Pyo3
         || (manifest.kind == Kind::Ffi && manifest.language == crate::lang::Lang::Ruby);
@@ -2684,7 +2684,7 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
         files.push(("src/js.rs".into(), codegen::JS_RS.into()));
     }
     if crate::codegen_tswire::uses_wire(&manifest, &fns) {
-        files.push(("src/wire.rs".into(), crate::wire::WIRE_RS.into()));
+        files.push(("src/wire.rs".into(), crate::wire::wire_rs(true)));
     }
     if manifest.kind == Kind::Pyo3 && fns.needs_json() {
         files.push(("src/pyconv.rs".into(), crate::codegen_py::PYCONV_RS.into()));
@@ -2819,7 +2819,7 @@ fn ffi_bindings(m: &Manifest, api: &codegen::PortApi) -> Result<Vec<(String, Str
             m.language,
             crate::lang::Lang::Go | crate::lang::Lang::Java | crate::lang::Lang::Kotlin
         ) {
-            files.push(("src/wire.rs".to_string(), crate::wire::WIRE_RS.to_string()));
+            files.push(("src/wire.rs".to_string(), crate::wire::wire_rs(false)));
         }
         files
     };

@@ -189,11 +189,76 @@ fn files_under(path: &Path, extensions: &[&str]) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Lines of Rust in the port against lines of the source unit: a port several times larger
-/// usually re-implements what a crate already does.
 /// The unit's files and the repository files they import, directly or not: a port stands in
-/// for all of them.
+/// for all of them, and a recording describes all of them. Each file is listed once, by its real
+/// path: an import spelled `../q/b` from two folders, or a cycle between sibling folders, names
+/// one file however many ways it is reached. Specifiers resolve as `record`'s resolve hook
+/// resolves them: relative ones from the importing file, then tsconfig `paths` (from the tsconfig
+/// nearest the importing file), then the repository's own workspace packages by name. Type-only
+/// imports, files under `node_modules` and files outside `root` are left out.
 pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let root = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    let mut aliases: std::collections::HashMap<String, crate::ts::tsconfig::PathAliases> =
+        std::collections::HashMap::new();
+    // Read only when a specifier is neither relative nor an alias: most units never need it.
+    let workspace: std::cell::OnceCell<Vec<(String, PathBuf)>> = std::cell::OnceCell::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut todo: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let file = file.canonical().unwrap_or(file);
+        if seen.insert(file.clone()) {
+            todo.push(file);
+        }
+    }
+    while let Some(file) = todo.pop() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
+            let spec = import.specifier.as_str();
+            if import.type_only || spec.starts_with('/') {
+                continue;
+            }
+            let Some(dir) = file.parent() else {
+                continue;
+            };
+            let found = if spec.starts_with('.') {
+                import_file(&dir.join(spec))
+            } else {
+                let rel = dir
+                    .strip_prefix(&root)
+                    .map(|d| d.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                aliases
+                    .entry(rel.clone())
+                    .or_insert_with(|| crate::ts::tsconfig::PathAliases::nearest(&root, &rel))
+                    .candidates(spec)
+                    .iter()
+                    .find_map(|base| import_file(&root.join(base)))
+                    .or_else(|| {
+                        let packages = workspace.get_or_init(|| workspace_sources(&root));
+                        workspace_targets(packages, spec)
+                            .iter()
+                            .find_map(|base| import_file(base))
+                    })
+            };
+            let Some(found) = found.and_then(|p| p.canonical().ok()) else {
+                continue;
+            };
+            let inside = found
+                .strip_prefix(&root)
+                .is_ok_and(|rel| !rel.components().any(|c| c.as_os_str() == "node_modules"));
+            if inside && seen.insert(found.clone()) {
+                todo.push(found);
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// The file an import's base path names, with the extensions and index files bundlers try, and
+/// a `.js` specifier read as the `.ts` file it is compiled from.
+fn import_file(base: &Path) -> Option<PathBuf> {
     const TRIES: &[&str] = &[
         "",
         ".ts",
@@ -208,39 +273,46 @@ pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBu
         "/index.js",
         "/index.mjs",
     ];
-    let resolve = |from: &Path, spec: &str| -> Option<PathBuf> {
-        let base = from.parent()?.join(spec);
-        let stem = base.with_extension("");
-        let js_to_ts = matches!(
-            base.extension().and_then(|e| e.to_str()),
-            Some("js" | "mjs" | "cjs")
-        );
-        TRIES
-            .iter()
-            .map(|t| PathBuf::from(format!("{}{t}", base.display())))
-            .chain(js_to_ts.then(|| stem.with_extension("ts")))
-            .find(|p| p.is_file())
-    };
-    let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
-    let mut todo: Vec<PathBuf> = seen.iter().cloned().collect();
-    while let Some(file) = todo.pop() {
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
-            if !import.specifier.starts_with('.') || import.type_only {
-                continue;
-            }
-            if let Some(found) = resolve(&file, &import.specifier)
-                && found.starts_with(root)
-                && !found.components().any(|c| c.as_os_str() == "node_modules")
-                && seen.insert(found.clone())
-            {
-                todo.push(found);
-            }
+    let js_to_ts = matches!(
+        base.extension().and_then(|e| e.to_str()),
+        Some("js" | "mjs" | "cjs")
+    );
+    TRIES
+        .iter()
+        .map(|t| PathBuf::from(format!("{}{t}", base.display())))
+        .chain(js_to_ts.then(|| base.with_extension("ts")))
+        .find(|p| p.is_file())
+}
+
+/// The repository's own packages by name, each with the folder its source starts in (`src/`
+/// when it has one), as `record`'s resolve hook reads them.
+fn workspace_sources(root: &Path) -> Vec<(String, PathBuf)> {
+    crate::ts::discover::discover(root)
+        .map(|ws| {
+            ws.packages
+                .into_iter()
+                .filter(|p| !p.dir.is_empty())
+                .map(|p| (p.name, root.join(&p.src_root)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a bare specifier points when it names a workspace package: `pkg` is its source's
+/// `index`, `pkg/sub` the file or folder `sub` in its source.
+fn workspace_targets(packages: &[(String, PathBuf)], spec: &str) -> Vec<PathBuf> {
+    for (name, src) in packages {
+        if spec == name {
+            return vec![src.join("index")];
+        }
+        if let Some(rest) = spec
+            .strip_prefix(name.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            return vec![src.join(rest), src.join(rest).join("index")];
         }
     }
-    seen.into_iter().collect()
+    Vec::new()
 }
 
 /// The original's files a port stands for: the unit, plus what it imports (TS) or calls (C).
@@ -325,6 +397,8 @@ fn source_rs(crate_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Lines of Rust in the port against lines of the source unit: a port several times larger
+/// usually re-implements what a crate already does.
 fn size_check(crate_dir: &Path, manifest: &Manifest, notes: &mut Vec<String>) -> Option<Check> {
     let source: usize = source_files(manifest)
         .iter()
@@ -985,6 +1059,9 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     let mut found: Vec<(String, String, String)> = Vec::new();
     let mut exempted: Vec<String> = Vec::new();
     let mut bare = 0usize;
+    // Markers on a line with no code: rustfmt moves a trailing comment after `{` to a line of its
+    // own, and a marker written above its literal exempts nothing either.
+    let mut lone: Vec<String> = Vec::new();
     let mut reads = Vec::new();
     let mut templates = 0usize;
     for file in source_rs(crate_dir) {
@@ -1001,6 +1078,13 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
+        let code: Vec<&str> = scan.code.lines().collect();
+        lone.extend(
+            scan.marked
+                .iter()
+                .filter(|&&line| code.get(line - 1).is_none_or(|l| l.trim().is_empty()))
+                .map(|line| format!("{name}:{line}")),
+        );
         let mut note = |key: String, shown: String, line: usize| {
             if scan.marked.contains(&line) {
                 if !exempted.contains(&key) {
@@ -1141,6 +1225,19 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     };
     detail.push_str(&exempt_note);
     detail.push_str(&bare_note);
+    if !lone.is_empty() {
+        let (sits, exempts) = if lone.len() == 1 {
+            ("sits on a line", "exempts")
+        } else {
+            ("sit on lines", "exempt")
+        };
+        detail.push_str(&format!(
+            "; {} {sits} with no code and {exempts} nothing, as a marker exempts only the line \
+             it is on: {}",
+            crate::report::count(lone.len(), "`// recorded-literal:` comment"),
+            lone.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
     Some(Check {
         fix: None,
         name: "literals",
@@ -3900,6 +3997,100 @@ mod tests {
         assert_eq!(clippy_detail(plain, 2), "line two\nline three");
     }
 
+    /// The files of an import walk from `dir`, as `/`-separated paths under it.
+    fn walked(dir: &Path, unit: &str) -> Vec<String> {
+        use crate::walk::Canonical;
+        let root = dir.canonical().unwrap();
+        super::with_local_imports(dir, vec![dir.join(unit)])
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_import_walk_lists_each_file_once_by_its_real_path() {
+        // Two folders that import each other: walked by spelled paths, `p/../q/../p/a.ts` and
+        // every longer spelling were new files until the path was too long to open (809 entries
+        // for these three files), and `size` counted each one's lines that many times.
+        let dir = crate::app::temp_dir("gate-walk-once").unwrap();
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { a } from './p/a'\nimport { b } from './q/b.js'\nexport const f = () => a() + b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("p/a.ts"),
+            "import { b } from '../q/b'\nexport const a = () => 1\nexport const c = () => b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("q/b.ts"),
+            "import { c } from '../p/a'\nexport const b = () => c()\n",
+        )
+        .unwrap();
+        let files = walked(&dir, "lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["lib.ts", "p/a.ts", "q/b.ts"]);
+    }
+
+    #[test]
+    fn the_import_walk_follows_tsconfig_paths_and_workspace_packages() {
+        // As `record`'s resolve hook does: an adapter that imports a library through tsconfig
+        // `paths` (maskito's `@maskito/kit`) or a workspace package by name stands for that code.
+        let dir = crate::app::temp_dir("gate-walk-aliases").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@app/core": ["projects/core/src/index.ts"], "@lib/*": ["libs/*"]}}}"#,
+        );
+        write("projects/core/src/index.ts", "export * from './mask'\n");
+        write("projects/core/src/mask.ts", "export const m = 1\n");
+        write("libs/util.ts", "export const u = 1\n");
+        write("libs/types.ts", "export type T = number\n");
+        write(
+            "package.json",
+            r#"{"name": "root", "workspaces": ["packages/*"]}"#,
+        );
+        write("packages/ws/package.json", r#"{"name": "@ws/pkg"}"#);
+        write("packages/ws/src/index.ts", "export const w = 1\n");
+        write("packages/ws/src/sub/deep.ts", "export const d = 1\n");
+        write("node_modules/dep/index.js", "module.exports = 1\n");
+        write(
+            "adapter/main.ts",
+            "import { m } from '@app/core'\n\
+             import { u } from '@lib/util'\n\
+             import type { T } from '@lib/types'\n\
+             import { w } from '@ws/pkg'\n\
+             import { d } from '@ws/pkg/sub/deep'\n\
+             import dep from 'dep'\n\
+             export const f = (): T => m + u + w + d + dep\n",
+        );
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            files,
+            [
+                "adapter/main.ts",
+                "libs/util.ts",
+                "packages/ws/src/index.ts",
+                "packages/ws/src/sub/deep.ts",
+                "projects/core/src/index.ts",
+                "projects/core/src/mask.ts",
+            ]
+        );
+    }
+
     #[test]
     fn size_check_says_1_line_for_singular_source() {
         let dir = crate::app::temp_dir("gate-size").unwrap();
@@ -4465,6 +4656,31 @@ mod guard_tests {
         );
         assert!(!bare.passed, "{bare:?}");
         assert!(bare.detail.contains("without a reason"), "{}", bare.detail);
+        // A marker on the line above, or moved below a `{` by rustfmt, marks no literal: the
+        // check says where it is instead of failing as if there were none.
+        let above = literals(
+            &dir,
+            &m,
+            &format!(
+                "{reasoned}\n{}{}pub fn h() -> &'static str {{\n    {reasoned}\n    \"hello world three\"\n}}\n",
+                line("hello world one", ""),
+                line("hello world two", "")
+            ),
+        );
+        assert!(!above.passed, "{above:?}");
+        assert!(
+            above.detail.contains(
+                "2 `// recorded-literal:` comments sit on lines with no code and exempt nothing"
+            ),
+            "{}",
+            above.detail
+        );
+        assert!(
+            above.detail.contains("src/port.rs:1, src/port.rs:5"),
+            "{}",
+            above.detail
+        );
+        assert!(!two.detail.contains("no code"), "{}", two.detail);
         let (lit, _) = {
             std::fs::write(
                 dir.join("src/port.rs"),

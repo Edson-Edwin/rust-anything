@@ -352,7 +352,7 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         )
         .problems
         .into_iter()
-        .filter(|p| !p.contains("changed since it was recorded"))
+        .filter(|p| !recording::is_stale_problem(p))
         .collect(),
     }
 }

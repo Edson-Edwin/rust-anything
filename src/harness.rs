@@ -2190,7 +2190,7 @@ pub(crate) fn diff_exact_within(
         cmd.env("RUST_ANYTHING_MODE", "new");
     }
     match limit {
-        None => run(&mut cmd, "node")?,
+        None => watched(&mut cmd, &work, &cases)?,
         Some(limit) => {
             let _scratch = scratch_cwd(&mut cmd)?;
             let output = crate::process::output(&mut cmd, limit)?;
@@ -3684,6 +3684,53 @@ pub(crate) fn scratch_cwd(cmd: &mut Command) -> Result<Option<Scratch>> {
     Ok(Some(Scratch(dir)))
 }
 
+/// Runs the diff driver with a watchdog: a case still running after [`case_timeout`] (a port that
+/// loops on an input, or is far slower on it than the original) stops the run, and the error names
+/// the case instead of leaving `diff` waiting for ever.
+fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
+    let _scratch = scratch_cwd(cmd)?;
+    let progress = work.join("diff-progress");
+    cmd.env("RUST_ANYTHING_PROGRESS", &progress);
+    let timeout = case_timeout();
+    let output = match crate::process::output_watched(cmd, &progress, timeout)? {
+        crate::process::Watched::Done(output) => output,
+        crate::process::Watched::Stuck(index) => {
+            let text = std::fs::read_to_string(cases).unwrap_or_default();
+            let line = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .nth(index)
+                .unwrap_or("");
+            let case: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            let name = case["fn"]
+                .as_str()
+                .or_else(|| case["class"].as_str())
+                .unwrap_or("?");
+            let mut shown: String = line.chars().take(400).collect();
+            if shown.len() < line.len() {
+                shown.push_str(" ...");
+            }
+            bail!(
+                "case {} of {CASES} (`{name}`) was still running after {}s and diff was stopped: \
+                 the port loops on it, or is far slower on it than the original. The case:\n{shown}\n\
+                 Set RUST_ANYTHING_CASE_TIMEOUT (seconds) to allow longer.",
+                index + 1,
+                crate::process::seconds_text(timeout)
+            );
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
+        bail!(
+            "node failed ({}):\n{}",
+            output.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+    }
+    Ok(())
+}
+
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = scratch_cwd(cmd)?;
     let output = crate::process::output(cmd, std::time::Duration::MAX)?;
@@ -4065,8 +4112,16 @@ const errorType = (e) => {
 const BUILT_IN_ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError']
 // A WebAssembly trap is how a Rust panic reaches JS under wasm32 (panic=abort).
 const isPanic = (e) => e?.code === 'RUST_PANIC' || (typeof WebAssembly !== 'undefined' && e instanceof WebAssembly.RuntimeError) || String(e?.message ?? '').startsWith('Rust panic:')
-const portThrown = (e) => {
+// What a throw says, as a recording can hold it: JSON has no room for a lone surrogate (serde_json
+// refuses one), and a port's message is a Rust String, which has none, so each becomes U+FFFD, as
+// the Java driver's `message` does. A V8 message quotes what it was given (a `RegExp` built from a
+// string split by code units), so an original's message can hold one.
+const thrownMessage = (e) => {
   const message = String(e?.message ?? e)
+  return message.isWellFormed() ? message : message.toWellFormed()
+}
+const portThrown = (e) => {
+  const message = thrownMessage(e)
   return { error: isPanic(e) && !message.startsWith('Rust panic:') ? `Rust panic: ${message}` : message, error_type: e instanceof Error && e.name ? e.name : 'Error' }
 }
 // Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings).
@@ -4119,7 +4174,7 @@ const callRecord = async (call) => {
     value = await call()
   }
   catch (error) {
-    return { error: String(error?.message ?? error), error_type: errorType(error) }
+    return { error: thrownMessage(error), error_type: errorType(error) }
   }
   try {
     return { ok: enc(value) }
@@ -4137,7 +4192,7 @@ const runScenario = async (Class, c) => {
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
+    results.push({ error: thrownMessage(error), error_type: errorType(error) })
     return results
   }
   for (const call of c.calls) {
@@ -4269,7 +4324,7 @@ writeFileSync(outPath, JSON.stringify(rows))
 "#;
 
 const DIFF_JS: &str = r#"
-import { readFileSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const [modulePath, casesPath, outPath, keyOrder, errorText] = process.argv.slice(2)
@@ -4307,7 +4362,10 @@ const errorsAgree = (want, got) => {
 }
 const stepsMatch = (want, got) => want.length === got.length && want.every((w, i) =>
   ('error' in w && 'error' in got[i] && errorsAgree(w, got[i])) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
+// The index of each case as it starts, for the watchdog that stops a port looping on one.
+const progress = process.env.RUST_ANYTHING_PROGRESS ? openSync(process.env.RUST_ANYTHING_PROGRESS, 'a') : null
 for (const [index, c] of cases.entries()) {
+  if (progress !== null) writeSync(progress, `${index}\n`)
   pinCase(index)
   if (c.class) {
     const Class = mod[c.class]
@@ -4372,11 +4430,20 @@ for (const [index, c] of cases.entries()) {
     summary.mismatches.push({ fn: c.fn, args: c.args, expected, actual })
   }
 }
+if (progress !== null) writeSync(progress, 'end\n')
 writeFileSync(outPath, JSON.stringify(summary, null, 2))
 "#;
 
 #[cfg(test)]
 mod tests {
+    /// The watchdog stops timing at the line the driver writes after its last case; a driver that
+    /// wrote another would have its summary timed as part of the last case.
+    #[test]
+    fn the_diff_driver_ends_its_progress_with_the_line_the_watchdog_reads() {
+        let end = format!("writeSync(progress, '{}\\n')", crate::process::PROGRESS_END);
+        assert!(super::DIFF_JS.contains(&end), "{end}");
+    }
+
     #[test]
     fn swift_unsigned_parameters_get_values_above_i64_max() {
         let param = |name: &str, native: &str| crate::ts::exports::Param {

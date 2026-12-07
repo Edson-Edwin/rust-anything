@@ -138,6 +138,15 @@ const search = new FuzzyScoreBatch(keys)          // once
 const order = search.rank(query, 0)               // per keystroke: indexes, best first
 ```
 
+Items are strings, numbers or booleans. A string item with a lone surrogate throws a `TypeError`
+naming its index, as a plain call does: a Rust `String` cannot hold one, and the item used to
+become U+FFFD without a word. The other parameters cross as a plain call's do, so a structured
+one (`serde_json::Value`, a type of the port) goes as JSON with the markers listed under
+[what `bridge` decides](#what-bridge-decides), and a `Date`, a BigInt, `undefined` or NaN in it arrives
+intact. Results are numbers, booleans or strings: `String` results come back joined in one string
+that the wrapper splits, and a function whose JS result may hold a lone surrogate returns
+`Vec<u16>` (napi only), which comes back the same way without passing through UTF-8.
+
 A `FuzzyScoreIndex` struct in `port.rs` replaces the default loop with one that prepares the
 items once, and can rank by itself (`rank`): it keeps the keys lowercased with a character mask
 each, a table of each key's first position of every common character (a one-letter query is one
@@ -235,7 +244,9 @@ and keeps `owners.json` and `owners.lock`, so a build running at the time keeps 
   functions. `--keep "name: reason"` keeps more, e.g. code that depends on `Intl` data.
 - TS types map to Rust types, with type aliases resolved through imports and parameter types
   inferred from default values; structured values cross as a generated binary wire (JSON only
-  as a fallback for shapes the wire does not model).
+  as a fallback for shapes the wire does not model). A BigInt, `Date`, `Map`, `Set` or byte array
+  inside a wire value, and a plain object shaped like a marker, go as JSON text with their markers,
+  in both directions.
 - JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates: structured values carry
   markers (`{"$undefined": true}`, `{"$num": "NaN"}`, `{"$utf16": [...]}`) that the generated
   `index.cjs` translates, with helpers in the crate's `js.rs`.

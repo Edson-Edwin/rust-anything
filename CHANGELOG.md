@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- `gate`'s `literals` line names each `// recorded-literal:` comment that sits on a line with no
+  code: "1 `// recorded-literal:` comment sits on a line with no code and exempts nothing, as a
+  marker exempts only the line it is on: src/port/jnum.rs:41". Before, a mark written above its
+  literal, or moved below a `{` by rustfmt, exempted nothing and the check failed as if there were
+  no mark.
+- `gate`'s `size`, the recording's fingerprint and coverage walk a TS/JS unit's imports the way
+  `record` resolves them: through tsconfig `paths` (from the tsconfig nearest each file) and the
+  repository's workspace packages by name, and list each file once by its real path. Before, they
+  followed relative imports only and kept each as spelled: two folders that import each other gave
+  809 entries for three files, so `size` counted their lines hundreds of times, and an adapter that
+  imports its library through `paths` (maskito's `@maskito/kit`) counted 462 lines against the
+  9,829 of its port, with the library outside the fingerprint. `recorded-from.json` now says which
+  walk made the fingerprint (`closure`); a recording made by 5.2 or earlier is checked with the walk
+  that made it, so it stands while what it covered is unchanged, and asks for `record`, naming the
+  files, when the unit imports files that walk never covered.
+- TS/JS `diff` stops a port that is still running one case after `RUST_ANYTHING_CASE_TIMEOUT`
+  seconds (10 by default) and names the case: "case 4211 of cases.jsonl (`name`) was still running
+  after 10s and diff was stopped", with the case's arguments. Before, `diff` waited for ever on a
+  port that looped on one case, with nothing to say which. The other languages' `diff` drivers have
+  no such limit yet.
+- The binary wire of JS crates carries BigInt, `Date`, `Map`, `Set`, `Buffer` and `Uint8Array`
+  values both ways, as JSON text with the markers the JSON path uses, and an object shaped like a
+  marker (`{ $date: 'x' }`) crosses escaped. Before, a port's `{"$date": ...}` result reached JS as a
+  plain object with a `$date` key, and the app's `{ $date: 'x' }` was read in Rust as a date. Go,
+  Java and Kotlin crates keep the wire as it was.
+- `--batch` parameters other than the items cross as a plain call's do. Before, napi converted a
+  `serde_json::Value` parameter itself: a `Date` became `{}` and a BigInt threw "Unknown JS variables
+  cannot be represented".
+- A `--batch` with `String` items refuses an item that holds a lone surrogate with a `TypeError`
+  naming its index, as a plain call refuses one, and a batch function that returns `Vec<u16>`
+  crosses as UTF-16, so a result with a lone surrogate (maskito's masks can cut an emoji in half)
+  arrives as JS made it (napi). Before, items and results went through UTF-8 and a lone surrogate
+  became U+FFFD without a word. `bridge --batch` says which Rust types items and results take.
+- `record` and `shadow` keep an error message that holds a lone surrogate (V8 quoting half an
+  emoji from `new RegExp(s)`) with U+FFFD in its place. Before, the message was written as
+  `"\ud83d"` and every reader of `cases.jsonl` failed with "unexpected end of hex escape".
+
 ## 5.2.0 (2026-12-06)
 
 - `app replay` and `app drift` on a folder that was never recorded name it and the command a
