@@ -55,6 +55,13 @@
   `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
   transitions per method, states where every call throws and states only their fields tell apart, and writes the
   graph as Graphviz DOT with `--dot` (#1228).
+- Case study: [Maskito](https://github.com/taiga-family/maskito)'s `@maskito/core` and
+  `@maskito/kit` behind a plain-data adapter, with a JS regular expression engine written for the
+  port: 16,256/16,256 recorded cases, the batch's index 3,347/3,347, gate passes; the number mask 8x
+  faster per call and 30x in batches on 4 cores, a phone pattern and `parseDate` slower per call
+  (0.54x and 0.59x) (`demo/real-world/maskito-rs`, `docs/real-world.md#maskito`). The engine's
+  differential test against V8, 657,180 generated cases with 0 differences, is in
+  `demo/real-world/maskito-rs-regex-oracle`, a crate whose library is the port's copy of the engine.
 - The batch check compares every recorded result of a `--batch` whose function returns `Vec<u16>`
   (a TS recording holds the result as a string, or as `{"$utf16": [...]}`), and counts the recorded
   cases whose values the batch's Rust types cannot hold: the verdict names the count, and more than

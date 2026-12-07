@@ -17,6 +17,9 @@ fn main() {
     let date_spec = json!({"kind": "date", "params": date_params});
     let d = json!({"source": "\\d"});
     let phone_spec = json!({"kind": "pattern", "params": {"mask": ["+", "7", " ", "(", d, d, d, ")", " ", d, d, d, "-", d, d, "-", d, d]}});
+    let phones: Vec<String> = (0..1000u64)
+        .map(|i| (79_990_000_000 + i * 7919).to_string())
+        .collect();
     let cases: Vec<(&str, Case)> = vec![
         (
             "parseDate",
@@ -80,6 +83,12 @@ fn main() {
             "transformPhone",
             Box::new(|| {
                 port::transform(phone_spec.clone(), "79991234567".into()).unwrap();
+            }),
+        ),
+        (
+            "eachPhone1000",
+            Box::new(|| {
+                port::transform_each(phone_spec.clone(), phones.clone()).unwrap();
             }),
         ),
     ];

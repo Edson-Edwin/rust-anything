@@ -82,6 +82,22 @@ for (const count of [1000, 10000]) {
     () => orig.transformEach(masks.number, values),
     () => port.transformEach(masks.number, values))
 }
+// The date and phone masks in batches: their specs cost more to cross than a number mask's, and
+// a batch sends the spec once.
+const pad = n => String(n).padStart(2, '0')
+const many = {
+  dates: ['date', Array.from({ length: 1000 }, (_, i) => `${pad(1 + i % 28)}${pad(1 + i % 12)}${1950 + i % 80}`)],
+  'phone numbers': ['phone', Array.from({ length: 1000 }, (_, i) => String(79990000000 + i * 7919))],
+}
+for (const [label, [kind, values]] of Object.entries(many)) {
+  const batch = new port.TransformBatch(values)
+  row(`1,000 ${label}: loop vs TransformBatch`,
+    () => values.map(v => orig.transform(masks[kind], v)),
+    () => batch.run(masks[kind]))
+  row(`1,000 ${label}: transformEach`,
+    () => orig.transformEach(masks[kind], values),
+    () => port.transformEach(masks[kind], values))
+}
 
 const cpu = os.cpus()
 console.log(`${cpu[0].model.trim()}, ${cpu.length} logical cores, Node ${process.version}, load ${os.loadavg().map(x => x.toFixed(2)).join(' ')}`)

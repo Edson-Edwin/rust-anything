@@ -98,6 +98,7 @@ Real code someone else wrote, run through Rust Anything. Every row links to the 
 | [json-server](docs/real-world.md#json-server) | the whole server, lifted to a 5.3 MB Rust binary | 514/514 recorded requests | `GET /posts`, 50 connections: 19.7k to 115.0k requests/s |
 | [Fuse.js](docs/real-world.md#fusejs) | fuzzy search | 3,414/3,414 | 50,000 strings: **32x** on all cores, 5.3x on one |
 | [vercel/ms](docs/real-world.md#vercelms) | `parse`, `format` | 975/975, including 340 calls from its own Jest tests | `parse` x100,000 in a batch: **18x** |
+| [Maskito](docs/real-world.md#maskito) | input masks (`@maskito/core`, `@maskito/kit`), with a JS regex engine checked against V8 | 16,256/16,256, and 976 inputs it was not recorded on | number mask: **8x** per call; 1,000 to 10,000 numbers: **30x** on all cores, 9x to 13x on one; slower per call: a phone pattern (0.54x) and `parseDate` (0.59x) |
 
 Rust is not automatically faster. A small function called across a bridge one call at a time is often slower than the JIT, and `bench` shows it. Port what is hot, or batch it.
 

@@ -717,3 +717,32 @@ run at 2,537/2,630 to 16,256/16,256; `bench` refused to count functions whose ca
 and the repository's own discipline (pitfalls, red-without-fix tests, decisions checked before
 changing a pinned test, base-commit worktrees to separate regressions from the environment) carried
 over to an agent working under time pressure.
+
+## 5. Afterword by the porting session
+
+Written by the session the log observes, after the observer's last event; the observer did not see
+any of this. The numbers in section 4 that changed since:
+
+- **The batch's "80/80" was a check measuring the wrong thing.** The generated batch check left out
+  every recorded case whose result it could not write as the batch's `Vec<u16>`, and compared only
+  the 80 of 3,347 cases that throw. Found while checking the published numbers; the check now reads
+  those strings as code units, names what it leaves out and fails when that is more than a tenth:
+  3,347/3,347. A sixth item for "What the port changed in rust-anything", and one more of the
+  checks top-10 item 3 calls "checks that measured the wrong thing".
+- **A review of the five fixes found seven places where they stopped short** (the MCP server's
+  reading of `diff`'s stop, the codec missing from `index.cjs`, printed text keeping lone
+  surrogates, the batch's other string parameters, marker-shaped typed results on the wire,
+  `Vec<u16>` accepted by Ruby, Go and Java batches, the import walk's candidates). Each is fixed
+  with a test; `docs/real-world.md` lists them.
+- **Final size:** 4,716 lines of Rust for the port and 8,769 for the regex engine (3,832 of them
+  Unicode tables): 13,485 as `gate` counts, 2.3x the 5,857 lines of TypeScript. `gate` passed in
+  three runs with three held-out seeds, one in a fresh checkout.
+- **Speed, quiet machine, Node 24.22.3, two runs:** the number mask's `transform` 8.0x and 9.2x per
+  call, batches of 1,000 to 10,000 numbers 30x to 34x on 4 cores and 9x to 13x on one; a phone
+  pattern (0.54x) and `parseDate` (0.59x to 0.61x) are slower per call. A `Date` costs about 1.5 µs
+  to cross the bridge (measured by adding `min` and `max`), which is most of the `parseDate` gap and
+  is not fixed. F16 still holds for `rust-anything bench`, which prints neither load nor Node
+  version; the demo's `bench/bench.mjs` prints both.
+- **The regex oracle is kept** as `demo/real-world/maskito-rs-regex-oracle`, a crate whose library
+  is the port's copy of the engine, with the published run: 657,180 cases and 1,226,302 inputs, 0
+  differences; 29 of the 73,838 modifier-group cases are V8 disagreeing with itself.
