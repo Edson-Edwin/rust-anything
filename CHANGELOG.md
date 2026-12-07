@@ -8,7 +8,10 @@
   second such module in one process failed to load ("cannot allocate memory in static TLS block"),
   and the block `enable` writes ran the original in its place without a word. In the Maskito port,
   timed against the build without the feature in one process, the batch and single-call rows took
-  0.99x to 1.16x the time, 1.045x at the median.
+  0.99x to 1.16x the time, 1.045x at the median. On Apple systems they build mimalloc v2 (its `v2`
+  feature, from the mimalloc crate 0.1.49), and `refresh` adds that too: v3 keeps a thread's heap in
+  two thread slots that every copy in the process shares, and on macOS a Node process that loaded
+  two such modules printed nothing, not even an error.
 - The binary wire of JS crates carries a `Date` as its time value, both ways, and the port sees the
   marker the JSON path gives it (`{"$date": "2024-01-01T00:00:00.000Z"}`, or `"Invalid"`); a `Date`
   whose `getTime` or `toISOString` was replaced still goes as JSON text. Before, every `Date` went as

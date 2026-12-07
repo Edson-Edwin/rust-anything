@@ -4325,43 +4325,53 @@ fn batches_use_the_chosen_allocator() {
     let read = |dir: &Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
 
     // The default stays mimalloc, and the manifest does not mention it. The crate is loaded at run
-    // time, so mimalloc takes no static TLS (`napi_batch_crates_load_side_by_side`).
+    // time, so mimalloc takes no static TLS, and Apple systems build its v2, whose heap no other
+    // copy in the process shares (`napi_batch_crates_load_side_by_side`).
     let mimalloc = r#"mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }"#;
+    let apple = |dep: &str| {
+        format!(
+            "[target.'{}'.dependencies]\nmimalloc = {dep}",
+            bridge::MIMALLOC_V2_TARGET
+        )
+    };
+    let v2 = apple(r#"{ version = "0.1.49", features = ["v2"] }"#);
     let dir = batch_crate("alloc-mi", Kind::Napi, bridge::Allocator::Mimalloc);
     assert!(read(&dir, "src/lib.rs").contains("static GLOBAL: mimalloc::MiMalloc"));
-    assert!(
-        read(&dir, "Cargo.toml").contains(mimalloc),
-        "{}",
-        read(&dir, "Cargo.toml")
-    );
-    assert!(!read(&dir, "rust-anything.json").contains("allocator"));
-    // A crate bridged before has `mimalloc = "0.1"`; `refresh` gives it the feature and keeps the
-    // version and features it was given.
     let cargo = read(&dir, "Cargo.toml");
+    assert!(cargo.contains(mimalloc) && cargo.contains(&v2), "{cargo}");
+    assert!(!read(&dir, "rust-anything.json").contains("allocator"));
+    // A crate bridged before has `mimalloc = "0.1"` and no Apple table; `refresh` gives it both,
+    // and keeps the version and features it was given.
     std::fs::write(
         dir.join("Cargo.toml"),
-        cargo.replace(mimalloc, r#"mimalloc = "0.1.48""#),
+        cargo
+            .replace(mimalloc, r#"mimalloc = "0.1.48""#)
+            .replace(&v2, ""),
     )
     .unwrap();
     bridge::refresh(&dir).unwrap();
     let refreshed = read(&dir, "Cargo.toml");
     assert!(
         refreshed
-            .contains(r#"mimalloc = { version = "0.1.48", features = ["local_dynamic_tls"] }"#),
+            .contains(r#"mimalloc = { version = "0.1.48", features = ["local_dynamic_tls"] }"#)
+            && refreshed.contains(&v2),
         "{refreshed}"
     );
     std::fs::write(
         dir.join("Cargo.toml"),
-        refreshed.replace(
-            r#"features = ["local_dynamic_tls"]"#,
-            r#"features = ["secure"]"#,
-        ),
+        refreshed
+            .replace(
+                r#"features = ["local_dynamic_tls"]"#,
+                r#"features = ["secure"]"#,
+            )
+            .replace(&v2, &apple(r#""0.1.50""#)),
     )
     .unwrap();
     bridge::refresh(&dir).unwrap();
     let refreshed = read(&dir, "Cargo.toml");
     assert!(
-        refreshed.contains(r#"features = ["secure", "local_dynamic_tls"]"#),
+        refreshed.contains(r#"features = ["secure", "local_dynamic_tls"]"#)
+            && refreshed.contains(&apple(r#"{ version = "0.1.50", features = ["v2"] }"#)),
         "{refreshed}"
     );
     bridge::refresh(&dir).unwrap();

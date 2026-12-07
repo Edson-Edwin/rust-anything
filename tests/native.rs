@@ -2362,7 +2362,9 @@ fn built_library(dir: &Path, extension: &str) -> PathBuf {
 /// Two crates with batches, as an app with two bridged units has them, in one Node process. With
 /// mimalloc's default TLS model each takes static TLS, of which glibc keeps a small reserve for
 /// `dlopen`: the second failed with "cannot allocate memory in static TLS block", and the block
-/// `enable` writes would have run the original in its place without a word.
+/// `enable` writes would have run the original in its place without a word. On macOS, Node
+/// printed nothing, not even an error: mimalloc v3 keeps a thread's heap in Apple thread slots
+/// that every copy in the process shares, so Apple targets build mimalloc v2.
 #[test]
 fn napi_batch_crates_load_side_by_side() {
     if !common::have("node") {
@@ -2411,16 +2413,51 @@ console.log(JSON.stringify([[...new CountBatch(['a b c', 'd']).run()], new Shout
     // The property itself: the module asks for no static TLS (glibc's, so Linux only).
     let static_tls = cfg!(target_os = "linux")
         .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "node"))));
+    // And Apple targets build mimalloc v2, the others v3. Cargo only resolves for a target here,
+    // so every machine reads what a Mac would build.
+    let features = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+        .map(|target| mimalloc_features(&count, target));
     std::fs::remove_dir_all(&root).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "node: {}\n{stderr}", output.status);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         r#"[[3,1],["X","Y Z"]]"#,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{stderr}"
     );
     if let Some(static_tls) = static_tls {
         assert_eq!(static_tls, [Some(false); 2]);
     }
+    assert_eq!(
+        features,
+        [vec!["local_dynamic_tls", "v2"], vec!["local_dynamic_tls"]]
+    );
+}
+
+/// The features Cargo turns on for mimalloc's C library (`libmimalloc-sys`) when the crate in
+/// `dir` builds for `target`, sorted.
+fn mimalloc_features(dir: &Path, target: &str) -> Vec<String> {
+    let output = Command::new("cargo")
+        .args(["tree", "-e", "features", "-i", "libmimalloc-sys"])
+        .args(["--target", target])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let tree = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "cargo tree: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut features: Vec<String> = tree
+        .lines()
+        .filter_map(|line| line.split_once("libmimalloc-sys feature \""))
+        .filter_map(|(_, rest)| rest.split_once('"'))
+        .map(|(feature, _)| feature.to_owned())
+        .collect();
+    features.sort();
+    features.dedup();
+    features
 }
 
 /// The same for two PyO3 extensions in one Python process, which loads them with `dlopen` too.
@@ -2480,11 +2517,16 @@ print(CountBatch(["a b c", "d"]).run(), ShoutBatch(["x", "y z"]).run())
     let static_tls = cfg!(target_os = "linux")
         .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "so"))));
     std::fs::remove_dir_all(&root).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "python3: {}\n{stderr}",
+        output.status
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "[3, 1] ['X', 'Y Z']",
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{stderr}"
     );
     if let Some(static_tls) = static_tls {
         assert_eq!(static_tls, [Some(false); 2]);

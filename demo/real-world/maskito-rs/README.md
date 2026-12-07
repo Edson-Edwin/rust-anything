@@ -132,7 +132,8 @@ starts, at instants and at local times, where both paths give the same offset in
 - **One such module per process.** The crate's `Cargo.toml` was generated before `bridge` asked for
   mimalloc's `local_dynamic_tls` feature, so a second module built the same way (another build of
   the port) does not load into the same Node process on glibc 2.39 ("cannot allocate memory in
-  static TLS block"). `rust-anything refresh` adds the feature; built with it, the port loaded next
-  to another module in either order, and took 0.99x to 1.16x the time (1.045x at the median) on the
-  batch and single-call rows, both builds timed in one process. The numbers above are for the crate
-  as it is.
+  static TLS block"). `rust-anything refresh` adds the feature, and mimalloc v2 for Apple targets,
+  where v3 puts every copy's thread heap in the same two slots. Built with the feature, the port
+  loaded next to another module in either order, and took 0.99x to 1.16x the time (1.045x at the
+  median) on the batch and single-call rows, both builds timed in one process. The numbers above
+  are for the crate as it is.

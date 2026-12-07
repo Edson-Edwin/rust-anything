@@ -257,7 +257,8 @@ folder):
 Go and Java are left out: they can run the original on 4 threads just as easily, and measured
 that way the Java original beats the Rust batch ([#110](https://github.com/erkamyaman/rust-anything/issues/110)). Batch crates allocate with
 mimalloc: with the system allocator the Go batch was slower than one thread. mimalloc is built
-with its `local_dynamic_tls` feature, so two such crates load into one process. `bridge --allocator
+with its `local_dynamic_tls` feature, and as v2 on Apple systems, so two such crates load into one
+process. `bridge --allocator
 rusty_alloc` opts into a pure-Rust allocator instead. Demo: [`demo/x18n-search`](../demo/x18n-search/README.md).
 
 ## Switch a port on and off
