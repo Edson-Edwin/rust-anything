@@ -13,13 +13,10 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `990c46db` (00:10:27 on 2026-12-07).
-The agent has run `analyze`, `bridge`, `record` and `refresh`, fixed a recorder bug in
-rust-anything, written the port (≈13 Rust modules) and, through a subagent, a V8-exact regex crate
-(`jsre`). The first `build` + `diff` started at 00:03:18, 75 minutes after the task began; its
-result had not arrived by the last event read. `bench` and `gate` have not run. Note: from 23:15:43
-the transcript also carries events of a background subagent the porting agent started (building a
-V8-exact regex engine); rows below say "session" where the two cannot be told apart.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `c23d2047` (00:22:44 on 2026-12-07).
+The port builds and diffs: 2,537/2,630 at 00:16, then 15,319/16,256 after hand-written inputs were
+added (00:18). The regex subagent's `jsre` crate is not wired in yet (the port uses `regress` for
+now). `bench` and `gate` have not run.
 
 ## 1. Step ledger
 
@@ -78,6 +75,17 @@ V8-exact regex engine); rows below say "session" where the two cannot be told ap
 | 00:02:11–00:03:13 | `813a45ab`…`151a5b58` | First `cargo build`: 14 errors in the generated bindings after the signatures changed → `refresh` → "error: batch results must be numbers, booleans or strings; `transform` returns `Vec<u16>`" → read `codegen_batch.rs` (829 + 1,510 lines) → remove the batch by editing `rust-anything.json` with Python → `refresh` again: compiles | 7 | 1:02 | no (I19) |
 | 00:03:18 | `b1919f78` | `rust-anything build . && rust-anything diff .` (result pending at 00:10) | 1 | >7 min | – |
 | 00:03:19–00:10:20 | `420e25bc`…`b33ae96e` | (subagent) `jsre` builds and passes its unit tests; writes its own differential harness (`oracle/gen.js`, `oracle/node_eval.js`, `oracle/diff.js`, `examples/oracle.rs`); extracts maskito's regex corpus ("254 files, 129 regex occurrences, 482 distinct patterns (with 39 dynamic constructors filled in)"); 9,640 maskito cases: "0 differ"; 20,000 random cases: "45 differ" | ≈20 | 7:00 | I24, I25 |
+| 00:12:18 | `a871a6d2` | **Fifth compaction** (the regex subagent's, judging by its summary) | – | – | I18 |
+| 00:03:18–00:13:44 | `b1919f78`, `32272205`, `9957402a` | First `build` + `diff`: the build finished ("Built .../maskito_rs.node"), the diff then ran into the 600 s tool limit. Agent: "The diff hangs: one case loops forever inside the native call (a rust-anything gap too: `diff` has no per-case timeout or progress for in-process calls)" | 3 | 10:26 | no (I26) |
+| 00:13:43–00:16:00 | `c7add7b7`…`3ee82ff9` | Write `findhang.cjs` (runs cases one by one, printing the index first); case 10 is a `transform` whose original threw `"Maximum call stack size exceeded"` (endless recursion in `padWithZeroesUntilValid` for a negative maximum); fix the port to detect the cycle; rebuild | 9 | 2:17 | manual (I26, I21) |
+| 00:16:03–00:16:05 | `813a4dce`, `8c9a7233` | **First diff result**: "comparison: exact / 2537/2630 cases match / 6 distinct differences in 93 cases", all `throw $ (value)`: V8's "Range out of order in character class" vs `regress`'s "Range values reversed" | 2 | 0:02 | **yes**: fast, grouped, exact (I16) |
+| 00:16:21–00:16:46 | `420ee0f1`…`430ba0a4` | Find how `--inputs` works (grep of translated READMEs, `src/main.rs`) and grep **its own transcript file** for the `record` command lines it ran before the compactions | 4 | 0:25 | I27, I18 |
+| 00:18:05–00:18:19 | `3127137f`, `bf42704e`, `12a216f6` | Write `curated-inputs.mjs` ("the masks Maskito's documentation shows, with the values a person types into them and the carets and selections a text field has"): 13,626 inputs; re-record: "Recorded 16256 cases (1268 threw)" in 1.9 s | 3 | 0:14 | manual but quick (I15) |
+| 00:18:22–00:18:49 | `56d0e49e`…`db8ec158` | Diff in 0.6 s: "15319/16256 cases match / 9 distinct differences in 937 cases": 739 `parseNumberBigint: return $.$bigint (missing key)`, 99 `parseDate: return $.$date (missing key)`; a hand-written per-function comparer (`cmp.cjs`) shows `want 0n / got {"$bigint":"0"}` | 6 | 0:27 | found a glue bug (I28) |
+| 00:19:08–00:19:16 | `f99fad4e`…`b930dba0` | Fix a `-0` from `rem_euclid` in `jdate.rs`; start reading the generated binary wire for the `$bigint` result bug | 4 | 0:08 | – |
+| 00:19:25–00:22:37 | `700faebd`…`b1bede9c` | Locate and fix the glue bug in rust-anything itself: `write_dyn` in `src/wire.rs` sends markers that the JS reader (`rDyn`, tag 7 in `src/codegen_tswire.rs`) never revives; edits both, then looks for a test to extend (`tests/native.rs` `napi_carries_bytes_maps_sets_dates_and_bigints`) | ≈18 | 3:12 | recovered well (I28) |
+| 00:21:16 | `a912206c` | **Sixth compaction** | – | – | I18 |
+| 00:19:59–00:22:20 | `b2e2dd06`…`35699640` | (subagent) "twin" check: each pattern with a modifier group is also run in a desugared form; 20,000 dense cases → `"diff":0, ... "twins":6116, "v8ModifierBug":2`, i.e. two cases where V8 disagrees with its own desugaring; random sets at several seeds: 0 differ | ≈8 | 2:21 | I25; see the note in I12 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -263,6 +271,10 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   Node in CI (the probes the agent wrote at 23:02, 23:13 and 23:20 are exactly those tests).
   `bridge` adds it to `Cargo.toml` when the risks scan finds regexes/Date/Intl; the TypeScript
   guide maps each JS construct to its call.
+- **Note (observed 00:20:47, `8a430ce6`)**: the subagent's differential runs flag
+  `"v8ModifierBug":2`: cases where V8's result for a `(?i:...)` modifier group differs from the same
+  pattern desugared by hand. "100% identical to the original" then means reproducing what may be an
+  engine bug; a shared crate is where such a decision is made once, written down, and tested.
 - **Where**: new crate; `src/codegen.rs` (dependency), `src/risks.rs`, `src/crates.toml`,
   `skills/rust-anything/languages/typescript.md`.
 - **Effort**: L (once). **Expected**: this port: hours of agent work and ≈40 tool calls → 0, and
@@ -312,6 +324,11 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   turn "random" cases into realistic ones at no agent cost. Applies to every port.
 
 ### I16. Smooth steps worth keeping (and advertising)
+- `record` of 16,256 cases in 1.9 s and `diff` of them in 0.6 s (`5997b9f0`, `e9c4a228`); the diff
+  output groups mismatches by kind and hash ("9 distinct differences in 937 cases", one line each
+  with a count) and marks the first differing character ("Range ⟨o⟩ut of order" vs "Range
+  ⟨v⟩alues reversed"). This is the best part of the loop seen so far: the agent went from 2,630 to
+  16,256 cases and read the result in one screen.
 - `bridge` took 1 s and produced 12 bindings with nothing kept in TS (`efc9ced0`), including a
   batch class from `--batch transform:value`.
 - `record` ran 2,630 cases in ≈0.7–1 s (`86fd39cb` timing, `5c9ef4e4`).
@@ -334,7 +351,8 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ### I18. Context is the scarcest resource: the session compacted after 19 minutes
 - **Observed**: compactions at 23:07:14 (`6f7e951d`), 23:30:46 (`4ee94d39`), 23:45:07
-  (`dd5586d4`, possibly the subagent) and 23:52:49 (`681a4c8b`): four in 65 minutes. After the first one, afterwards
+  (`dd5586d4`, possibly the subagent) 23:52:49 (`681a4c8b`), 00:12:18 (`a871a6d2`, the subagent's) and 00:21:16 (`a912206c`): six in
+  93 minutes, some of them the regex subagent's. After the first one, afterwards
   the agent re-read maskito's core, kit and its own adapter (`bc01cff6`…`ecf6f9ed`, ≈12 calls) and
   again rust-anything internals (`9f16ef67`…`ff387deb`). Before it, the context was filled by
   `cat` of source folders (I6), rust-anything source (I7) and, after it, V8 sources (I12).
@@ -419,6 +437,9 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   argument path), printing "parseNumber 229/229, others not ported" — so the agent ports
   `parseNumber`/`stringifyNumber` first (small, no regex) and gets a green signal in minutes, then
   grows. The skill would say: port leaves first, diff each.
+- **Also observed**: lacking it, the agent wrote `cmp.cjs` ("Runs the recorded cases of one function
+  through the port and prints the first mismatches", `8d666a11`) with an env switch to skip regex
+  message cases (`758686e4`).
 - **Where**: `src/main.rs`, `src/harness.rs` (diff driver filters `cases.jsonl`). **Effort**: S.
 - **Expected**: the first correctness signal moves from "after the whole port" to minutes after
   starting; bugs are found while the code is fresh, not after two compactions.
@@ -477,6 +498,51 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   `maskitoTransform` call in JS (I5): the regex layer will not be the bottleneck; the binding
   crossing and option construction (I8) will.
 
+### I26. `diff` with a per-case watchdog, and engine limits as their own category
+- **Observed**: the first `diff` (00:03:18) never returned; the tool call hit its 600 s limit
+  (`32272205`) and the agent concluded (`9957402a`): "`diff` has no per-case timeout or progress for
+  in-process calls". It then wrote `findhang.cjs` to find the case by running them one by one. The
+  hanging case's recorded answer is `"error":"Maximum call stack size exceeded","error_type":"RangeError"`
+  (`0b2a2ce2`): the original recursed without end on a generated `timeSegmentMaxValues.hours: -1`.
+  `record` has a watchdog (`case_timeout`, `RUST_ANYTHING_CASE_TIMEOUT`, 10 s, used by
+  `record_cases` in `src/harness.rs` and by `fuzz` at `src/fuzz.rs:470`); a grep finds no use of it
+  on the diff path.
+- **Proposal**: (a) `diff` runs the port under the same watchdog, writes progress, and on a timeout
+  names the case (function, hash, arguments preview) and goes on with the rest, as `record` does;
+  (b) `record` classifies "Maximum call stack size exceeded", "Invalid string length" and
+  out-of-memory errors as **engine limits**, kept in the recording but reported in their own line,
+  so the port decides deliberately whether to mimic them (here it did, by detecting the cycle),
+  instead of meeting them as a hang.
+- **Where**: `src/harness.rs` (diff driver), `src/recording.rs`. **Effort**: S–M.
+- **Expected**: a 10-minute hang plus a hand-written bisect script becomes a one-line report;
+  every port with recursion or loops over generated inputs benefits.
+
+### I27. The recording should say how it was made, and `record` should be able to repeat it
+- **Observed**: after several compactions the agent did not remember how it had recorded; it
+  grepped its own transcript file for `rust-anything record` command lines (`0fa2c18c`, `430ba0a4`).
+  `recorded-from.json` holds the unit, fingerprint, `loosened` settings and counts (`2aad2766`), but
+  not the `--module`, `--inputs` file, `--count` or environment the run used.
+- **Proposal**: write the full invocation (arguments, inputs files with hashes, `TZ`, Node version:
+  see I13) into `recorded-from.json`, and make `rust-anything record <crate> --again` repeat it,
+  regenerating the inputs file when it came from a command (`--inputs-from 'node curated-inputs.mjs'`).
+- **Where**: `src/recording.rs`, `src/main.rs`. **Effort**: S.
+- **Expected**: no transcript archaeology after a compaction; any later session or CI job can
+  rebuild the recording exactly.
+
+### I28. Glue that is proven before the port exists
+- **Observed** (00:18:23–00:18:49): 739 of 1,439 `parseNumberBigint` cases and 99 `parseDate` cases
+  failed with "`return $.$bigint (missing key)`"; the agent's own comparer printed
+  `parseNumberBigint("0", {}) want 0n got {"$bigint":"0"}`: the generated binary wire returned the
+  marker object instead of decoding it. That is a rust-anything glue bug, found only because the port
+  was finished enough to return bigints (the struggle log covers the bug itself).
+- **Proposal**: `bridge` (and `refresh`) generate an **echo self-test**: for each export's declared
+  return type, a throwaway port that returns values decoded from recorded results, built and diffed
+  automatically (`rust-anything build --echo`), so every glue path (JSON wire, binary wire, batch,
+  each marker) is proven on the real recording before a line of the port is written.
+- **Where**: `src/codegen.rs`, `src/harness.rs`, `src/selftest.rs`. **Effort**: M.
+- **Expected**: glue bugs surface in the first minute instead of after an hour of porting, and are
+  never mistaken for port bugs.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -509,22 +575,22 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:10.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:22.
 
 | Rank | Idea | Why |
 |---:|---|---|
-| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; gate's held-out step cannot be narrowed today |
+| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; the remaining diffs are regex error wording for inputs no user would type |
 | 2 | I12 `js-compat` runtime crate | the biggest block of work in this port; every TS port needs part of it |
-| 3 | I24 run-time census (regexes, Intl, Date) | answers I21's scope question from one `record`; the subagent built it by hand |
-| 4 | I22 `diff --fn` | S effort; first diff 75 minutes in |
-| 5 | I18 context budget | four compactions in 65 minutes, each followed by re-reading |
-| 6 | I25 the loop for helpers | the session wrote a second record/diff/fuzz for its regex crate |
-| 7 | I1 plan only published packages | S effort, every monorepo |
-| 8 | I15 record quality report + literals mined from specs | S–M, every port; 36% of these cases threw |
-| 9 | I19 UTF-16 mode incl. batches | the speed feature was dropped by hand because batches cannot return `Vec<u16>` |
-| 10 | I3 generated adapter (+ I23 typed params) | every TS library port so far needed one; its checks were then ported by hand too |
+| 3 | I26 `diff` watchdog + engine-limit category | S–M; the first diff hung for 10 minutes |
+| 4 | I22 `diff --fn` | S; the agent wrote two per-case/per-function scripts instead |
+| 5 | I28 echo self-test of the glue | a marker-decoding bug cost 838 failing cases and was found only late |
+| 6 | I24 run-time census (regexes, Intl, Date) | answers I21's scope question from one `record` |
+| 7 | I18 context budget (+ I27 repeatable recording) | six compactions in 93 minutes; the agent grepped its own transcript for its commands |
+| 8 | I25 the loop for helpers | the session wrote a second record/diff/fuzz for its regex crate |
+| 9 | I15 record quality report + realistic inputs | 36% of generated cases threw; 13,626 curated inputs had to be scripted by hand |
+| 10 | I1 plan only published packages | S effort, every monorepo |
 
-Also strong: I2 (seams), I13 (pin TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I8
-(compile-once handles), I4 (`--from-tests --through`), I17 (errors with paths), I20 (path
-aliases), I6 (brief), I10 (status by language), I7 (docs on generators, incl. the undocumented
-`fuzz --generator`), I5, I11.
+Also strong: I19 (UTF-16 mode incl. batches), I3/I23 (generated adapter, typed params), I2 (seams),
+I13 (pin TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I8 (compile-once handles), I4
+(`--from-tests --through`), I17 (errors with paths), I20 (path aliases), I6 (brief), I10 (status by
+language), I7 (docs on generators, incl. the undocumented `fuzz --generator`), I5, I11.

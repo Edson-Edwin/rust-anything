@@ -1,7 +1,6 @@
 {
   "observed_session": "session_01Hb684KH9ocnKBjJoP1nH6Q",
-  "last_event_id": "990c46db-976a-4a56-b506-7f4c9e6de13e",
-  "last_event_time": "2026-12-07T00:10:27Z",
-  "idle_checks": 0,
-  "pending": "diff started 00:03:18 (b1919f78), result not seen yet"
+  "last_event_id": "c23d2047-2734-49b0-998d-d171df3b8667",
+  "last_event_time": "2026-12-07T00:22:44Z",
+  "idle_checks": 0
 }
