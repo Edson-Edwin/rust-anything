@@ -53,4 +53,4 @@ differences and 0 failures in a release build, and the same with overflow checks
 Of the 73,838 cases with a modifier group, 29 counted under `v8ModifierBug`; in the other 73,809,
 V8's two results and the engine's agree. Case folding: 65,536 code units, 0 differ. After the engine was copied into
 `maskito-rs`, this crate's `fixed` (1,540 cases), `maskito` (9,640) and `random 20000 1` (20,000)
-gave 0 differences against the copy.
+gave 0 differences against the copy, and case folding agreed on all 65,536 code units.
