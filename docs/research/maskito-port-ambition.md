@@ -13,12 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `8d3a4819` (02:43:03 on 2026-12-07).
-`gate` passes every check, also with the regex engine's final version (02:38: behavior 16,256/16,256,
-batch 80/80, held-out 513 fresh + 450 perturbed). Commits `4eaac95` (rust-anything fixes), `a544c17`
-(maskito demo, "work in progress: timings to follow") and `d2eeb5b` (struggle log) were pushed at
-02:23–02:24. **The quiet-machine benchmark (02:40, load 0.92)**: per call from 0.46x (phone mask) to
-7.95x (number mask); 1,000 numbers through the batch class 32.36x.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `32566fa8` (02:59:13 on 2026-12-07).
+`gate` passed every check at 02:38, and the quiet benchmark ran at 02:40 (per call 0.46x to 7.95x, batch
+32x). **At 02:49 an independent review agent found that the `batch 80/80` line had compared only the
+80 error cases**: 3,267 of 3,347 `transform` results were skipped without a word. The agent is
+fixing that in rust-anything (02:51–02:59) and speeding up the slow rows.
 
 ## 1. Step ledger
 
@@ -135,6 +134,10 @@ batch 80/80, held-out 513 fresh + 450 perturbed). Commits `4eaac95` (rust-anythi
 | 02:38:24–02:40:10 | `4bca0a90`, `b3caf3f9`, `7bdea74c` | Checks the load first ("Load is 0.49, so the machine is quiet"), then the demo's own benchmark of bundle vs port (1:35): number `transform` 97.03 → 12.21 µs (7.95x), `stringifyNumber` 94.65 → 12.47 µs (7.59x), time 2.77x, dateTime 2.19x, date 1.61x, `parseNumber` 2.21x, `parseTime` 1.63x, `stringifyTime` 2.07x, `stringifyDate` 1.40x, **`parseDate` 0.61x, phone mask 0.46x**; "1,000 numbers: loop vs TransformBatch 91.82 ms → 2.84 ms (32.36x)", 10,000: 28.12x, `transformEach` 9.2–11.7x | 3 | 1:46 | numbers published with hardware (I29, I30, I32) |
 | 02:41:11–02:41:23 | `c5b29b90`, `fe044417` | "Without the crossing, the port's phone transform takes 6.6 µs against 4.5 µs for Maskito end to end, so the port itself is slower here"; "Allocation is about a quarter of the phone mask's time (mimalloc malloc/free), and regex `match` calls about 13%" | 3 | 0:12 | I32 |
 | 02:42:36 | `18b034af` | **Fourteenth compaction** (the review agent's) | – | – | I18 |
+| 02:44:41–02:45:41 | `91f55ac1`…`21d7bbfe` | Guided speed pass on the slow rows: a `match` without `g` reduced to one `try_exec` ("phone and date transforms are 19% faster without the crossing"); "The one-core phone batch is now 1.30x faster than Maskito (it was 0.78x), with all 16,256 cases still matching"; then "about 22% is allocation and 12.5% is `jstr::cat` … where V8 uses ropes" | ≈8 | 1:00 | I32 in practice |
+| 02:49:26 | `03370804` | Review agent's report: "**High**: the batch check skips every case that has a result when the batch returns `Vec<u16>` … only cases that throw are compared, and the report still says "N/N cases matched" … for `TransformIndex::run` 3,267 of the 3,347 `transform` cases are dropped … The 80 error cases are the whole check"; plus a medium finding on the import walk vs `record`'s resolve hook | – | ≈27 (review) | I37 |
+| 02:51:56–02:57:36 | `7f9f3780`…`345a4e17` | Fix in `src/batch_check.rs` with an end-to-end test modelled on `TransformIndex` (`a_batch_index_that_returns_code_units_is_checked_on_every_recorded_result`) and a unit test `cases_the_batch_types_cannot_hold_are_counted_and_named`, each checked red ("left: 1 right: 5") | ≈15 | 5:40 | **yes** |
+| 02:56:55 | `4ecc9917` | **Fifteenth compaction** | – | – | I18 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -756,6 +759,27 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: adding a verified project becomes one line instead of 27+ edits; no translation
   drifts.
 
+### I37. Every verdict states its denominator: compared of available, and why the rest were not
+- **Observed** (02:49:26, `03370804`): `gate` printed "batch Batch TransformIndex (transform): 80/80 cases
+  match across 1 group" for a batch whose check had skipped 3,267 of 3,347 recorded `transform` cases
+  (every case with a result, since the expected `Vec<u16>` could not be read from a JSON string), so
+  only the 80 error cases were compared. The pitfalls file already names this family twice ("A check
+  that could not run counted as a pass", "Known differences … turned failures into matches without a
+  word"). It was found by a separate read-only review agent, not by any check, and only because the
+  porting agent chose to start one.
+- **Proposal**: (a) a rule for every count rust-anything prints: `matched/compared of available`, with
+  each skipped group named and counted ("80/80 compared of 3,347 recorded; 3,267 left out: result type
+  `Vec<u16>` not readable from a JSON string"), and a verdict that fails when compared/available is below
+  a threshold unless accepted by name, as known-diffs are; (b) a selftest row that plants a batch whose
+  results are unreadable and expects `gate` to refuse it; (c) the skill tells the agent to run an
+  independent review of rust-anything changes made during a port (it worked here).
+- **Status (observed 02:51–02:57)**: the agent added a left-out count and test for this one path
+  (`cases_the_batch_types_cannot_hold_are_counted_and_named`); the general rule (a) is still open.
+- **Where**: `src/batch_check.rs`, `src/gate.rs`, `src/harness.rs` (diff summary), `src/selftest.rs`,
+  `skills/rust-anything/SKILL.md`. **Effort**: S–M.
+- **Expected**: a silent hole in a trust check becomes a visible line on the first run; the class of
+  bug that produced three pitfalls entries and this finding is closed by construction.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -788,7 +812,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:43.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:59.
 
 | Rank | Idea | Why |
 |---:|---|---|
@@ -798,7 +822,7 @@ Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:
 | 4 | I29 `bench --explain` (+ I32 counts) | hand-made profilers, instruction counts and regex-call counters were needed to find what to speed up |
 | 5 | I26 engine-limit category (watchdog now done by the agent) | the remaining half; stack-overflow results still meet the port as surprises |
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
-| 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
+| 7 | I37 denominators in every verdict (+ I28 glue self-test) | "80/80" hid 3,267 skipped cases; the marker bug hid 838 failing ones until late |
 | 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
 | 9 | I18 context budget (+ I27 repeatable recording) | fourteen compactions in 3 h 55 min (main agent, regex subagent, review agent) |
 | 10 | I34 fingerprint/size from coverage | the staleness check missed maskito's own sources; `size` failed a correct port |
