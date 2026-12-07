@@ -831,6 +831,13 @@ PowerShell. A path ending in a backtick uses PowerShell's single-quoted form.
 **Two sessions edited one checkout.** When another agent is working in the repository, work in
 a separate worktree and bring the change over when its files do not overlap.
 
+**Worktrees that shared a target folder ran each other's binaries.** Three worktrees built
+rust-anything into one `CARGO_TARGET_DIR` at once; the same package and version give the same file
+names, so a build in one replaced `debug/rust-anything` and the test binaries while another's
+`cargo test` was running them, and a test failed on an assertion its worktree did not contain.
+Run the pass that counts when no other cargo runs, `touch` the sources first, and check afterwards
+that nothing in the target folder is newer than your build.
+
 **The Ruby tests failed on a clean macOS shell.** `/usr/bin/ruby` is Ruby 2.6, which rb-sys's
 stable API does not support (`Stable API is needed but could not find a candidate`). A test that
 builds a Ruby extension checks for Ruby 3 with `common::have_ruby_3()`, not `common::have("ruby")`,
@@ -855,13 +862,20 @@ with one merge expected `app lift` on an empty folder to name `app front-door`; 
 it made that lift name `app record` (the front door refuses until something is recorded), with a
 unit test of its own. Neither branch contained the other, so each was green alone, and no CI run on
 main finished its `check` job to show the clash. After merging two branches, run the full suite on
-the merge; when two tests pin one message, keep the one whose change states the reason.
+the merge; when two tests pin one message, keep the one whose change states the reason. `app wire`
+sent people to the same refusal; `wire` and `lift` now both ask `front_door::refuse_unrecorded`.
 
 **A test stopped a front door with `Child::kill` and its original stayed.** The HTTP front door
 runs the original in a process group of its own and stops it when it ends; SIGKILL gives it no
 chance to, so every full `cargo test` left three `node server.js` listening. A test that starts a
 front door itself stops it with SIGTERM, keeps SIGKILL for one that does not end, and checks with
 `ps` that nothing still runs out of its folder.
+
+**A test expected the temp folder as `temp_dir()` spells it.** Commands name a repository by its
+canonical path (`walk::resolve_root`), and macOS's `/var/folders/...` is a link to
+`/private/var/folders/...`, so a hint built from `std::env::temp_dir()` failed on macOS while Linux
+CI passed (#1826's test before it merged, then `tests/obligations_fallbacks.rs`). Build an expected
+path with `rust_anything::walk::Canonical::canonical`.
 
 ## Verdicts that could be weakened
 

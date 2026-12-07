@@ -116,6 +116,12 @@
   emoji from `new RegExp(s)`) with U+FFFD in its place, and `record` and `diff` keep what a function
   prints the same way, as Node prints it. Before, the text was written as `"\ud83d"` and every
   reader of `cases.jsonl` failed with "unexpected end of hex escape".
+- `app wire` and `app lift` in a folder with nothing recorded name its cases folder and the command
+  a first recording needs, as `app replay` and `app drift` do: "no recorded cases in
+  /work/hello/rust/app-cases: run `rust-anything app record hello -- <command>` first". Before,
+  `app lift` said "run `app record` first", with no folder, and `app wire` said to run
+  `app front-door`, which then sent you back to `app record`. A folder that reads as a library
+  still names `app front-door`, which builds a library's front door without a recording.
 
 ## 5.2.0 (2026-12-06)
 
