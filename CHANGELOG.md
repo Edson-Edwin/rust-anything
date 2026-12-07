@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Crates with batches build mimalloc with its `local_dynamic_tls` feature, and `refresh` adds it to
+  a crate bridged before. mimalloc's C code took the initial-exec TLS model, so each napi or PyO3
+  module needed static TLS, of which glibc sets aside little for libraries loaded at run time: a
+  second such module in one process failed to load ("cannot allocate memory in static TLS block"),
+  and the block `enable` writes ran the original in its place without a word. In the Maskito port,
+  timed against the build without the feature in one process, the batch and single-call rows took
+  0.99x to 1.16x the time, 1.045x at the median.
 - The binary wire of JS crates carries a `Date` as its time value, both ways, and the port sees the
   marker the JSON path gives it (`{"$date": "2024-01-01T00:00:00.000Z"}`, or `"Invalid"`); a `Date`
   whose `getTime` or `toISOString` was replaced still goes as JSON text. Before, every `Date` went as

@@ -129,8 +129,10 @@ starts, at instants and at local times, where both paths give the same offset in
   crosses the bridge as its time value; following the time zone adds 0.09 to 0.38 µs to a call
   that makes or reads a date. `rust-anything bench` advises switching on the seven functions that
   are at least 1.1x faster in both of its runs.
-- **One such module per process.** The port's napi module uses mimalloc, and a second module built
-  with it (another build of the port) does not load into the same Node process on glibc 2.39
-  ("cannot allocate memory in static TLS block") unless glibc sets aside more static TLS
-  (`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`) or one of them is built with mimalloc's
-  `local_dynamic_tls` feature.
+- **One such module per process.** The crate's `Cargo.toml` was generated before `bridge` asked for
+  mimalloc's `local_dynamic_tls` feature, so a second module built the same way (another build of
+  the port) does not load into the same Node process on glibc 2.39 ("cannot allocate memory in
+  static TLS block"). `rust-anything refresh` adds the feature; built with it, the port loaded next
+  to another module in either order, and took 0.99x to 1.16x the time (1.045x at the median) on the
+  batch and single-call rows, both builds timed in one process. The numbers above are for the crate
+  as it is.

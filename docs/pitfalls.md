@@ -149,6 +149,16 @@ behaviour and was changed with it. The batch's other `String` parameters (of `ru
 still went through napi until review: a check on one argument of a call covers every argument of
 that type.
 
+**Two crates with batches did not load into one process.** `bridge` gives a crate with batches
+mimalloc, whose C code took the initial-exec TLS model, so the library needed static TLS, and glibc
+keeps a small reserve of it for libraries loaded at run time. A second build of the Maskito crate
+in the same Node process failed with "cannot allocate memory in static TLS block"; the block
+`enable` writes falls back to the original on a load error, so an app with two such units would
+have run one of them in JS while `enable`, which loads each module alone, said "On". mimalloc now
+gets its `local_dynamic_tls` feature (`bridge::MIMALLOC_DLOPEN_FEATURE`), and `refresh` adds it to
+a crate bridged before. After changing what a generated crate links, load two of them into one
+process (`napi_batch_crates_load_side_by_side`, `pyo3_batch_crates_import_side_by_side`).
+
 ## Checking the checks
 
 **`gate` kept passing after the recording it checks was deleted.** `cases_tampered` read

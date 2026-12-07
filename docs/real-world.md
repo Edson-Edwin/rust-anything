@@ -808,8 +808,9 @@ Microseconds per call:
 
 The time value takes 0.55 to 0.83 µs off a call that moves one `Date` and 1.63 to 2.21 µs off one
 that moves three; following the zone adds 0.09 to 0.38 µs to a call that makes or reads a date.
-The three builds load into one process only with more static TLS than glibc sets aside
-(`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`; see "Not fixed" below).
+The three builds, made before `bridge` asked for mimalloc's `local_dynamic_tls` feature, load
+into one process only with more static TLS than glibc sets aside
+(`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`; the last fix below).
 
 rust-anything's own `bench` times every export on its recorded cases, crossing included (two runs
 on the same machine, load 1.24 and 1.20 as each ended):
@@ -933,13 +934,18 @@ the JSON path; Ruby, Go and Java batches accepted a `Vec<u16>` result they canno
 import walk missed what `record`'s resolve hook finds (`./x.js` for `x.mts`, `/index.mts`, the one
 set of tsconfig `paths` the hook applies to every file).
 
-Not fixed: two napi modules built with mimalloc, the allocator `bridge` gives a crate with batches,
-do not load into one Node process here (glibc 2.39): with one build of the port loaded, another
-fails with "cannot allocate memory in static TLS block". mimalloc's thread-local storage is of the
-initial-exec kind, which a library loaded at run time takes from a small reserve;
-`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` made room for three. Built with mimalloc's
-`local_dynamic_tls` feature, a build of the port loaded next to another in either order; what that
-costs a batch is not measured, so `bridge` does not ask for it yet.
+One more was found while measuring the `Date` change: two napi modules built with mimalloc, the
+allocator `bridge` gives a crate with batches, did not load into one Node process here (glibc
+2.39). With one build of the port loaded, another failed with "cannot allocate memory in static TLS
+block", and the block `enable` writes would have run the original in its place without a word.
+mimalloc's C code used the initial-exec TLS model, which a library loaded at run time takes from a
+small reserve (`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` made room for three). `bridge`
+now asks for mimalloc's `local_dynamic_tls` feature, and `refresh` adds it to a crate bridged
+before. Built with it, a build of the port loaded next to another in either order. Timed against
+the build without it in one Node process (`TZ=UTC`, two runs of nine rows, each row the median of
+21 interleaved rounds), it took 0.99x to 1.16x the time, 1.045x at the median: a few percent for a
+module that loads. The crate measured above was built before this and keeps mimalloc without the
+feature.
 
 What it does not cover: `@maskito/phone` (libphonenumber-js), the DOM side (`Maskito` on an element,
 the plugins, the Angular, React and Vue bindings), and `locale` params, which come from V8's ICU

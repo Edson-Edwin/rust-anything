@@ -2262,6 +2262,235 @@ console.log(JSON.stringify([
     );
 }
 
+/// Bridges `unit` of `root` as `name` (a crate of `kind`) with a batch over `batch`, ports its one
+/// function with `body` and builds it: one of the two crates the side-by-side tests load into one
+/// process.
+fn batch_unit(
+    root: &Path,
+    unit: &str,
+    (name, kind): (&str, Option<Kind>),
+    batch: &str,
+    body: &str,
+) -> PathBuf {
+    let dir = root.join(name);
+    bridge::bridge(&bridge::Options {
+        root,
+        unit,
+        kind,
+        out: Some(dir.clone()),
+        name: Some(name.into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: vec![batch.into()],
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let function = batch.split(':').next().unwrap();
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let stub = format!("unimplemented!(\"port `{function}` from {unit}\")");
+    assert!(port.contains(&stub), "{port}");
+    std::fs::write(dir.join("src/port.rs"), port.replacen(&stub, body, 1)).unwrap();
+    let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("local_dynamic_tls"), "{cargo}");
+    harness::build(&dir).unwrap();
+    dir
+}
+
+/// Whether the 64-bit little-endian ELF library at `path` asks for static TLS: `DF_STATIC_TLS` in
+/// `DT_FLAGS`, which the initial-exec TLS model sets. glibc gives a library loaded at run time
+/// static TLS only from a small reserve. `None` when the file is no such ELF file.
+fn needs_static_tls(path: &Path) -> Option<bool> {
+    const PT_DYNAMIC: u32 = 2;
+    const DT_FLAGS: u64 = 30;
+    const DF_STATIC_TLS: u64 = 0x10;
+    let b = std::fs::read(path).ok()?;
+    if b.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |o: usize| Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?));
+    let phoff = usize::try_from(u64_at(0x20)?).ok()?;
+    let (entry_size, entries) = (usize::from(u16_at(0x36)?), usize::from(u16_at(0x38)?));
+    for i in 0..entries {
+        let header = phoff + i * entry_size;
+        if u32_at(header)? != PT_DYNAMIC {
+            continue;
+        }
+        let start = usize::try_from(u64_at(header + 8)?).ok()?;
+        let size = usize::try_from(u64_at(header + 32)?).ok()?;
+        for entry in (start..start + size).step_by(16) {
+            match u64_at(entry)? {
+                0 => break,
+                DT_FLAGS => return Some(u64_at(entry + 8)? & DF_STATIC_TLS != 0),
+                _ => {}
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The built library of a crate under `dir`: the `.node` file, or the `.so` under `python/`.
+fn built_library(dir: &Path, extension: &str) -> PathBuf {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() && folder == dir {
+                if path.ends_with("python") {
+                    folders.push(path);
+                }
+            } else if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == extension) {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "one {extension} under {}: {found:?}",
+        dir.display()
+    );
+    found.remove(0)
+}
+
+/// Two crates with batches, as an app with two bridged units has them, in one Node process. With
+/// mimalloc's default TLS model each takes static TLS, of which glibc keeps a small reserve for
+/// `dlopen`: the second failed with "cannot allocate memory in static TLS block", and the block
+/// `enable` writes would have run the original in its place without a word.
+#[test]
+fn napi_batch_crates_load_side_by_side() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "batch-pair",
+        &[
+            ("package.json", r#"{"name":"pair","version":"0.1.0"}"#),
+            (
+                "src/count.ts",
+                "export function count(text: string): number {\n  return text.split(' ').length;\n}\n",
+            ),
+            (
+                "src/shout.ts",
+                "export function shout(text: string): string {\n  return text.toUpperCase();\n}\n",
+            ),
+        ],
+    );
+    let count = batch_unit(
+        &root,
+        "src/count.ts",
+        ("batch-pair-count", Some(Kind::Napi)),
+        "count:text",
+        "Ok(text.split(' ').count() as f64)",
+    );
+    let shout = batch_unit(
+        &root,
+        "src/shout.ts",
+        ("batch-pair-shout", Some(Kind::Napi)),
+        "shout:text",
+        "Ok(text.to_uppercase())",
+    );
+    let script = r#"
+const { CountBatch } = require(process.argv[1])
+const { ShoutBatch } = require(process.argv[2])
+// A number batch answers with a `Float64Array`.
+console.log(JSON.stringify([[...new CountBatch(['a b c', 'd']).run()], new ShoutBatch(['x', 'y z']).run()]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(count.join("index.cjs"))
+        .arg(shout.join("index.cjs"))
+        .output()
+        .unwrap();
+    // The property itself: the module asks for no static TLS (glibc's, so Linux only).
+    let static_tls = cfg!(target_os = "linux")
+        .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "node"))));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[[3,1],["X","Y Z"]]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if let Some(static_tls) = static_tls {
+        assert_eq!(static_tls, [Some(false); 2]);
+    }
+}
+
+/// The same for two PyO3 extensions in one Python process, which loads them with `dlopen` too.
+/// These two need 208 bytes of TLS each and would fit in glibc's reserve without the feature, so
+/// the test also reads that neither asks for static TLS.
+#[test]
+fn pyo3_batch_crates_import_side_by_side() {
+    if !common::have("python3") {
+        return;
+    }
+    let root = project(
+        "pyo3-batch-pair",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"pair\"\nversion = \"0.1.0\"\n",
+            ),
+            ("pair/__init__.py", ""),
+            (
+                "pair/count.py",
+                "def count(text: str) -> int:\n    return len(text.split())\n",
+            ),
+            (
+                "pair/shout.py",
+                "def shout(text: str) -> str:\n    return text.upper()\n",
+            ),
+        ],
+    );
+    let count = batch_unit(
+        &root,
+        "pair/count.py",
+        ("pyo3-pair-count", Some(Kind::Pyo3)),
+        "count:text",
+        "Ok(text.split_whitespace().count() as i64)",
+    );
+    let shout = batch_unit(
+        &root,
+        "pair/shout.py",
+        ("pyo3-pair-shout", Some(Kind::Pyo3)),
+        "shout:text",
+        "Ok(text.to_uppercase())",
+    );
+    let script = r#"
+import sys
+sys.path[:0] = [sys.argv[1] + "/python", sys.argv[2] + "/python"]
+from pyo3_pair_count import CountBatch
+from pyo3_pair_shout import ShoutBatch
+print(CountBatch(["a b c", "d"]).run(), ShoutBatch(["x", "y z"]).run())
+"#;
+    let output = Command::new("python3")
+        .args(["-c", script])
+        .arg(&count)
+        .arg(&shout)
+        .output()
+        .unwrap();
+    // The property itself: the module asks for no static TLS (glibc's, so Linux only).
+    let static_tls = cfg!(target_os = "linux")
+        .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "so"))));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "[3, 1] ['X', 'Y Z']",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if let Some(static_tls) = static_tls {
+        assert_eq!(static_tls, [Some(false); 2]);
+    }
+}
+
 #[test]
 fn python_batches_build_and_run_on_rusty_alloc() {
     if !common::have("python3") {

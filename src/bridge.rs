@@ -2009,17 +2009,54 @@ fn with_rayon(m: &Manifest, cargo: String) -> Result<String> {
     if deps.get("rayon").is_none() {
         deps["rayon"] = toml_edit::value("1");
     }
-    let allocator = match global_allocator(m) {
-        Some(Allocator::Mimalloc) => Some(("mimalloc", "0.1")),
-        Some(Allocator::RustyAlloc) => Some(("rusty_alloc-api", "2.6")),
-        None => None,
-    };
-    if let Some((name, version)) = allocator
-        && deps.get(name).is_none()
-    {
-        deps[name] = toml_edit::value(version);
+    match global_allocator(m) {
+        Some(Allocator::Mimalloc) => with_mimalloc(deps),
+        Some(Allocator::RustyAlloc) if deps.get("rusty_alloc-api").is_none() => {
+            deps["rusty_alloc-api"] = toml_edit::value("2.6");
+        }
+        _ => {}
     }
     Ok(doc.to_string())
+}
+
+/// The mimalloc feature a library loaded at run time needs. mimalloc's C code takes the
+/// initial-exec TLS model by default, which needs static TLS, and glibc keeps only a small reserve
+/// of it for the libraries `dlopen` loads: Node addons, Python and Ruby extensions, JNI and
+/// P/Invoke libraries. A process that loads several bridged crates with batches runs out of it: the
+/// second napi module failed with "cannot allocate memory in static TLS block". With this feature
+/// the crate needs none.
+pub const MIMALLOC_DLOPEN_FEATURE: &str = "local_dynamic_tls";
+
+/// Adds mimalloc with [`MIMALLOC_DLOPEN_FEATURE`] to `deps`, or the feature to the mimalloc that is
+/// there: `refresh` reads the Cargo.toml of a crate bridged before, which says `mimalloc = "0.1"`.
+fn with_mimalloc(deps: &mut toml_edit::Item) {
+    let version = match deps.get("mimalloc") {
+        None => Some("0.1".to_owned()),
+        Some(dep) => dep.as_str().map(str::to_owned),
+    };
+    if let Some(version) = version {
+        let mut table = toml_edit::InlineTable::new();
+        table.insert("version", version.into());
+        deps["mimalloc"] = toml_edit::value(table);
+    }
+    let Some(dep) = deps
+        .get_mut("mimalloc")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    let mut features = dep
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !features
+        .iter()
+        .any(|f| f.as_str() == Some(MIMALLOC_DLOPEN_FEATURE))
+    {
+        features.push(MIMALLOC_DLOPEN_FEATURE);
+        dep.insert("features", toml_edit::value(features));
+    }
 }
 
 /// The language-side loader: `index.cjs` for JS, the wrapper package for Python.

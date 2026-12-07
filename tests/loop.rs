@@ -4324,11 +4324,52 @@ fn batch_crate(name: &str, kind: Kind, allocator: bridge::Allocator) -> PathBuf 
 fn batches_use_the_chosen_allocator() {
     let read = |dir: &Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
 
-    // The default stays mimalloc, and the manifest does not mention it.
+    // The default stays mimalloc, and the manifest does not mention it. The crate is loaded at run
+    // time, so mimalloc takes no static TLS (`napi_batch_crates_load_side_by_side`).
+    let mimalloc = r#"mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }"#;
     let dir = batch_crate("alloc-mi", Kind::Napi, bridge::Allocator::Mimalloc);
     assert!(read(&dir, "src/lib.rs").contains("static GLOBAL: mimalloc::MiMalloc"));
-    assert!(read(&dir, "Cargo.toml").contains("mimalloc = \"0.1\""));
+    assert!(
+        read(&dir, "Cargo.toml").contains(mimalloc),
+        "{}",
+        read(&dir, "Cargo.toml")
+    );
     assert!(!read(&dir, "rust-anything.json").contains("allocator"));
+    // A crate bridged before has `mimalloc = "0.1"`; `refresh` gives it the feature and keeps the
+    // version and features it was given.
+    let cargo = read(&dir, "Cargo.toml");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        cargo.replace(mimalloc, r#"mimalloc = "0.1.48""#),
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    let refreshed = read(&dir, "Cargo.toml");
+    assert!(
+        refreshed
+            .contains(r#"mimalloc = { version = "0.1.48", features = ["local_dynamic_tls"] }"#),
+        "{refreshed}"
+    );
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        refreshed.replace(
+            r#"features = ["local_dynamic_tls"]"#,
+            r#"features = ["secure"]"#,
+        ),
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    let refreshed = read(&dir, "Cargo.toml");
+    assert!(
+        refreshed.contains(r#"features = ["secure", "local_dynamic_tls"]"#),
+        "{refreshed}"
+    );
+    bridge::refresh(&dir).unwrap();
+    assert_eq!(
+        read(&dir, "Cargo.toml"),
+        refreshed,
+        "refresh adds the feature once"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 
     // rusty_alloc replaces it, and `refresh` keeps the choice from the manifest.
