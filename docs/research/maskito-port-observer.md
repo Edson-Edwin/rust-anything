@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `bed9844c` (00:52:11, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -92,6 +92,13 @@ Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 20
 | 00:39:56–00:42:37 | `0f9dc373`…`6cf6c6e2` | Optimises the port: UTF-16 literals built at compile time (`w!` macro), allocation-free param checks; "Wall-clock is too noisy with the machine loaded, so I'll compare callgrind instruction counts instead"; `parseTime` 105.0M → 77.8M instructions, `parseDate` 143.6M → 127.9M. |
 | 00:42:00 | `ce1555b3` | Regex sub-agent's full-BMP case-folding comparison: 65,536 code units, `differ: 0` (15 min 17 s). |
 | 00:42:14 | `9f4cb8ad` | jsre bench: `/^\d{2}\/\d{2}$/` exec 31–39 ns. |
+| 00:43:10 | `76f3a0dc` | Vendors jsre into `src/port/jsre/` (`lib.rs` copied as `mod.rs`), drops `regress` (F18). |
+| 00:43:40 | `b2755261` | **`diff`: `comparison: exact`, `16256/16256 cases match`**, regex error messages included. |
+| 00:43:46–00:46:44 | `dcddd592`…`30f804d3` | Callgrind on the new engine: `transformNumber` 842.5M → 595.5M → 528.2M instructions; finds 69 regex calls per number transform ("many on empty or 1–10 unit strings") and caches compiled sets per thread. Still 16256/16256. |
+| 00:45:23 | `83ec94c7` | Sends the regex sub-agent the real workload with speed targets. |
+| 00:46:11 | `8a5573fd` | Compaction (the sub-agent's, by the events that follow). |
+| 00:48:18–00:52:03 | `d0ba75b2`…`d799c589` | Changes rust-anything's batch codegen (`src/codegen_batch.rs`): `Vec<u16>` results (napi), structured parameters read as JSON markers; restores the `transform:value` batch, which brings mimalloc back; checks batch vs per-item on 50 specs and a lone-surrogate result; extends `tests/native.rs` (F11, F17). |
+| 00:51:12–00:51:15 | `aed4f089`, `11b36ec5` | Before changing `napi_string_batches_cross_joined` (which pinned "a lone-surrogate item silently became U+FFFD"), searches `DECISIONS.md` for a recorded decision (L6: lossless codec). |
 
 ## 2. Friction log
 
@@ -415,6 +422,20 @@ Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 20
   native crates, default stays as decided), and have `refresh` say when removing a batch also removes
   the allocator. Small effect here, but a silent one.
 
+### F11/F17 (update): the agent added the missing batch support to rust-anything
+- 00:48:18–00:52:11 (`d0ba75b2`, `6c8a5a3f`, `38a3afaf`, `9337e57c`, `112c8bac`, `b58ab251`): the agent
+  extended `src/codegen_batch.rs` so napi batches return `Vec<u16>` (as a joined UTF-16 string) and
+  take structured parameters as JSON with markers (napi's own `FromNapiValue for Value` conversion,
+  read at `d2508193`, would lose `$date`/`$bigint`). It then restored the `transform:value` batch,
+  which also restored mimalloc. A batch item with a lone surrogate is now refused with
+  `TypeError TransformBatch: item 1 has a lone surrogate, which a Rust String cannot hold` instead of
+  silently becoming U+FFFD; the existing test `napi_string_batches_cross_joined` pinned the old
+  silent replacement, so the agent checked `DECISIONS.md` (L6, lossless codec) before changing it,
+  as `docs/pitfalls.md` asks ("A test required the behaviour a later rule forbids").
+- This is the third rust-anything change on the porting branch (with F3 and F15). Interpretation:
+  the batch feature had not been exercised with UTF-16 or marker-bearing data before; the joined-string
+  path replaced lone surrogates without a word, which contradicts L6.
+
 ### F12 (update)
 - At 00:32:41 (`6c20c357`) the agent probed V8 on `/(?:a?){99999999999}/` and saw `RangeError: Maximum
   call stack size exceeded`: maskito inputs can reach V8's stack limits in several places, so a per-case
@@ -483,6 +504,9 @@ Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 20
   string/class/full-BMP cases, a `diff.js` that names the first differing field) mirrors
   rust-anything's own record/diff discipline at a lower level, and reached 0 differences on
   200,000+ random cases and all 65,536 BMP code units.
+- From first `diff` (00:16, 2,537/2,630) to 16,256/16,256 took ~27 minutes, with every step
+  measured by `diff`'s grouped output; the remaining groups were always named precisely (regex
+  wording, `$bigint`, `$date`).
 - Re-recording after the fix was one command and 1 s: `Recorded 2630 cases (946 threw)` with a per-function count.
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
@@ -490,16 +514,18 @@ Coverage so far: events from the first (22:48:27) up to `6c28ec07` (00:43:04, 20
 ## 4. Top improvements (running ranking)
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
    (F7), usable as a dependency, which needs F18.
-2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6); `jsre` and its oracle
-   are a ready candidate.
-3. `diff` per-case timeout and progress (F12).
-4. Merge the two generated-glue fixes made on the porting branch (F3, F15), with their tests.
+2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). `jsre` made the port
+   reach 16,256/16,256; it and its oracle are a ready candidate.
+3. Merge the generated-glue fixes made on the porting branch (F3 lone surrogates in errors, F15
+   markers on the binary wire, F11/F17 batches with `Vec<u16>` and marker parameters), with their
+   tests. Three tool bugs found by one real port.
+4. `diff` per-case timeout and progress (F12).
 5. Let the cheat guard scan path dependencies instead of refusing them (F18).
 6. `bench`: load check, port-only timing, instruction-count mode (F16).
 7. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
    per-group mismatch examples / `diff --group` (F8, F10, F14).
 8. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
 9. Keep adapter validation in the JS glue (F9).
-10. Batches over `Vec<u16>`, `refresh --no-batch`, allocator not tied to batches (F11, F17).
+10. `refresh --no-batch` and an error that says what to do; allocator not tied to batches (F11, F17).
 11. Faster dev loop when fixing rust-anything mid-port (F19); context cost (F5).
 12. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
