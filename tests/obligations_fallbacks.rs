@@ -320,13 +320,14 @@ fn a_line_of_the_other_kind_and_a_library_are_refused() {
     copy_dir(&fixture("obligations-ts-cli"), &none);
     let j = journal(&none, "j.jsonl", &[cli_line(&["a"], 0, None)]);
     let message = err(fallbacks(&none, &[j], false, None));
-    let repo = rust_anything::app::cli_path(&none);
+    let real = rust_anything::walk::Canonical::canonical(none.as_path()).unwrap();
+    let repo = rust_anything::app::cli_path(&real);
     assert!(
         message.contains(&format!("rust-anything app front-door {repo}")),
         "{message}"
     );
     assert!(
-        message.contains(&rust_anything::app::cli_path(none.join("rust/app"))),
+        message.contains(&rust_anything::app::cli_path(real.join("rust/app"))),
         "{message}"
     );
 }

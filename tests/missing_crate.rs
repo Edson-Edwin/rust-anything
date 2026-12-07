@@ -205,6 +205,50 @@ fn app_wire_and_lift_name_a_folder_with_no_front_door_once() {
 }
 
 #[test]
+fn app_wire_and_lift_name_app_record_when_nothing_is_recorded() {
+    let dir = missing("nothing-recorded");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.display().to_string();
+    let real = rust_anything::walk::Canonical::canonical(dir.as_path()).unwrap();
+    let commands = [
+        vec!["app", "wire", &path, "some-unit"],
+        vec!["app", "lift", &path],
+    ];
+    let nothing = format!(
+        "error: no recorded cases in {}: run `rust-anything app record {} -- <command>` first",
+        real.join("rust/app-cases").display(),
+        rust_anything::app::cli_path(&dir),
+    );
+    for args in &commands {
+        let out = common::cli().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert_eq!(err.trim(), nothing, "{args:?}");
+        let out = common::cli().args(args).arg("--json").output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "failed", "{args:?}: {json}");
+    }
+    std::fs::create_dir_all(dir.join("mylib")).unwrap();
+    std::fs::write(
+        dir.join("mylib/__init__.py"),
+        "def hello(name):\n    return \"hi \" + name\n",
+    )
+    .unwrap();
+    let front_door = format!(
+        "error: no front door in {}: run `rust-anything app front-door {}` first",
+        rust_anything::app::cli_path(real.join("rust/app")),
+        rust_anything::app::cli_path(&real),
+    );
+    for args in &commands {
+        let out = common::cli().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim(), front_door, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn map_names_a_missing_extra_crates_folder() {
     let root = common::Scratch::new(missing("map-extra-crates"));
     let repo = root.join("repo");

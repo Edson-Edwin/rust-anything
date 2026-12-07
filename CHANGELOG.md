@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `spec check` and the MCP `spec_check` tool report the path when `spec/SPEC.md`
+  cannot be read, including invalid UTF-8. The CLI exits with status 2 (#1875 by @tridev-tej).
+- `analyze` names source of another language that ignore rules exclude, such as an ignored
+  `tool.py` in a folder analyzed as TypeScript: "no TypeScript/JavaScript source file was
+  analyzed, and 1 file of Python under . is excluded by ignore rules (...)". Before, it said the
+  folder had no source of a supported language, and `obligations attest`, `waive`, `--check` and
+  `--write`, the MCP `obligations_check` and `map --write` refused it; now they decide or write as
+  for any folder with source. Ignored source is what a language's own discovery finds once ignore
+  rules are off, still skipping dependencies and build output, so an ignored `venv/`, C# `obj/` or
+  Go `_tools/` holds none. This also applies to the analyzed language. C's discovery skips
+  `CMakeFiles/`, whose compiler probe `CMakeCCompilerId.c` counted as C source. A folder with
+  ignored source of another language no longer gets the warning for a compiled app as well
+  (#1758, #1874 by @Plastic-time).
+- `obligations` on a Python repository is 11 to 20% faster, with the same ledger: each file is
+  parsed once and the facts, the surface and the imports read from that tree, instead of four
+  times, and the tree walks no longer allocate a list per node. django 6.1.4 and sympy 1.14.0 give
+  byte-identical `obligations --json` and `--evidence` output (#1878 by @kolinabir).
 - Crates with batches build mimalloc with its `local_dynamic_tls` feature, and `refresh` adds it to
   a crate bridged before. mimalloc's C code took the initial-exec TLS model, so each napi or PyO3
   module needed static TLS, of which glibc sets aside little for libraries loaded at run time: a
@@ -27,6 +44,15 @@
   inputs at each change of offset (617,128 of 617,157 cases the same; the 29 others are V8's offset
   cache in Noronha's week of summer time of 2000, not copied), and the dates Maskito makes when its
   module loads kept in that zone after `process.env.TZ` changes (56,480 calls).
+- `analyze` no longer runs files in languages other than TypeScript through the TypeScript type
+  scanner, and on a Python project it reads each unit's exports on up to 8 threads. The output is
+  byte-identical. Median of 5 runs: on django `analyze` went from 1.27 s to 0.85 s, on sympy from
+  3.15 s to 1.60 s (#1871 by @kolinabir).
+- `analyze`, `obligations` and `bridge` are faster on large C repositories, with the same output.
+  The typedefs and structs of the project were read by parsing every `.c` and `.h` file one after
+  the other before the scan; they are now parsed on up to 8 threads and applied in the same order.
+  Median of 3 runs on redis: `obligations` 5.4 s to 3.5 s, `analyze --whole-app` 3.3 s to 1.6 s
+  (#1870 by @kolinabir).
 - The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
   when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
   what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the
@@ -141,6 +167,12 @@
   emoji from `new RegExp(s)`) with U+FFFD in its place, and `record` and `diff` keep what a function
   prints the same way, as Node prints it. Before, the text was written as `"\ud83d"` and every
   reader of `cases.jsonl` failed with "unexpected end of hex escape".
+- `app wire` and `app lift` in a folder with nothing recorded name its cases folder and the command
+  a first recording needs, as `app replay` and `app drift` do: "no recorded cases in
+  /work/hello/rust/app-cases: run `rust-anything app record hello -- <command>` first". Before,
+  `app lift` said "run `app record` first", with no folder, and `app wire` said to run
+  `app front-door`, which then sent you back to `app record`. A folder that reads as a library
+  still names `app front-door`, which builds a library's front door without a recording.
 
 ## 5.2.0 (2026-12-06)
 

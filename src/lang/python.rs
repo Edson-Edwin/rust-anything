@@ -484,12 +484,22 @@ fn only_tested(set: Node) -> bool {
             .is_some_and(|op| matches!(op.kind(), "in" | "not in"))
 }
 
+/// Parses a Python file; `None` only when the grammar cannot be loaded.
+pub fn parse(source: &str) -> Option<tree_sitter::Tree> {
+    syntax::parse(&language(), source)
+}
+
 pub fn scan(source: &str) -> FileFacts {
+    scan_in(source, parse(source).as_ref())
+}
+
+/// `scan` on a tree the caller already parsed from `source`.
+pub fn scan_in(source: &str, tree: Option<&tree_sitter::Tree>) -> FileFacts {
     let mut facts = FileFacts {
         loc: syntax::loc(source, crate::lang::Lang::Python),
         ..FileFacts::default()
     };
-    let Some(tree) = syntax::parse(&language(), source) else {
+    let Some(tree) = tree else {
         return facts;
     };
     let root = tree.root_node();
@@ -1245,7 +1255,16 @@ const SAFE_DECORATORS: &[&str] = &[
 
 /// Public module-level functions and classes, honoring `__all__`.
 pub fn exports(path: &str, source: &str) -> (Vec<ExportedFn>, Vec<ExportedClass>) {
-    let Some(tree) = syntax::parse(&language(), source) else {
+    exports_in(path, source, parse(source).as_ref())
+}
+
+/// `exports` on a tree the caller already parsed from `source`.
+pub fn exports_in(
+    path: &str,
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+) -> (Vec<ExportedFn>, Vec<ExportedClass>) {
+    let Some(tree) = tree else {
         return (Vec::new(), Vec::new());
     };
     let root = tree.root_node();
