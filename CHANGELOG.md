@@ -55,6 +55,12 @@
   `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
   transitions per method, states where every call throws and states only their fields tell apart, and writes the
   graph as Graphviz DOT with `--dot` (#1228).
+- The batch check compares every recorded result of a `--batch` whose function returns `Vec<u16>`
+  (a TS recording holds the result as a string, or as `{"$utf16": [...]}`), and counts the recorded
+  cases whose values the batch's Rust types cannot hold: the verdict names the count, and more than
+  a tenth of the cases left out fails the check. Before, such a case was skipped without a word, so
+  Maskito's `TransformIndex` compared its 80 error cases of 3,347 and said "80/80 cases match"; it
+  now compares 3,347 of 3,347.
 - `gate`'s `literals` line names each `// recorded-literal:` comment that sits on a line with no
   code: "1 `// recorded-literal:` comment sits on a line with no code and exempts nothing, as a
   marker exempts only the line it is on: src/port/jnum.rs:41". Before, a mark written above its
