@@ -529,6 +529,23 @@ fn map_write_refuses_a_folder_with_nothing_to_map() {
     );
     assert_eq!(kept, "old map\n");
 
+    // Source that ignore rules exclude, in another language than the detected one, is not
+    // nothing to map either: the map is written, as `analyze` names that source as ignored.
+    let ignored =
+        std::env::temp_dir().join(format!("rust-anything-map-ignored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ignored);
+    std::fs::create_dir_all(&ignored).unwrap();
+    std::fs::write(ignored.join(".ignore"), "tool.py\n").unwrap();
+    std::fs::write(ignored.join("tool.py"), "def tool():\n    return 1\n").unwrap();
+    let (code, stderr) = write(&ignored);
+    let written = ignored.join(port_map::MAP_FILE).is_file();
+    let _ = std::fs::remove_dir_all(&ignored);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        written,
+        "map --write wrote no map for a folder with ignored source"
+    );
+
     // No source but whole-app glue is something to map: it is written.
     let glue = std::env::temp_dir().join(format!("rust-anything-map-glue-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&glue);

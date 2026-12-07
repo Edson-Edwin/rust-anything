@@ -58,7 +58,8 @@ paths in what you commit. CI runs it on every file.
 - **Every fix comes with a test that fails without it.** Run the test against the old code once to
   be sure it does.
 - **Where tests go:**
-  - `tests/analyze.rs`: language detection, units, risks, dependencies, `--whole-app`.
+  - `tests/analyze.rs`: language detection, units, risks, dependencies, `--whole-app`, and the
+    warnings for a folder whose source is missing or excluded by ignore rules.
   - `tests/loop.rs`: bridge, record, diff and shadow per language, with stand-ins instead of builds.
   - `tests/native.rs`: bridges built for real, then loaded and replayed.
   - `tests/end_state.rs`: `bridge --end-state` kept in the manifest, and no end state without the
@@ -91,7 +92,7 @@ paths in what you commit. CI runs it on every file.
   - `tests/report.rs`: what the plan says about units you cannot start with.
   - `tests/card.rs`: `report` (`card::report`) end to end on a built N-API crate.
   - `tests/port_map.rs`: the port map, upstream changes, unreadable manifests and `--write` in a
-    folder with nothing to map.
+    folder with nothing to map, and in one whose only source is ignored.
   - `tests/overloads.rs`: Java, C# and Kotlin overloads kept in the original while the rest is
     bridged.
   - `tests/error_resolution.rs`: C# and PHP exception class resolution (qualified, nested,
@@ -143,7 +144,7 @@ paths in what you commit. CI runs it on every file.
   - `tests/held_out.rs`: fresh gate inputs and ports that only match their recordings.
   - `tests/json_output.rs`: the CLI's JSON schemas, metadata and errors.
   - `tests/obligations.rs`: the obligation ledger built from the original's source, and
-    `--write` in a folder with nothing to list.
+    `--write` in a folder with nothing to list, and in one whose only source is ignored.
   - `tests/obligations_blocking.rs`: open obligations, attestations and waivers that control lift,
     a folder with no source and no case that cannot be attested, waived or checked, and a
     decision that waits for the lock while the source changes.
