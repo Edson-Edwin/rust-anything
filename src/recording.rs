@@ -35,6 +35,24 @@ pub fn accepted_line(passed: usize, total: usize, accepted: usize) -> String {
     )
 }
 
+/// How `fingerprint` finds the files it covers, saved as `closure` in `recorded-from.json`. 2:
+/// each file once, by its real path, through relative imports, tsconfig `paths` and workspace
+/// packages (`gate::with_local_imports`). A recording without the field was fingerprinted by
+/// rust-anything 5.2 or earlier, which followed only relative TS/JS imports and hashed each file
+/// under every path it was reached by (`legacy_fingerprint`).
+pub(crate) const CLOSURE: u64 = 2;
+
+/// The words of every problem that says the recording no longer describes the original, so a
+/// caller that sorts problems (`map`, the MCP failure codes) finds both kinds.
+pub(crate) const CHANGED: &str = "changed since it was recorded";
+pub(crate) const UNCOVERED: &str = "the recording's fingerprint does not cover";
+
+/// Whether `problem` says the recording must be made again because the original is not what was
+/// recorded, or not all of it was fingerprinted.
+pub(crate) fn is_stale_problem(problem: &str) -> bool {
+    problem.contains(CHANGED) || problem.contains(UNCOVERED)
+}
+
 /// FNV-1a over the unit's files (relative path and contents, in path order): stable across Rust
 /// versions and platforms, unlike `DefaultHasher`.
 pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
@@ -58,27 +76,38 @@ const FILE_DIGESTS: &str = "file_sha256";
 /// The unit's files and what they hold now; `None` when the unit is not there or a file of it
 /// cannot be read.
 pub fn snapshot(m: &Manifest) -> Option<Snapshot> {
-    let unit = m.root.join(&m.unit);
-    let mut files: Vec<std::path::PathBuf> = if unit.is_file() {
-        vec![unit.clone()]
-    } else if unit.is_dir() {
-        crate::walk::filtered(&unit, |e| {
-            !matches!(
-                e.file_name().to_str(),
-                Some("node_modules" | "target" | ".git" | "__pycache__")
-            )
-        })
-        .build()
-        .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .map(|e| e.into_path())
-        .collect()
-    } else {
-        return None;
-    };
     // What the unit imports from the rest of the repository is part of what the recording shows.
-    files = crate::harness::imported_closure(m, files);
+    hash_files(m, crate::harness::imported_closure(m, unit_files(m)?))
+}
+
+/// The unit's own files: the file, or every file under the folder.
+fn unit_files(m: &Manifest) -> Option<Vec<std::path::PathBuf>> {
+    let unit = m.root.join(&m.unit);
+    if unit.is_file() {
+        Some(vec![unit])
+    } else if unit.is_dir() {
+        Some(
+            crate::walk::filtered(&unit, |e| {
+                !matches!(
+                    e.file_name().to_str(),
+                    Some("node_modules" | "target" | ".git" | "__pycache__")
+                )
+            })
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| e.into_path())
+            .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn hash_files(m: &Manifest, mut files: Vec<std::path::PathBuf>) -> Option<Snapshot> {
     files.sort();
+    // TS/JS files come by their real path, the others as the root spells them.
+    let real_root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for b in bytes {
@@ -88,7 +117,10 @@ pub fn snapshot(m: &Manifest) -> Option<Snapshot> {
     };
     let mut digests = std::collections::BTreeMap::new();
     for file in &files {
-        let relative = file.strip_prefix(&m.root).unwrap_or(file);
+        let relative = file
+            .strip_prefix(&m.root)
+            .or_else(|_| file.strip_prefix(&real_root))
+            .unwrap_or(file);
         eat(relative.to_string_lossy().replace('\\', "/").as_bytes());
         eat(&[0]);
         let bytes = original_bytes(file)?;
@@ -224,7 +256,126 @@ fn stale_against(saved: &Value, now: &Snapshot, m: &Manifest, crate_dir: &Path) 
     let changes = file_changes(saved, now);
     let differs = saved["fingerprint"].as_str() != Some(now.hash.as_str())
         || changes.as_ref().is_some_and(|c| !c.is_empty());
-    differs.then(|| stale_reason(m, crate_dir, changes.as_ref()))
+    if !differs {
+        return None;
+    }
+    if let Some(verdict) = legacy_verdict(saved, m, &crate::app::cli_path(crate_dir)) {
+        return verdict;
+    }
+    Some(stale_reason(m, crate_dir, changes.as_ref()))
+}
+
+/// The fingerprint rust-anything 5.2 and earlier took of a TS/JS unit, to read a recording it
+/// made: relative imports only, each file under every path it was reached by (an import cycle
+/// between two folders repeats a file until the path is too long to open).
+fn legacy_fingerprint(m: &Manifest) -> Option<(String, usize)> {
+    hash_files(m, legacy_closure(&m.root, unit_files(m)?)).map(|s| (s.hash, s.files))
+}
+
+/// The import walk of rust-anything 5.2 and earlier, kept as it was so the fingerprints it gave
+/// can still be checked. Not for anything new: `gate::with_local_imports` is the walk.
+fn legacy_closure(root: &Path, files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    const TRIES: &[&str] = &[
+        "",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.mjs",
+    ];
+    let resolve = |from: &Path, spec: &str| -> Option<PathBuf> {
+        let base = from.parent()?.join(spec);
+        let stem = base.with_extension("");
+        let js_to_ts = matches!(
+            base.extension().and_then(|e| e.to_str()),
+            Some("js" | "mjs" | "cjs")
+        );
+        TRIES
+            .iter()
+            .map(|t| PathBuf::from(format!("{}{t}", base.display())))
+            .chain(js_to_ts.then(|| stem.with_extension("ts")))
+            .find(|p| p.is_file())
+    };
+    let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
+    let mut todo: Vec<PathBuf> = seen.iter().cloned().collect();
+    while let Some(file) = todo.pop() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
+            if !import.specifier.starts_with('.') || import.type_only {
+                continue;
+            }
+            if let Some(found) = resolve(&file, &import.specifier)
+                && found.starts_with(root)
+                && !found.components().any(|c| c.as_os_str() == "node_modules")
+                && seen.insert(found.clone())
+            {
+                todo.push(found);
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// The verdict on a recording fingerprinted by an older rust-anything (no `closure`), checked the
+/// way it was fingerprinted: when nothing it covered changed, it still stands, unless the unit
+/// imports files that fingerprint never covered. `None` when the recording is not such a one.
+fn legacy_verdict(saved: &Value, m: &Manifest, dir: &str) -> Option<Option<String>> {
+    let recorded = saved["fingerprint"].as_str().unwrap_or_default();
+    if saved["closure"].is_null()
+        && m.language == crate::lang::Lang::Ts
+        && legacy_fingerprint(m).is_some_and(|(legacy, _)| legacy == recorded)
+    {
+        let covered: std::collections::BTreeSet<std::path::PathBuf> =
+            unit_files(m).map_or_else(Default::default, |files| {
+                legacy_closure(&m.root, files)
+                    .into_iter()
+                    .filter_map(|p| p.canonical().ok())
+                    .collect()
+            });
+        let real_root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
+        let uncovered: Vec<String> = unit_files(m)
+            .map(|files| crate::harness::imported_closure(m, files))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !covered.contains(p))
+            .map(|p| {
+                p.strip_prefix(&real_root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        if uncovered.is_empty() {
+            return Some(None);
+        }
+        const SHOWN: usize = 3;
+        let mut names = uncovered
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if uncovered.len() > SHOWN {
+            names.push_str(&format!(" and {} more", uncovered.len() - SHOWN));
+        }
+        return Some(Some(format!(
+            "{} imports {} through tsconfig `paths` or workspace packages that {UNCOVERED} \
+             ({names}): it was recorded by an older rust-anything. Re-run `rust-anything record \
+             {dir}` so a change to them is noticed",
+            m.unit,
+            crate::report::count(uncovered.len(), "file"),
+        )));
+    }
+    None
 }
 
 /// The file as the original wrote it: without any block `enable` put there, this unit's or
@@ -357,6 +508,7 @@ pub(crate) fn save_recorded_from(
         "files": snapshot.files,
         "fingerprint": snapshot.hash,
         FILE_DIGESTS: snapshot.digests,
+        "closure": CLOSURE,
     });
     // What the comparison allowed when the recording was made: a later change to either setting
     // (a hand edit of rust-anything.json) fails `verify` instead of loosening every diff.
@@ -2221,6 +2373,124 @@ mod verify_tests {
             "{:?}",
             v.problems
         );
+    }
+
+    /// Makes the recording in `dir` the one rust-anything 5.2 left: the fingerprint of its import
+    /// walk, and no `closure`.
+    fn as_recorded_by_5_2(dir: &Path, m: &Manifest) {
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RECORDED_FROM)).unwrap())
+                .unwrap();
+        let (legacy, files) = legacy_fingerprint(m).unwrap();
+        saved["fingerprint"] = json!(legacy);
+        saved["files"] = json!(files);
+        saved.as_object_mut().unwrap().remove("closure");
+        std::fs::write(dir.join(RECORDED_FROM), saved.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_recording_of_the_old_import_walk_stands_while_what_it_covered_is_unchanged() {
+        // The old walk hashed a file under each path it reached it by, so its fingerprint differs
+        // from today's for the same files: that alone is not a change of the original.
+        let (dir, m) = recorded("fingerprint-legacy-walk");
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { a } from './p/a'\nexport function f(x: number) { return a(x) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("p/a.ts"),
+            "import { b } from '../q/b'\nexport const a = (x: number) => x\nexport const c = () => b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("q/b.ts"),
+            "import { c } from '../p/a'\nexport const b = () => c\n",
+        )
+        .unwrap();
+        save_fingerprint(&dir, &m, None).unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RECORDED_FROM)).unwrap())
+                .unwrap();
+        assert_eq!(saved["closure"], json!(CLOSURE));
+        assert_eq!(saved["files"], json!(3));
+        as_recorded_by_5_2(&dir, &m);
+        assert_ne!(
+            legacy_fingerprint(&m).unwrap().0,
+            fingerprint(&m).unwrap().0
+        );
+        let v = verify(&dir, &m, per_export());
+        assert!(v.ok(), "{:?}", v.problems);
+        assert_eq!(stale(&dir, &m), None);
+        // A file it covered changes: stale, as before.
+        std::fs::write(
+            dir.join("q/b.ts"),
+            "import { c } from '../p/a'\nexport const b = () => c() + 1\n",
+        )
+        .unwrap();
+        let v = verify(&dir, &m, per_export());
+        let found = stale(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            v.problems.iter().any(|p| p.contains(CHANGED)),
+            "{:?}",
+            v.problems
+        );
+        assert!(found.is_some_and(|s| s.contains(CHANGED)));
+    }
+
+    #[test]
+    fn a_recording_of_the_old_import_walk_does_not_stand_for_files_it_never_covered() {
+        // The old walk did not follow tsconfig `paths`: whatever the unit reaches that way was
+        // never fingerprinted, so a match of the old fingerprint says nothing about it.
+        let (dir, m) = recorded("fingerprint-legacy-alias");
+        std::fs::create_dir_all(dir.join("libs")).unwrap();
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions": {"paths": {"@lib/*": ["libs/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("libs/helper.ts"),
+            "export const h = (x: number) => x\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { h } from '@lib/helper'\nexport function f(x: number) { return h(x) }\n",
+        )
+        .unwrap();
+        save_fingerprint(&dir, &m, None).unwrap();
+        as_recorded_by_5_2(&dir, &m);
+        let v = verify(&dir, &m, per_export());
+        let found = stale(&dir, &m);
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.contains(UNCOVERED) && p.contains("libs/helper.ts")),
+            "{:?}",
+            v.problems
+        );
+        assert!(
+            v.problems.iter().all(|p| is_stale_problem(p)),
+            "{:?}",
+            v.problems
+        );
+        assert!(found.is_some_and(|s| s.contains(UNCOVERED)));
+        // Recorded again, the fingerprint covers the helper: it stands, and a change to the
+        // helper makes it stale.
+        save_fingerprint(&dir, &m, None).unwrap();
+        assert!(verify(&dir, &m, per_export()).ok());
+        std::fs::write(
+            dir.join("libs/helper.ts"),
+            "export const h = (x: number) => x + 1\n",
+        )
+        .unwrap();
+        let found = stale(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found.is_some_and(|s| s.contains(CHANGED)));
     }
 
     #[test]

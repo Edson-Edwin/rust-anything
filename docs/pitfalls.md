@@ -115,6 +115,28 @@ name of its own in the package: `bridge` names exports by bare method name.
 **A bridge found no functions in a module that exports a list.** `export { a, b as c }` was not
 read. `ts/exports.rs` reads export lists; check `bridge` on a unit written that way.
 
+**The binary wire lost what the JSON path kept.** It had no tag for a BigInt, `Date`, `Map`, `Set`
+or bytes: a port's `{"$date": ...}` result reached JS as a plain object with a `$date` key, where
+the JSON path revives a `Date`, and a plain `{ $date: 'x' }` from the app crossed unescaped and was
+read in Rust as a marker. Those values now go as JSON text with their markers (tag 8) both ways,
+and an object shaped like a marker goes through JSON, which escapes it. A new wire shortcut is
+tested against the JSON path on the same value, with the JSON functions made to throw. The first
+version put tag 8 in the `wire.rs` that Go, Java and Kotlin crates share: their `serde_json` has
+no `unbounded_depth` and their readers know no tag 8, and their crates stopped building. It is in
+the JS ending of the file (`wire::wire_rs`); after changing `WIRE_RS`, run the Go and Java tests.
+
+**A batch parameter went through napi's own conversion.** A `serde_json::Value` query parameter
+of a batch was converted by napi, which turns a `Date` into `{}` and throws on a BigInt ("Unknown
+JS variables cannot be represented"), while a plain call sends the same value as JSON with markers.
+Batch parameters other than the items now cross as a plain call's do (`encodeParams`).
+
+**A batch changed lone surrogates without a word.** `String` items and results went through
+UTF-8, so a lone surrogate became U+FFFD where a plain call refuses it; maskito's mask results can
+hold one (a split emoji), and the batch's answers differed from the recording. An item with one
+now throws a `TypeError` naming its index, and a function whose result may hold one returns
+`Vec<u16>`, which crosses as UTF-16 (napi only). `napi_string_batches_cross_joined` pinned the old
+behaviour and was changed with it.
+
 ## Checking the checks
 
 **`gate` kept passing after the recording it checks was deleted.** `cases_tampered` read
@@ -143,6 +165,19 @@ that a tolerance could not forgive (whole numbers match exactly), looked like a 
 `selftest` row names the check meant to refuse it and ends `UNEXPECTED` when another one did;
 a port that does not build is an error of the selftest, not a catch. When adding a row, run it
 once against the product with the check removed and see it go red.
+
+**An import walk listed one file under every path that reached it.** `gate::with_local_imports`
+kept each import as spelled, so two folders importing each other gave `p/../q/../p/a.ts` and every
+longer spelling until the path was too long to open: 809 entries for three files, whose lines
+`size` counted hundreds of times. The fix for "Coverage listed one file three times" had gone into
+the coverage report, not into the walk that `size` and the fingerprint share. The walk also
+followed only relative imports, so maskito's adapter, which reaches its library through tsconfig
+`paths`, counted 462 lines against a 9,829-line port, and its recording's fingerprint did not cover
+the library at all. Fix a path bug where the paths are made, not in one reader of them; a walk
+lists real paths (`canonical`) and resolves specifiers as `record`'s resolve hook does. Changing
+what a fingerprint covers must not call an unchanged original "changed": a recording without
+`closure` in `recorded-from.json` is checked with the walk that made it, and only the files that
+walk never covered send it back to `record`.
 
 ## Recording
 
@@ -210,6 +245,19 @@ way needs it too, or a longer `--timeout`.
 **Recorded case names were cut to 24 characters.** Hundreds of `--inputs` names shared a prefix
 and collided. Given names keep 96 characters (`given_slug`); look at the case count after
 recording against the number of input lines.
+
+**An error message with a lone surrogate made the recording unreadable.** V8 quotes what it was
+given, so maskito building `new RegExp(s)` from a string split inside an emoji threw a message
+holding half of it, written to JSON as `"\ud83d"`; every reader of `cases.jsonl` then failed
+("unexpected end of hex escape"). The recorder and `shadow` keep such a message with U+FFFD in
+its place, which is what a port's Rust `String` can say. Read a fresh recording back with the
+crate's reader, not only count its lines.
+
+**`diff` waited for ever on a port that looped.** `record` stopped a case past its time limit, but
+`diff` ran the port with none, so a port that looped inside a regex on one of 16,256 cases hung
+with nothing to say which. The Node driver now writes each case it starts to a progress file, and a
+case past `RUST_ANYTHING_CASE_TIMEOUT` stops the run with an error naming it. The other
+languages' `diff` drivers still have no such watchdog.
 
 **A Java case failed on a JVM warning.** With many JVMs starting at once, one found its
 `/tmp/hsperfdata_<user>/<pid>` file locked and printed `[warning][perf,memops] Cannot use file`

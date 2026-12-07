@@ -668,7 +668,7 @@ const FAILURES: &[FailureKind] = &[
     FailureKind {
         code: "stale_recording",
         retryable: false,
-        matches: |t| t.contains("changed since it was recorded"),
+        matches: crate::recording::is_stale_problem,
         next: Some("rust-anything record {path}"),
         next_for_repo: None,
     },

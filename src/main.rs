@@ -102,7 +102,9 @@ enum Cmd {
         #[arg(long)]
         keep: Vec<String>,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores (what `profile` recommends for leaves called in loops).
+        /// Rust, on all cores (what `profile` recommends for leaves called in loops). Items are
+        /// strings, numbers or booleans; results are numbers, booleans, `String` or `Vec<u16>`
+        /// (napi).
         #[arg(long)]
         batch: Vec<String>,
         /// TS/JS units: bridge a type parameter as JSON values (`--as-json T`) when the app only
@@ -125,7 +127,8 @@ enum Cmd {
         #[arg(default_value = ".", value_parser = absolute)]
         crate_dir: PathBuf,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores. Repeat for more.
+        /// Rust, on all cores. Items are strings, numbers or booleans; results are numbers,
+        /// booleans, `String` or `Vec<u16>` (napi). Repeat for more.
         #[arg(long)]
         batch: Vec<String>,
     },
