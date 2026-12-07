@@ -13,7 +13,7 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `b25b031e` (02:10:42 on 2026-12-07).
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `2378578d` (02:21:55 on 2026-12-07).
 **`gate` passes every check on the maskito port since about 01:58** (3 h 10 min after the task
 began): behavior 16,256/16,256, batch 80/80, held-out 526 fresh + 450 perturbed, size 1.7x after the
 agent fixed rust-anything's import walk. Since then: docs, CHANGELOG, a reproducibility script, tests
@@ -125,6 +125,10 @@ yet.
 | 01:59:31 | `f67b9a9f` | Sends the struggle observer a summary, incl.: "an agent cannot tell from the size failure that the source count is wrong; the only documented way out (`[[size]]` decision) is reserved for a person, so the natural move would have been to ask the user for a waiver of a miscount" | 1 | – | I34 |
 | 02:02:34–02:05:53 | `bab6390c`…`48199197` | Full suite (1,827 passed, 2 root-only failures); `scripts/prepare.sh` to rebuild the recorded tree from a clean clone; "recording from source gives byte-for-byte the same 16,256 cases" and "Node 24's recording is byte-identical to Node 22's" | ≈8 | 3:19 | **yes** (I27, I13 by hand) |
 | 02:07:16–02:09:40 | `02e8d79d`…`f96402f8` | Root-sensitive tests skip with a message as root; a hint for a misplaced `// recorded-literal:` mark in gate, test red without it | ≈8 | 2:24 | **yes** |
+| 02:10:49–02:18:11 | `8516f0e6`…`fee81f7e` | Third and fourth rounds of separating environment failures from its own: the Java CLI tests pass alone ("finished in 60.76s"), `app_wire_and_lift_name_a_folder_with_no_front_door_once` is checked "pre-existing and not mine" against a base-commit worktree again; a fix to its own walk ("scans the whole repository for workspace packages even when a tsconfig alias already resolved the import") | ≈15 | 7:22 | costly (I35) |
+| 02:12:16 | `b73d5169` | "`spawn_task` timed out again (an environment problem the observer also logged), so I'll list the Java follow-up in the final summary instead" | – | – | I33 |
+| 02:14:29–02:21:07 | `076161d5`…`338855a0` | Drafts the Maskito section of `docs/real-world.md` with placeholders (`⟨TIMES⟩`, `⟨ORACLE⟩`) for numbers from a quiet benchmark; runs `prepare.sh` end to end in a scratch folder (passes); starts adding Maskito to the verified-projects list "in all 27 READMEs" | ≈12 | 6:38 | I36 |
+| 02:17:30, 02:21:16 | `8fd25717`, `dcf5ff57` | **Twelfth and thirteenth compactions** | – | – | I18 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -711,6 +715,35 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   alike, without per-resolver fixes; `size` becomes a meaningful ratio (Rust lines vs original lines
   actually exercised). Applies to every TS port with a tsconfig `paths` map or workspace packages.
 
+### I35. Know which test failures are this machine's, once
+- **Observed**: the agent separated environment failures from its own changes four times (01:34,
+  01:40, 02:10, 02:17), each by rerunning tests on the base commit in a separate worktree and target
+  folder: running as root makes read-only-folder tests pass writes (`a_failed_write_puts_back…`,
+  `a_failed_put_back…`, `a_publish_that_fails…`), and the Java CLI tests fail under load but pass
+  alone in 60 s. A full `cargo test` here takes many minutes (`tests/app.rs` alone "finished in
+  228.70s"). It ended up making the root-sensitive tests skip with a message, which is the right
+  fix for three of them.
+- **Proposal**: `scripts/test-against-base.sh` (or an `xtask`): run the suite once on the merge base
+  into a cached result file keyed by commit and machine, and print only failures that are new
+  relative to it; plus a `doctor` line for environment traits tests depend on (running as root,
+  `LANG` unset, core count, Java present). The skip-as-root pattern goes into CONTRIBUTING.
+- **Where**: `scripts/`, `src/doctor.rs`, CONTRIBUTING.md. **Effort**: S.
+- **Expected**: one base run per session instead of four ad-hoc comparisons; tens of minutes saved
+  in every session that changes rust-anything itself, which real-world ports keep doing (I33).
+
+### I36. Generate the repeated docs from one source
+- **Observed** (02:19:39, `d5940691`): "Checking the Languages table, which lists verified projects in
+  all 27 READMEs, so Maskito can be added consistently"; the same row also lives in `docs/STATUS.md`
+  and `docs/real-world.md`. Earlier pitfalls record the cost of this duplication ("A new translation
+  was listed right after English", "docs: fix stale … lines in README translations" in the git log the
+  agent read at 22:48).
+- **Proposal**: a small data file (verified projects per language, with date and result) from which
+  the Languages table of every README, the STATUS rows and the real-world index are generated and
+  checked in CI, the way `docs/tools.md` is generated from the tool list (`UPDATE_TOOLS_DOC=1`).
+- **Where**: a data file under `docs/`, a test like `tests/tools.rs`. **Effort**: S.
+- **Expected**: adding a verified project becomes one line instead of 27+ edits; no translation
+  drifts.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -743,7 +776,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:10.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:22.
 
 | Rank | Idea | Why |
 |---:|---|---|
@@ -755,10 +788,10 @@ Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
 | 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
 | 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
-| 9 | I18 context budget (+ I27 repeatable recording) | eleven compactions in 3 h (some the subagent's) |
+| 9 | I18 context budget (+ I27 repeatable recording) | thirteen compactions in 3 h 30 min (some the subagent's) |
 | 10 | I34 fingerprint/size from coverage | the staleness check missed maskito's own sources; `size` failed a correct port |
 
-Also strong: I24 (run-time census), I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
+Also strong: I35 (failures against base, S), I36 (generated README tables, S), I24 (run-time census), I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
 inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
 TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I4 (`--from-tests --through`), I17 (errors
 with paths), I20 (path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5,
