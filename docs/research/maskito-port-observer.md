@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `e600e550` (01:43:32, 2026-12-07), plus a message the porting session sent the observer at 01:59 (marked as reported where the transcript has not yet been read). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 2026-12-07), plus a message the porting session sent the observer at 01:59 (marked as reported where the transcript has not yet been read). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -115,6 +115,10 @@ Coverage so far: events from the first (22:48:27) up to `e600e550` (01:43:32, 20
 | 01:39:56–01:40:47 | `639e318c`, `f5ceed53` | First `rust-anything gate`: all checks pass except `FAIL size  9829 lines of Rust for 462 lines of TypeScript/JavaScript (21.3x)` (F20). |
 | 01:41:08–01:41:25 | `235dd9b4`…`aa98e275` | Moves `// recorded-literal:` comments onto the flagged lines after reading the guard's scanner in `src/gate.rs` (F22). |
 | 01:41:30–01:43:32 | `ee9b9238`…`e600e550` | Reads `gate::with_local_imports` and `src/ts/tsconfig.rs`: the size walk does not follow tsconfig `paths`. Compaction at 01:43:19 (`a87e2c1a`). |
+| 01:44:04 | `10fc1744` | "Fixing gate's `size` count. It undercounts the TypeScript a port stands for when the adapter imports through tsconfig path aliases." Finds the same walk is used by `recording.rs:272` (fingerprint) and `harness.rs:2216`. |
+| 01:46:20–01:46:36 | `762acdaa`, `d6d27010` | Probe with two folders importing each other through `../`: `809 files; longest 4094` (confirms the duplicate-path count in F20). |
+| 01:46:15–01:46:28 | `69a60101`, `64b617f8` | jsre vs Node on maskito's hot regex calls: e.g. `exec /^[\,\б\ю\.]/ on ""` 5.8 ns vs 15.1 ns; `exec /^([\−\-...])?(.*)/` 48.7 ns vs 46.1 ns. |
+| 01:48:41–01:54:11 | `1dbf0b4f`…`ae0b1614` | Writes the new import walk in `src/gate.rs` (one entry per canonical path, tsconfig aliases and workspace packages) and starts its tests. |
 | (reported 01:59) | message | Porting session reports: walk fixed to list files once by canonical path and to resolve tsconfig `paths` and workspace packages; `recorded-from.json` gains `closure: 2`; re-record (1.9 s, byte-identical `cases.jsonl`); `gate` passes every check: behavior 16256/16256, batch 80/80, held-out 526 fresh + 450 perturbed; size 9829 Rust / 5857 TS (1.7x). Not yet verified in the transcript. |
 
 ## 2. Friction log
