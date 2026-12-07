@@ -689,3 +689,111 @@ fn an_int_beyond_i64_entry_only_held_out_draws_need_is_not_reported_as_unused() 
     );
     std::fs::remove_dir_all(&repo).unwrap();
 }
+
+#[test]
+fn a_declared_domain_narrows_record_and_the_held_out_check() {
+    if !common::have("node") {
+        return;
+    }
+    let source = "export function find(pattern: string, s: string): boolean {\n  \
+                  return new RegExp(pattern).test(s)\n}\n";
+    let port = "pub fn find(pattern: String, s: String) -> Result<bool, String> {\n    \
+                match pattern.as_str() {\n        \
+                \"a+\" => Ok(s.contains('a')),\n        \
+                \"^x\" => Ok(s.starts_with('x')),\n        \
+                other => Err(format!(\"no engine for {other}\")),\n    }\n}\n";
+    let repo = std::env::temp_dir().join(format!("rust-anything-domain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{ "name": "domain", "private": true, "type": "module" }"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/calc.ts"), source).unwrap();
+    let dir = repo.join("rust/unit");
+    let outcome = bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "src/calc.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.starts_with("`find` (src/calc.ts:1): `pattern` reaches `new RegExp`")),
+        "{:?}",
+        outcome.notes
+    );
+    let record = || {
+        harness::record(&RecordOptions {
+            crate_dir: &dir,
+            count: 40,
+            inputs: None,
+            module: None,
+            resolve_from: None,
+            node_args: &[],
+            sandbox: false,
+        })
+        .unwrap();
+        std::fs::read_to_string(dir.join(harness::CASES))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["args"][0].clone())
+            .collect::<Vec<_>>()
+    };
+    let domain = [serde_json::json!("a+"), serde_json::json!("^x")];
+    assert!(record().iter().any(|p| !domain.contains(p)));
+
+    let manifest = dir.join("rust-anything.json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    m["domain"] = serde_json::json!({ "params": { "find": { "pattern": domain } } });
+    std::fs::write(&manifest, m.to_string()).unwrap();
+    let patterns = record();
+    assert!(patterns.len() > 2, "{patterns:?}");
+    assert!(patterns.iter().all(|p| domain.contains(p)), "{patterns:?}");
+
+    let generator = "node -e \"for (const s of ['xa', 'b']) console.log(JSON.stringify({ fn: 'find', args: ['^x', s + process.env.RUST_ANYTHING_SEED] }))\"";
+    m["domain"]["generator"] = serde_json::json!(generator);
+    std::fs::write(&manifest, m.to_string()).unwrap();
+    let cases = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    record();
+    let generated = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    assert_eq!(generated.lines().count(), 2, "{generated}");
+    assert!(generated.contains(r#""args":["^x","xa0"]"#), "{generated}");
+    m["domain"].as_object_mut().unwrap().remove("generator");
+    std::fs::write(&manifest, m.to_string()).unwrap();
+    record();
+    assert_eq!(
+        std::fs::read_to_string(dir.join(harness::CASES)).unwrap(),
+        cases
+    );
+
+    std::fs::write(dir.join("src/port.rs"), port).unwrap();
+    bridge::refresh(&dir).unwrap();
+    assert!(
+        std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("\"domain\""),
+        "refresh keeps the domain"
+    );
+    harness::build(&dir).unwrap();
+    let checks = gate_seeded(&dir, 50, Some(SEED));
+    let (passed, detail) = check(&checks, "held-out").unwrap_or_else(|| panic!("{checks:?}"));
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(passed, "{detail}");
+    assert!(
+        detail.contains("drawn within the domain in rust-anything.json (find.pattern: 2 values)"),
+        "{detail}"
+    );
+}

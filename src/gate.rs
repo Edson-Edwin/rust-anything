@@ -365,6 +365,22 @@ fn source_files(manifest: &Manifest) -> Vec<PathBuf> {
     files
 }
 
+/// [`source_files`] and the files the recorded cases ran (`recording::ran_files`), each once.
+fn original_files(crate_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
+    let mut files = source_files(manifest);
+    let known: HashSet<PathBuf> = files
+        .iter()
+        .map(|f| f.canonical().unwrap_or_else(|_| f.clone()))
+        .collect();
+    files.extend(
+        crate::recording::ran_files(crate_dir, manifest)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| !known.contains(f)),
+    );
+    files
+}
+
 /// Every Rust file under `dir`, hidden folders and ignored files included (`src/.ignore` and
 /// `.gitignore` do not hide a file from cargo, so they must not hide one from the guard), without
 /// `target/` and version-control folders.
@@ -427,29 +443,90 @@ fn source_rs(crate_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Lines of Rust in the port against lines of the source unit: a port several times larger
-/// usually re-implements what a crate already does.
+/// The original's files `size` compares the port with, and how they were found: the files the
+/// recorded cases ran when `record` saved them from V8 coverage, else [`source_files`].
+fn size_sources(crate_dir: &Path, manifest: &Manifest) -> (Vec<PathBuf>, &'static str) {
+    if let Some(ran) = crate::recording::ran_files(crate_dir, manifest).filter(|r| !r.is_empty()) {
+        return (ran, "the recorded cases ran (V8 coverage of `record`)");
+    }
+    let how = match manifest.language {
+        crate::lang::Lang::Ts => "(the unit and what it imports; `record` saved no V8 coverage)",
+        crate::lang::Lang::C => "(the unit and the implementations it calls)",
+        _ => "(the unit)",
+    };
+    (source_files(manifest), how)
+}
+
+/// Lines of Rust in the port and its path dependencies (but gated rust-anything crates) against
+/// lines of the original it stands for: a port several times larger usually re-implements what a
+/// crate already does. The line says what it counted on each side.
 fn size_check(crate_dir: &Path, manifest: &Manifest, notes: &mut Vec<String>) -> Option<Check> {
-    let source: usize = source_files(manifest)
+    let (sources, how) = size_sources(crate_dir, manifest);
+    let source_files: Vec<String> = sources
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
-        .map(|t| crate::lang::syntax::loc(&t, manifest.language))
+        .collect();
+    let source: usize = source_files
+        .iter()
+        .map(|t| crate::lang::syntax::loc(t, manifest.language))
         .sum();
     if source == 0 {
         return None;
     }
-    let rust: usize = port_files(crate_dir)
+    let mut files = port_files(crate_dir);
+    let own = files.len();
+    let (mut counted, mut left_out) = (Vec::new(), Vec::new());
+    for dep in path_deps(crate_dir).0 {
+        if dep.gated.is_some() {
+            left_out.push(format!("`{}`", dep.name));
+        } else {
+            counted.push(format!("`{}`", dep.name));
+            files.extend(dep_files(&dep, crate_dir));
+        }
+    }
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
+    let rust: usize = files
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .map(|t| crate::lang::syntax::code_lines(&t, &["//"]))
         .sum();
     let growth = rust as f64 / source as f64;
     let fits = |max: f64| rust as f64 <= max * source as f64 + ALLOWANCE;
+    let in_deps = if files.len() > own {
+        format!(
+            ", {} of them in path {} {}",
+            files.len() - own,
+            if counted.len() == 1 {
+                "dependency"
+            } else {
+                "dependencies"
+            },
+            counted.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let gated = if left_out.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; gated rust-anything {} {} not counted",
+            if left_out.len() == 1 {
+                "crate"
+            } else {
+                "crates"
+            },
+            left_out.join(", ")
+        )
+    };
     let head = format!(
-        "{} of Rust for {} of {} ({growth:.1}x)",
+        "{} of Rust in {}{in_deps} for {} of {} in {} {how} ({growth:.1}x){gated}",
         crate::report::count(rust, "line"),
+        crate::report::count(files.len(), "file"),
         crate::report::count(source, "line"),
         manifest.language.name(),
+        crate::report::count(source_files.len(), "file"),
     );
     let check = |passed: bool, detail: String| {
         Some(Check {
@@ -1073,10 +1150,11 @@ fn format_pattern(s: &str) -> Option<(regex::Regex, String)> {
 /// Recorded error text is left out too: the runtime often writes it (`division by zero`), and the
 /// port has to reproduce it. Negative and hex numbers, strings split over several literals and a
 /// format string a recorded string matches count like the plain spellings; every file of the
-/// crate is read, also the hidden and ignored ones, and everything but the `#[cfg(test)]` items.
+/// crate and of its path dependencies is read, also the hidden and ignored ones, and everything
+/// but the `#[cfg(test)]` items.
 pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     let recorded = recorded_values(crate_dir)?;
-    let original: String = source_files(manifest)
+    let original: String = original_files(crate_dir, manifest)
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .collect::<Vec<_>>()
@@ -1094,7 +1172,7 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     let mut lone: Vec<String> = Vec::new();
     let mut reads = Vec::new();
     let mut templates = 0usize;
-    for file in source_rs(crate_dir) {
+    for file in with_dep_files(crate_dir, source_rs(crate_dir)) {
         if is_generated(crate_dir, &file) {
             continue;
         }
@@ -1364,16 +1442,16 @@ fn unexcused_spawns(text: &str, original_spawns: bool) -> Vec<(usize, &'static s
 /// `spawns`: the port does not start other programs. A port that runs the original for its
 /// answer passes every recorded case, and `diff` cannot tell: the answers are right. Starting a
 /// process where the original does stays possible, marked `// SPAWNS: <why>`, and only counts
-/// when the original's source starts processes too.
+/// when the original's source starts processes too. Path dependencies are read like the port.
 pub fn spawns_check(crate_dir: &Path, manifest: &Manifest) -> Check {
-    let original: String = source_files(manifest)
+    let original: String = original_files(crate_dir, manifest)
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .collect::<Vec<_>>()
         .join("\n");
     let original_spawns = ORIGINAL_SPAWNS.iter().any(|t| original.contains(t));
     let mut found = Vec::new();
-    for file in port_files(crate_dir) {
+    for file in with_dep_files(crate_dir, port_files(crate_dir)) {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
@@ -1527,6 +1605,20 @@ fn behavior_detail(passed: usize, total: usize, accepted: usize) -> String {
             known_differences(accepted),
             crate::recording::KNOWN_DIFFS
         )
+    }
+}
+
+/// What gate adds to the behavior line when some differences are engine limits of the original.
+fn engine_limits_note(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "; 1 of the differences is a case where the original hit an engine limit (stack \
+              depth, memory): `rust-anything diff` groups it as `engine limit`"
+            .into(),
+        n => format!(
+            "; {n} of the differences are cases where the original hit an engine limit (stack \
+             depth, memory): `rust-anything diff` groups them as `engine limit`"
+        ),
     }
 }
 
@@ -2223,7 +2315,12 @@ fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<Gat
                     fix: None,
                     name: "behavior",
                     passed: d.failed == 0,
-                    detail: behavior_detail(d.passed, d.total, d.accepted),
+                    detail: format!(
+                        "{}{}{}",
+                        behavior_detail(d.passed, d.total, d.accepted),
+                        harness::compared_of_available(d.total, &d.left_out),
+                        engine_limits_note(d.engine_limits)
+                    ),
                 });
                 if !d.batches.is_empty() {
                     let passed = d.batches.iter().all(crate::batch_check::BatchDiff::ok);
@@ -2383,6 +2480,13 @@ fn held_out_check(
             outcome.ill_typed,
             if outcome.ill_typed == 1 { "" } else { "s" }
         )
+    };
+    let left_out = match manifest.domain.describe() {
+        Some(domain) => format!(
+            "{left_out}; drawn within the domain in {} ({domain})",
+            crate::bridge::MANIFEST
+        ),
+        None => left_out,
     };
     if total == 0 {
         return skipped(format!(
@@ -2644,18 +2748,148 @@ fn runtime_findings(
     found
 }
 
+/// More path dependencies than this, counting those of path dependencies, fail `runtime`: the
+/// rest would not be read.
+const MAX_PATH_DEPS: usize = 20;
+
+/// A path dependency of the port, or of one of its path dependencies. Each is part of the port
+/// and read like it by `literals`, `runtime` and `spawns`.
+struct PathDep {
+    name: String,
+    /// The path as its `Cargo.toml` writes it.
+    spelled: String,
+    /// The path dependency that names it; `None` when the port does.
+    via: Option<String>,
+    root: PathBuf,
+    /// When it is a rust-anything crate whose own gate passed on the code it has now: what that
+    /// gate said. Such a crate is read like the rest but not counted by `size`.
+    gated: Option<String>,
+}
+
+impl PathDep {
+    fn label(&self) -> String {
+        match &self.via {
+            Some(via) => format!("`{}` ({}, from `{via}`)", self.name, self.spelled),
+            None => format!("`{}` ({})", self.name, self.spelled),
+        }
+    }
+}
+
+/// The dependencies `dir`'s `Cargo.toml` takes by path, as `(name, path)`: `[dependencies]` and
+/// its `[target.*]` forms. A dev-dependency is not built into the port.
+fn named_path_deps(dir: &Path) -> Vec<(String, String)> {
+    let Some(doc) = std::fs::read_to_string(dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
+    else {
+        return Vec::new();
+    };
+    let mut tables: Vec<&toml_edit::Item> = doc.get("dependencies").into_iter().collect();
+    if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+        tables.extend(targets.iter().filter_map(|(_, t)| t.get("dependencies")));
+    }
+    let mut out = Vec::new();
+    for table in tables.into_iter().filter_map(|t| t.as_table_like()) {
+        for (name, dep) in table.iter() {
+            if let Some(path) = dep
+                .as_table_like()
+                .and_then(|d| d.get("path"))
+                .and_then(|p| p.as_str())
+            {
+                out.push((name.to_string(), path.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// What the last gate of a rust-anything crate at `dir` said, when it passed on the code the crate
+/// has now (`state::port_version`).
+fn gated_crate(dir: &Path) -> Option<String> {
+    Manifest::load(dir).ok()?;
+    let last: serde_json::Value = crate::state::load(dir, crate::state::LAST_GATE)?;
+    if last["passed"] != serde_json::Value::Bool(true)
+        || last["stamp"]["port"].as_str()? != crate::state::port_version(dir)
+    {
+        return None;
+    }
+    let cases = match (
+        last["behavior"]["matched"].as_u64(),
+        last["behavior"]["total"].as_u64(),
+    ) {
+        (Some(matched), Some(total)) => format!(", {matched} of {total} recorded cases"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "its own gate passed on this code at {}{cases}",
+        last["stamp"]["at"].as_str().unwrap_or("an unknown time")
+    ))
+}
+
+/// The port's path dependencies and theirs, each once, nearest first; and whether there were
+/// more than `MAX_PATH_DEPS`.
+fn path_deps(crate_dir: &Path) -> (Vec<PathDep>, bool) {
+    let real = |p: &Path| p.canonical().unwrap_or_else(|_| lexical(p));
+    let mut seen = BTreeSet::from([real(crate_dir)]);
+    let mut out: Vec<PathDep> = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(crate_dir.to_path_buf(), None)]);
+    let mut over = false;
+    while let Some((dir, via)) = queue.pop_front() {
+        for (name, spelled) in named_path_deps(&dir) {
+            let root = lexical(&dir.join(&spelled));
+            if !seen.insert(real(&root)) {
+                continue;
+            }
+            if out.len() == MAX_PATH_DEPS {
+                over = true;
+                continue;
+            }
+            queue.push_back((root.clone(), Some(name.clone())));
+            out.push(PathDep {
+                gated: gated_crate(&root),
+                name,
+                spelled,
+                via: via.clone(),
+                root,
+            });
+        }
+    }
+    (out, over)
+}
+
+/// The Rust files of a path dependency that cargo can compile into the port: those under its
+/// root but `tests/`, `benches/` and `examples/`, and, for one that holds the bridged crate, but
+/// the bridged crate's own.
+fn dep_files(dep: &PathDep, crate_dir: &Path) -> Vec<PathBuf> {
+    let mut files = source_rs(&dep.root);
+    if crate_dir.starts_with(&dep.root) {
+        files.retain(|f| !f.starts_with(crate_dir));
+    }
+    files
+}
+
+/// `files` and the Rust files of every path dependency, each once.
+fn with_dep_files(crate_dir: &Path, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    for dep in path_deps(crate_dir).0 {
+        files.extend(dep_files(&dep, crate_dir));
+    }
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
+    files
+}
+
 /// The dependencies the port's `Cargo.toml` pulls in from outside the registry or runs at build
-/// time: a path dependency is part of the port and is read like it, a build script that is not
-/// the one `bridge` writes, an extra build dependency and a procedural macro run code at build
-/// time.
-fn cargo_findings(crate_dir: &Path) -> (Vec<String>, Vec<String>, Vec<PathBuf>) {
-    let (mut found, mut notes, mut paths) = (Vec::new(), Vec::new(), Vec::new());
+/// time: a build script that is not the one `bridge` writes, an extra build dependency and a
+/// procedural macro run code at build time. Path dependencies are read like the port
+/// (`path_deps`).
+fn cargo_findings(crate_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let (mut found, mut notes) = (Vec::new(), Vec::new());
     let Ok(text) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) else {
-        return (found, notes, paths);
+        return (found, notes);
     };
     let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
         found.push("Cargo.toml cannot be read".into());
-        return (found, notes, paths);
+        return (found, notes);
     };
     if doc
         .get("lib")
@@ -2687,12 +2921,7 @@ fn cargo_findings(crate_dir: &Path) -> (Vec<String>, Vec<String>, Vec<PathBuf>) 
             let Some(dep) = dep.as_table_like() else {
                 continue;
             };
-            if let Some(path) = dep.get("path").and_then(|p| p.as_str()) {
-                paths.push(lexical(&crate_dir.join(path)));
-                notes.push(format!(
-                    "path dependency `{name}` ({path}) is read like the port"
-                ));
-            } else if dep.get("git").is_some() {
+            if dep.get("path").is_none() && dep.get("git").is_some() {
                 notes.push(format!(
                     "git dependency `{name}`: its code is not from the registry"
                 ));
@@ -2712,41 +2941,83 @@ fn cargo_findings(crate_dir: &Path) -> (Vec<String>, Vec<String>, Vec<PathBuf>) 
             );
         }
     }
-    (found, notes, paths)
+    (found, notes)
 }
 
 /// The port runs no program, loads no library and includes nothing from outside its crate or from
 /// the recording; a build script, an extra build dependency and a procedural macro are the
-/// bridge's own or absent. Path dependencies are read the same way, each from its own crate
-/// unless that crate holds the bridged one or the original unit; none of them may include the
-/// original's source. In test code the same things only warn.
+/// bridge's own or absent. Path dependencies, and theirs, are read the same way and listed with
+/// the files read, each from its own crate unless that crate holds the bridged one or the
+/// original unit; none of them may include the original's source. In test code the same things
+/// only warn.
 pub fn runtime_check(crate_dir: &Path, manifest: &Manifest) -> Check {
     let recorded = recorded_values(crate_dir);
-    let (mut found, mut notes, deps) = cargo_findings(crate_dir);
+    let (mut found, mut notes) = cargo_findings(crate_dir);
     let real = |p: &Path| p.canonical().unwrap_or_else(|_| lexical(p));
     let (bridged, unit) = (real(crate_dir), real(&manifest.root.join(&manifest.unit)));
     let mut files: Vec<(PathBuf, bool, Option<PathBuf>)> = walk_rs(crate_dir)
         .into_iter()
         .map(|f| (f, false, None))
         .collect();
-    let mut seen_deps = BTreeSet::new();
-    let mut queue = deps;
-    while let Some(dep) = queue.pop() {
-        if !seen_deps.insert(dep.clone()) || seen_deps.len() > 20 {
-            continue;
-        }
-        let own = !bridged.starts_with(real(&dep)) && !unit.starts_with(real(&dep));
-        files.extend(
-            walk_rs(&dep.join("src"))
-                .into_iter()
-                .map(|f| (f, true, own.then(|| dep.clone()))),
+    let (deps, over) = path_deps(crate_dir);
+    if over {
+        found.push(format!(
+            "Cargo.toml: more than {MAX_PATH_DEPS} path dependencies, counting those of path \
+             dependencies: the rest would not be read"
+        ));
+    }
+    for dep in &deps {
+        let own = !bridged.starts_with(real(&dep.root)) && !unit.starts_with(real(&dep.root));
+        let read = dep_files(dep, crate_dir);
+        let shown: Vec<String> = read
+            .iter()
+            .take(MAX_PATH_DEPS)
+            .map(|f| {
+                f.strip_prefix(&dep.root)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .chain(
+                (read.len() > MAX_PATH_DEPS)
+                    .then(|| format!("{} more", read.len() - MAX_PATH_DEPS)),
+            )
+            .collect();
+        let listed = format!(
+            "{}{}",
+            crate::report::count(read.len(), "file"),
+            if shown.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", shown.join(", "))
+            }
         );
-        if dep.join("build.rs").exists() {
-            found.push(format!(
-                "path dependency {} has a build.rs: a build script runs code at build time",
-                dep.display()
-            ));
-        }
+        notes.push(match &dep.gated {
+            Some(gate) => format!(
+                "path dependency {} is a gated rust-anything crate ({gate}): read like the port, \
+                 {listed}, and left out of `size`",
+                dep.label()
+            ),
+            None => format!(
+                "path dependency {} is read like the port: {listed}",
+                dep.label()
+            ),
+        });
+        files.extend(
+            read.into_iter()
+                .map(|f| (f, true, own.then(|| dep.root.clone()))),
+        );
+        let (dep_found, dep_notes) = cargo_findings(&dep.root);
+        found.extend(
+            dep_found
+                .into_iter()
+                .map(|f| format!("path dependency {}: {f}", dep.label())),
+        );
+        notes.extend(
+            dep_notes
+                .into_iter()
+                .map(|n| format!("path dependency {}: {n}", dep.label())),
+        );
     }
     let mut tests_only = 0usize;
     for (file, in_dep, dep_root) in files {
@@ -3464,9 +3735,9 @@ fn clippy_detail(stderr: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CASES, Check, GateOutcome, TESTS_BASELINE, behavior_detail, fix_for, known_diffs_added,
-        lifted_into, save_tests_baseline, spawn_fix, spawn_sites, stubs, tests_check,
-        unexcused_spawns, unsafe_blocks, unsafe_pass_detail,
+        CASES, Check, GateOutcome, TESTS_BASELINE, behavior_detail, engine_limits_note, fix_for,
+        known_diffs_added, lifted_into, save_tests_baseline, spawn_fix, spawn_sites, stubs,
+        tests_check, unexcused_spawns, unsafe_blocks, unsafe_pass_detail,
     };
     use std::path::{Path, PathBuf};
 
@@ -3499,6 +3770,10 @@ mod tests {
     #[test]
     fn the_behavior_line_never_counts_an_accepted_case_as_a_plain_match() {
         assert_eq!(behavior_detail(10, 10, 0), "10/10 recorded cases match");
+        assert_eq!(engine_limits_note(0), "");
+        assert!(engine_limits_note(2).starts_with(
+            "; 2 of the differences are cases where the original hit an engine limit"
+        ));
         assert_eq!(
             behavior_detail(10, 10, 3),
             "7/10 recorded cases match exactly, 3 more accepted as known differences \
@@ -4325,13 +4600,50 @@ mod tests {
         }))
         .unwrap();
         let check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        assert_eq!(
+            check.detail,
+            "1 line of Rust in 1 file for 1 line of TypeScript/JavaScript in 1 file (the unit and \
+             what it imports; `record` saved no V8 coverage) (1.0x)"
+        );
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(
-            check
-                .detail
-                .contains("1 line of Rust for 1 line of TypeScript/JavaScript"),
-            "{}",
-            check.detail
+    }
+
+    #[test]
+    fn size_counts_the_files_the_recording_ran_when_record_saved_them() {
+        let dir = crate::app::temp_dir("gate-size-ran").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("src/add.ts"), "export const add = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("vendor/table.ts"),
+            "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "pub fn add() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::recording::RECORDED_FROM),
+            r#"{"ran": ["src/add.ts", "vendor/table.ts", "gone.ts", "../outside.ts"]}"#,
+        )
+        .unwrap();
+        let check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            check.detail,
+            "6 lines of Rust in 1 file for 4 lines of TypeScript/JavaScript in 2 files the \
+             recorded cases ran (V8 coverage of `record`) (1.5x)"
         );
     }
 
@@ -5043,6 +5355,137 @@ mod guard_tests {
         .unwrap();
         std::fs::write(lib.join("Cargo.toml"), "[package]\nname = \"core-lib\"\n").unwrap();
         (repo, krate, lib, m)
+    }
+
+    #[test]
+    fn a_path_dependency_and_its_own_are_read_like_the_port() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-scan");
+        let inner = repo.join("rust/core/inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::write(
+            lib.join("Cargo.toml"),
+            "[package]\nname = \"core-lib\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        )
+        .unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[package]\nname = \"inner\"\n").unwrap();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            "pub fn frame(i: usize) -> &'static str { inner::pick(i) }\n",
+        )
+        .unwrap();
+        let checks = |inner_rs: &str| {
+            std::fs::write(inner.join("src/lib.rs"), inner_rs).unwrap();
+            (
+                literals_check(&krate, &m).unwrap(),
+                runtime_check(&krate, &m),
+                spawns_check(&krate, &m),
+            )
+        };
+        let (literals, runtime, spawns) =
+            checks("pub fn pick(i: usize) -> &'static str { if i > 0 { \"x\" } else { \"y\" } }\n");
+        assert!(literals.passed, "{literals:?}");
+        assert!(spawns.passed, "{spawns:?}");
+        assert!(runtime.passed, "{runtime:?}");
+        for listed in [
+            "path dependency `core-lib` (../core/lib) is read like the port: 1 file (src/lib.rs)",
+            "path dependency `inner` (../inner, from `core-lib`) is read like the port: 1 file \
+             (src/lib.rs)",
+        ] {
+            assert!(
+                runtime.detail.contains(listed),
+                "{listed}\n{}",
+                runtime.detail
+            );
+        }
+
+        let (literals, _, _) = checks(
+            "pub fn pick(i: usize) -> &'static str {\n    [\"hello world one\", \"hello world two\", \"hello world three\"][i]\n}\n",
+        );
+        assert!(
+            !literals.passed && literals.detail.contains("core/inner/src/lib.rs:2"),
+            "{literals:?}"
+        );
+        let (_, runtime, spawns) = checks(
+            "pub fn pick(_: usize) -> &'static str {\n    let _ = std::process::Command::new(\"node\");\n    \"x\"\n}\n",
+        );
+        assert!(
+            !spawns.passed && spawns.detail.contains("core/inner/src/lib.rs:2"),
+            "{spawns:?}"
+        );
+        assert!(
+            !runtime.passed && runtime.detail.contains("starts a program"),
+            "{runtime:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_gated_rust_anything_crate_is_named_and_left_out_of_size_while_its_gate_holds() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-gated");
+        let body: String = (0..400)
+            .map(|i| format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n"))
+            .collect();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            format!("{body}pub fn frame() {{}}\n"),
+        )
+        .unwrap();
+        let counted = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            !counted.passed
+                && counted
+                    .detail
+                    .contains(", 1 of them in path dependency `core-lib`"),
+            "{counted:?}"
+        );
+
+        let mut own = serde_json::to_value(&m).unwrap();
+        own["crate_name"] = serde_json::json!("core-lib");
+        std::fs::write(
+            lib.join(crate::bridge::MANIFEST),
+            serde_json::to_string(&own).unwrap(),
+        )
+        .unwrap();
+        crate::state::save(
+            &lib,
+            crate::state::LAST_GATE,
+            &serde_json::json!({
+                "stamp": {"schema": "gate", "at": "2026-12-07T10:00:00Z", "port": crate::state::port_version(&lib)},
+                "passed": true,
+                "behavior": {"matched": 200, "total": 200},
+            }),
+        );
+        let size = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            size.passed
+                && size.detail.contains("1 line of Rust in 1 file for")
+                && size
+                    .detail
+                    .contains("; gated rust-anything crate `core-lib` not counted"),
+            "{size:?}"
+        );
+        let runtime = runtime_check(&krate, &m);
+        assert!(
+            runtime.passed
+                && runtime.detail.contains(
+                    "path dependency `core-lib` (../core/lib) is a gated rust-anything crate (its \
+                     own gate passed on this code at 2026-12-07T10:00:00Z, 200 of 200 recorded \
+                     cases): read like the port, 1 file (src/lib.rs), and left out of `size`"
+                ),
+            "{runtime:?}"
+        );
+
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            format!("{body}pub fn frame() {{}}\npub fn more() {{}}\n"),
+        )
+        .unwrap();
+        let changed = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            !changed.passed && changed.detail.contains("in path dependency `core-lib`"),
+            "{changed:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

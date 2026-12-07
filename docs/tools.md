@@ -15,6 +15,9 @@ Read-only.
 | `root` | string | yes | Repository root. |
 | `lang` | string |  | Source language; detected from the repository when omitted. |
 | `whole_app` | boolean |  | Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer for the grilling round. |
+| `package` | string[] |  | Plan only these packages (name or folder). Without `package` or `include`, the plan covers the published code: packages not marked private, from their entry files (package.json exports/main/bin, tsconfig paths), leaving out demo, docs and example folders and tool configs; `scope` says what was left out. |
+| `include` | string[] |  | Plan only files matching these gitignore-style patterns. `**` plans everything. |
+| `exclude` | string[] |  | Leave out files matching these gitignore-style patterns. |
 | `detail` | string |  | How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size. |
 
 ## Scaffold unit crate
@@ -36,7 +39,7 @@ Runs rustfmt and gofmt on the generated code.
 | `keep` | string[] |  | Exports to keep in the source language: `name` or `name: reason`. |
 | `batch` | string[] |  | Batch classes, `function:param`: the function runs over many `param` values kept in Rust, on all cores, in one call. A `<Function>Index` struct in port.rs replaces the default per-item loop. |
 | `as_json` | string[] |  | TS/JS units: bridge type parameters the app only fills with data (`T` in `paginate<T>(items: T[])`) as JSON values instead of keeping the export in TS. |
-| `allocator` | string |  | Global allocator for crates with batches. mimalloc (default) is C and leaves wasm alone; rusty_alloc is pure Rust (no C compiler) and also serves wasm. |
+| `allocator` | string |  | Global allocator of the crate. mimalloc (default) is C and leaves wasm alone; rusty_alloc is pure Rust (no C compiler) and also serves wasm. |
 | `end_state` | string |  | What the bindings are for once the port is done; ask the user before bridging. replace: the original is deleted after cut-over. bindings: callers keep importing it for good, so the bindings are public API. scaffold: the bindings are deleted at cut-over. |
 
 ## Regenerate bindings
@@ -51,6 +54,7 @@ Runs rustfmt and gofmt on the generated code.
 | --- | --- | --- | --- |
 | `crate` | string | yes | Folder of the generated crate (holds rust-anything.json). |
 | `batch` | string[] |  | Batch classes to add, `function:param`: the function runs over many `param` values kept in Rust, on all cores, in one call. A `<Function>Index` struct in port.rs replaces the default per-item loop. |
+| `no_batch` | string[] |  | Batch classes to drop, `function` (all of its batches) or `function:param`, e.g. after a signature change the batch cannot serve. Not with batch. |
 
 ## Record original behavior
 
@@ -137,6 +141,9 @@ Runs the built port against recorded cases.
 | `float_tolerance` | number |  | Floats match within this tolerance for this run (the one saved by record otherwise). Above 1e-6 needs allow_large_tolerance. |
 | `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
 | `redact` | boolean |  | Mismatches as shapes only: where they differ, types, lengths and hashes, never values or arguments; safe to paste into an issue or hand to another agent. |
+| `fn` | string[] |  | Compare only the recorded cases of these functions or classes; `left_out` counts the rest. Leaves last-diff.json alone. |
+| `group` | string |  | Return the mismatches of one distinct difference, by the id in `groups`. |
+| `show` | integer |  | How many mismatches of `group` to return (default 5). |
 
 ## Profile workload
 
@@ -218,7 +225,7 @@ Runs the original's code or commands.
 
 Tool `bench` · CLI `rust-anything bench`
 
-Time the recorded cases on the original and on the built Rust module, bridge included; speedup below 1 means the port is slower as its callers call it. Returns the rows and a verdict with advice: ship, keep the slower functions, or port a bigger unit.
+Time the recorded cases on the original and on the built Rust module, bridge included; speedup below 1 means the port is slower as its callers call it. Each row also has the port timed alone from Rust (`port_ns`) and the crossing (`crossing_ns`), so a slow port is told from a costly crossing. Returns the rows, the machine (load average and cores; for TS/JS the Node version against the project's engines.node, with `busy` and `node_matches`), notes, and a verdict with advice: ship, keep the slower functions, speed up the port, or port a bigger unit.
 
 Runs the original's code or commands.
 
@@ -228,6 +235,10 @@ Runs the original's code or commands.
 | `resolve_from` | string |  | Resolve npm packages the original imports from this folder's node_modules. |
 | `min_ms` | integer |  | Minimum measured time per function and side, in milliseconds (default 200). |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
+| `explain` | boolean |  | Say per function which dominates (the original, the port alone or the crossing) and what to do about it. |
+| `counts` | boolean |  | Count the port's heap allocations per call and, for TS/JS, the original's calls into regex, Date, JSON, Intl and locale functions per call. |
+| `instructions` | boolean |  | Count the port's instructions per call with valgrind's callgrind (Linux). |
+| `baseline` | boolean |  | Time the original alone, before there is a port (TS/JS; nothing is built). |
 
 ## Fuzz port against original
 

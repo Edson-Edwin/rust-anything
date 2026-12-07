@@ -164,6 +164,7 @@ fn php_error_resolution_matches_namespaced_throwables_and_falls_back() {
         ignore_key_order: false,
         messages: false,
         end_state: None,
+        domain: Default::default(),
     };
     std::fs::write(
         root.join("wrapper.php"),

@@ -22,6 +22,7 @@ pub enum Shape {
     /// `pypath` in the type dialect: a `pathlib` path.
     Path,
     Date,
+    RegExp,
     Null,
     Undefined,
     LitStr(String),
@@ -79,6 +80,7 @@ pub fn resolve(name: &str, args: &[Shape], types: &[LocalType]) -> Shape {
         ("Uint8Array", []) if types.iter().all(|t| t.name != name) => Shape::Bytes,
         ("pypath", []) => Shape::Path,
         ("Date", []) if types.iter().all(|t| t.name != name) => Shape::Date,
+        ("RegExp", []) if types.iter().all(|t| t.name != name) => Shape::RegExp,
         _ => match types.iter().find(|t| t.name == name) {
             Some(t) if t.alias => parse(&t.text),
             // An interface: its body is a type literal (`extends` is not followed).

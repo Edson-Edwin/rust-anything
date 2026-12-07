@@ -53,6 +53,34 @@ them (CI does this), name it in `RUST_ANYTHING_REQUIRE`, e.g.
 The hook runs `scripts/check-secrets.sh`, which refuses keys, tokens and personal home-folder
 paths in what you commit. CI runs it on every file.
 
+## A fast loop
+
+A full `cargo test` builds and runs every language's suites: about 20 minutes on a 4-core
+container. While you work, and when a port you are making needs a fix in rust-anything:
+
+- **Build in debug.** `cargo build`, then run `target/debug/rust-anything` (or
+  `cargo run -- <command>`). The generated glue, drivers and templates are compiled into the
+  binary, so a debug build checks a fix against a real port as well as a release build does, and
+  builds in a fraction of the time. A port's own crate is built with `--release` either way.
+- **Test one area.** `scripts/test-area.sh <area>` runs the suites of one area (`ts`, `python`,
+  `record`, `gate`, `app`, `docs`, ...; with no area it lists them), and `cargo test --lib
+  <module>::` runs one module's unit tests. Run the whole `cargo test` once before the pull
+  request.
+- **Know which failures are the machine's.** These fail or skip for reasons outside your change:
+  - Run as root (a container): the three tests that need a read-only file to refuse a write skip
+    and say so.
+  - `JAVA_TOOL_OPTIONS` or `_JAVA_OPTIONS` set (Claude Code's cloud containers set them):
+    `java_cli_records_and_replays` and `java_cli_lifts_to_pure_rust` fail, because the JVM's
+    "Picked up ..." line is recorded as the program's stderr. Unset both.
+  - A POSIX locale (`LANG` unset or `C`): `java_cli_lifts_to_pure_rust` also fails, as the JVM
+    reads `héllo` as 6 characters. Run with `LANG=C.UTF-8`.
+  - A missing runtime: its tests skip, and say so in the log, unless `RUST_ANYTHING_REQUIRE`
+    names it.
+  - A loaded machine: the Java CLI tests can time out, and pass when run alone.
+
+  When a failure looks unrelated, run the same test on the base commit (a separate worktree)
+  before changing anything for it. `docs/STATUS.md` ("Where the tests run") says what CI covers.
+
 ## Make the change
 
 - **Every fix comes with a test that fails without it.** Run the test against the old code once to
@@ -86,6 +114,10 @@ paths in what you commit. CI runs it on every file.
     source tree); skipped where bubblewrap or sandbox-exec cannot run.
   - `tests/profile.rs`: `profile` on real Python (cProfile) and Node (`--cpu-prof`) workloads, and
     the hints `go` and `profile` give for a workload they cannot run.
+  - `tests/profile_hotpath.rs`: `profile --hotpath` builds an instrumented copy of a crate and
+    replays its recorded cases through hotpath.
+  - `tests/js_compat.rs`: `crates/js-compat/src/json.rs` is the generated `src/js.rs`
+    (`UPDATE_JS_COMPAT=1` copies it).
   - `tests/switch.rs`: `enable` and `disable` on real source files.
   - `tests/package.rs`: `package` layouts and an installed napi port.
   - `tests/doctor.rs`: `doctor --json` and its exit code.

@@ -81,6 +81,15 @@ command and the call, and `go` passes over a function that mostly waits (and sto
 is most of the run). An asynchronous `spawn` or `exec` waits while the thread is idle, so it
 makes nothing look hot and is not listed.
 
+**`bench` blamed the crossing for a port that was slow on its own.** It timed only the call
+through the bridge, and its advice for a slower function was always "calling across costs more
+than the work: port a bigger unit". Maskito's number transform was slow in Rust alone (69 regex
+runs per call, malloc and free 37% of it), and the agent rebuilt port-alone timings and callgrind
+runs by hand to find out. `bench` now times the port from Rust as well and blames the crossing only
+when the port alone is at least 1.1x faster than the original; where it could not time the port,
+the advice says the cause is not known. Advice that names a cause needs a measurement of that
+cause.
+
 **`profile` put compiled TypeScript in `dist/`.** `node --cpu-prof` names the script that ran, so a
 `tsc` build's hottest function was reported in `dist/score.js`, outside every unit, and neither
 `profile` nor `go` could say "port it". `profile` now places a frame of compiled JavaScript at the
@@ -353,6 +362,19 @@ crate, leaves out only the item under `#[cfg(test)]` or `#[test]`, reads negativ
 literals, fails a port that starts a program or includes what it should compute, caps and counts
 the escape-hatch comments (a reason is required) and prints the count. When you add a way to hide
 code from the guard, add the test that hides a three-entry table that way.
+
+**The cheat guard read path dependencies in one check only.** `runtime` read the `src/` of the
+port's own path dependencies, but not theirs, and `literals` and `spawns` read only the crate, so
+a table of recorded results or a `Command::new` in a path dependency passed both. A path
+dependency is part of the port: `path_deps` follows them recursively, and a check that reads the
+port's files reads them through `with_dep_files`. A gated rust-anything crate is still read; its
+own gate checked it against another recording, not this one.
+
+**`size` and the fingerprint counted what the import walk found, not what ran.** A walk that missed
+tsconfig `paths` made `size` fail a correct port at 21.3x and left 175 files out of the
+fingerprint, and the `size` line gave no way to tell. `record` now saves the files V8 coverage shows
+the cases ran (`ran`), the fingerprint covers them with the walk's, `size` counts them, and its
+line names the files and lines of both sides. A check's line says what it counted.
 
 **`enable` said "On" for a module that did not load.** The block falls back to the original on any
 load error, by design, so a unit shipped without its `.node`, or on a Node without

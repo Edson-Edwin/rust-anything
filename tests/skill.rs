@@ -103,6 +103,44 @@ fn contributing_lists_every_integration_test_suite() {
 }
 
 #[test]
+fn every_integration_suite_is_in_an_area_of_the_test_script() {
+    let script = include_str!("../scripts/test-area.sh");
+    let (_, listed) = script
+        .split_once("areas='")
+        .expect("scripts/test-area.sh lists its areas in areas='...'");
+    let (listed, _) = listed.split_once('\'').unwrap();
+    let names: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .flat_map(|(_, suites)| suites.split_whitespace())
+        .collect();
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut suites = BTreeSet::new();
+    for entry in std::fs::read_dir(&tests).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            suites.insert(path.file_stem().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    let covers = |name: &str, suite: &str| match name.strip_suffix('*') {
+        Some(prefix) => suite.starts_with(prefix),
+        None => name == suite,
+    };
+    let unplaced: Vec<&String> = suites
+        .iter()
+        .filter(|suite| !names.iter().any(|name| covers(name, suite)))
+        .collect();
+    let unknown: Vec<&&str> = names
+        .iter()
+        .filter(|name| !suites.iter().any(|suite| covers(name, suite)))
+        .collect();
+    assert!(
+        unplaced.is_empty() && unknown.is_empty(),
+        "scripts/test-area.sh: suites in no area {unplaced:?}, names with no suite {unknown:?}"
+    );
+}
+
+#[test]
 fn contributing_setup_table_lists_every_language() {
     let guide = include_str!("../CONTRIBUTING.md");
     let (_, after_heading) = guide

@@ -995,6 +995,9 @@ fn tool_schemas() -> Value {
                 "root": { "type": "string", "description": "Repository root." },
                 "lang": { "type": "string", "enum": ["ts", "python", "c", "go", "ruby", "java", "kotlin", "php", "csharp", "powershell", "swift"], "description": "Source language; detected from the repository when omitted." },
                 "whole_app": { "type": "boolean", "description": "Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer for the grilling round." },
+                "package": { "type": "array", "items": { "type": "string" }, "description": "Plan only these packages (name or folder). Without `package` or `include`, the plan covers the published code: packages not marked private, from their entry files (package.json exports/main/bin, tsconfig paths), leaving out demo, docs and example folders and tool configs; `scope` says what was left out." },
+                "include": { "type": "array", "items": { "type": "string" }, "description": "Plan only files matching these gitignore-style patterns. `**` plans everything." },
+                "exclude": { "type": "array", "items": { "type": "string" }, "description": "Leave out files matching these gitignore-style patterns." },
                 "detail": { "type": "string", "enum": ["auto", "summary", "complete"], "description": "How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size." },
             }, "required": ["root"] },
         },
@@ -1011,7 +1014,7 @@ fn tool_schemas() -> Value {
                 "keep": { "type": "array", "items": { "type": "string" }, "description": "Exports to keep in the source language: `name` or `name: reason`." },
                 "batch": { "type": "array", "items": { "type": "string" }, "description": "Batch classes, `function:param`: the function runs over many `param` values kept in Rust, on all cores, in one call. A `<Function>Index` struct in port.rs replaces the default per-item loop." },
                 "as_json": { "type": "array", "items": { "type": "string" }, "description": "TS/JS units: bridge type parameters the app only fills with data (`T` in `paginate<T>(items: T[])`) as JSON values instead of keeping the export in TS." },
-                "allocator": { "type": "string", "enum": ["mimalloc", "rusty_alloc"], "description": "Global allocator for crates with batches. mimalloc (default) is C and leaves wasm alone; rusty_alloc is pure Rust (no C compiler) and also serves wasm." },
+                "allocator": { "type": "string", "enum": ["mimalloc", "rusty_alloc"], "description": "Global allocator of the crate. mimalloc (default) is C and leaves wasm alone; rusty_alloc is pure Rust (no C compiler) and also serves wasm." },
                 "end_state": { "type": "string", "enum": ["replace", "bindings", "scaffold"], "description": "What the bindings are for once the port is done; ask the user before bridging. replace: the original is deleted after cut-over. bindings: callers keep importing it for good, so the bindings are public API. scaffold: the bindings are deleted at cut-over." },
             }, "required": ["root", "unit"] },
         },
@@ -1021,6 +1024,7 @@ fn tool_schemas() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "crate": crate_dir,
                 "batch": { "type": "array", "items": { "type": "string" }, "description": "Batch classes to add, `function:param`: the function runs over many `param` values kept in Rust, on all cores, in one call. A `<Function>Index` struct in port.rs replaces the default per-item loop." },
+                "no_batch": { "type": "array", "items": { "type": "string" }, "description": "Batch classes to drop, `function` (all of its batches) or `function:param`, e.g. after a signature change the batch cannot serve. Not with batch." },
             }, "required": ["crate"] },
         },
         {
@@ -1087,6 +1091,9 @@ fn tool_schemas() -> Value {
                 "float_tolerance": { "type": "number", "description": "Floats match within this tolerance for this run (the one saved by record otherwise). Above 1e-6 needs allow_large_tolerance." },
                 "allow_large_tolerance": { "type": "boolean", "description": "Allow a float_tolerance above 1e-6." },
                 "redact": { "type": "boolean", "description": "Mismatches as shapes only: where they differ, types, lengths and hashes, never values or arguments; safe to paste into an issue or hand to another agent." },
+                "fn": { "type": "array", "items": { "type": "string" }, "description": "Compare only the recorded cases of these functions or classes; `left_out` counts the rest. Leaves last-diff.json alone." },
+                "group": { "type": "string", "description": "Return the mismatches of one distinct difference, by the id in `groups`." },
+                "show": { "type": "integer", "description": "How many mismatches of `group` to return (default 5)." },
             }, "required": ["crate"] },
         },
         {
@@ -1140,12 +1147,16 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "bench",
-            "description": "Time the recorded cases on the original and on the built Rust module, bridge included; speedup below 1 means the port is slower as its callers call it. Returns the rows and a verdict with advice: ship, keep the slower functions, or port a bigger unit.",
+            "description": "Time the recorded cases on the original and on the built Rust module, bridge included; speedup below 1 means the port is slower as its callers call it. Each row also has the port timed alone from Rust (`port_ns`) and the crossing (`crossing_ns`), so a slow port is told from a costly crossing. Returns the rows, the machine (load average and cores; for TS/JS the Node version against the project's engines.node, with `busy` and `node_matches`), notes, and a verdict with advice: ship, keep the slower functions, speed up the port, or port a bigger unit.",
             "inputSchema": { "type": "object", "properties": {
                 "crate": crate_dir,
                 "resolve_from": { "type": "string", "description": "Resolve npm packages the original imports from this folder's node_modules." },
                 "min_ms": { "type": "integer", "description": "Minimum measured time per function and side, in milliseconds (default 200)." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
+                "explain": { "type": "boolean", "description": "Say per function which dominates (the original, the port alone or the crossing) and what to do about it." },
+                "counts": { "type": "boolean", "description": "Count the port's heap allocations per call and, for TS/JS, the original's calls into regex, Date, JSON, Intl and locale functions per call." },
+                "instructions": { "type": "boolean", "description": "Count the port's instructions per call with valgrind's callgrind (Linux)." },
+                "baseline": { "type": "boolean", "description": "Time the original alone, before there is a port (TS/JS; nothing is built)." },
             }, "required": ["crate"] },
         },
         {
@@ -1623,7 +1634,13 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let lang = lang_arg(args)?;
             let whole_app = opt_bool(args, "whole_app")?.unwrap_or(false);
             let detail = detail_arg(args)?;
-            let mut report = analyze::analyze_opts(&root, lang)?;
+            let scope = analyze::Scope::for_plan(
+                strings("package")?,
+                strings("include")?,
+                strings("exclude")?,
+                whole_app,
+            );
+            let mut report = analyze::analyze_scoped(&root, lang, &scope)?;
             if whole_app {
                 report.whole_app = Some(crate::whole_app::whole_app(&root, &report));
             }
@@ -1788,8 +1805,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
         }
         "refresh" => {
             let batch = strings("batch")?;
+            let no_batch = strings("no_batch")?;
             let crate_dir = path("crate")?;
-            serde_json::to_value(if batch.is_empty() {
+            anyhow::ensure!(
+                batch.is_empty() || no_batch.is_empty(),
+                "`batch` and `no_batch` cannot be given together"
+            );
+            serde_json::to_value(if !no_batch.is_empty() {
+                bridge::drop_batches_as(&crate_dir, &no_batch, "no_batch")?
+            } else if batch.is_empty() {
                 bridge::refresh(&crate_dir)?
             } else {
                 bridge::add_batches_as(&crate_dir, &batch, "batch")?
@@ -1865,14 +1889,33 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             // not there: the CLI's `diff` loads the manifest first for exactly this reason, and
             // `bench`, `report` and `refresh` reach the same decision through their own load.
             crate::bridge::Manifest::load(&crate_dir)?;
+            let functions = strings("fn")?;
+            let group = opt_string(args, "group")?;
+            let show = opt_usize(args, "show")?;
+            if show.is_some() && group.is_none() {
+                anyhow::bail!("`show` needs `group`");
+            }
             let mut d = match profile {
-                Profile::Host => harness::diff(&opts)?,
-                Profile::Android => harness::diff_android(
-                    &opts,
-                    device.as_deref(),
-                    jni_libs.as_deref().map(Path::new),
-                )?,
+                Profile::Host => harness::diff_keeping_all(&opts, &functions)?,
+                Profile::Android => {
+                    if !functions.is_empty() || group.is_some() {
+                        anyhow::bail!("`fn` and `group` need profile `host`");
+                    }
+                    harness::diff_android(
+                        &opts,
+                        device.as_deref(),
+                        jni_libs.as_deref().map(Path::new),
+                    )?
+                }
             };
+            let picked = match &group {
+                Some(id) => Some(harness::group_examples(&d, id, show.unwrap_or(5))?),
+                None => None,
+            };
+            harness::shown_only(&mut d);
+            if let Some((_, examples)) = &picked {
+                d.mismatches = examples.clone();
+            }
             if redact {
                 crate::mismatch::redact_diff(&mut d);
             }
@@ -1895,7 +1938,12 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 comparison.float_tolerance = (t > 0.0).then_some(t);
             }
             comparison.ignore_key_order |= opts.ignore_key_order;
+            let verdict_line = d.verdict();
             let mut value = serde_json::to_value(d)?;
+            value["verdict_line"] = json!(verdict_line);
+            if let Some((g, _)) = &picked {
+                value["group"] = serde_json::to_value(g)?;
+            }
             value["comparison"] = serde_json::to_value(&comparison)?;
             value["comparison_line"] = json!(comparison.line());
             if let Some(line) = comparison.messages_line() {
@@ -1908,17 +1956,29 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let min_ms = positive_u64(args, "min_ms")?.unwrap_or(200);
             let crate_dir = path("crate")?;
             let resolve_from = opt_path("resolve_from")?;
-            let rows = harness::bench(&harness::BenchOptions {
-                crate_dir: &crate_dir,
-                min_ms,
-                resolve_from: resolve_from.as_deref(),
-                node_args: &strings("node_args")?,
+            let node_args = strings("node_args")?;
+            let report = crate::bench::run(&crate::bench::Options {
+                bench: harness::BenchOptions {
+                    crate_dir: &crate_dir,
+                    min_ms,
+                    resolve_from: resolve_from.as_deref(),
+                    node_args: &node_args,
+                },
+                explain: opt_bool(args, "explain")?.unwrap_or(false),
+                counts: opt_bool(args, "counts")?.unwrap_or(false),
+                instructions: opt_bool(args, "instructions")?.unwrap_or(false),
+                baseline: opt_bool(args, "baseline")?.unwrap_or(false),
             })?;
-            let lang = bridge::Manifest::load(&crate_dir)
-                .map(|m| m.language)
-                .unwrap_or_default();
-            let verdict = harness::verdict(&rows, lang, &crate_dir);
-            serde_json::json!({ "rows": rows, "verdict": verdict })
+            let mut value = serde_json::to_value(&report)?;
+            if report.baseline.is_empty() {
+                let lang = bridge::Manifest::load(&crate_dir)
+                    .map(|m| m.language)
+                    .unwrap_or_default();
+                value["rows"] = serde_json::to_value(&report.rows)?;
+                value["verdict"] =
+                    serde_json::to_value(harness::verdict(&report.rows, lang, &crate_dir))?;
+            }
+            value
         }
         "explore" => {
             let crate_dir = path("crate")?;

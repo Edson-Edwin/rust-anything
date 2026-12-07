@@ -153,6 +153,21 @@ The server also serves the skill itself through MCP's skills extension
 server skills as slash commands) gets the skill from the MCP server alone, with no plugin and no
 copied files.
 
+### Cloud sessions
+
+A cloud agent session (Claude Code on the web, Codex cloud) starts from a fresh container, and the
+MCP server in `.mcp.json` fails with `Executable not found in $PATH` until `rust-anything` is
+installed there. Install it in the environment's setup script, which runs before the session
+starts:
+
+```sh
+npm install -g rust-anything          # prebuilt binary, seconds
+cargo install rust-anything --locked  # or build it (a few minutes)
+cargo install --path . --locked       # in a clone of rust-anything itself
+```
+
+`rust-anything doctor` then lists the runtimes the port needs that the container lacks.
+
 ## In CI
 
 The repository is also a GitHub Action that runs `rust-anything gate` on each crate and fails the
@@ -176,7 +191,12 @@ Rust, plus the runtime of the original (Node is already on GitHub's images):
 cargo test                        # unit tests, fixture repo, record/diff/shadow loop (needs node), app record/replay per language
 cargo clippy --all-targets -- -D warnings
 cargo fmt
+scripts/test-area.sh gate         # one area's suites; with no area, the list
 ```
+
+A debug build (`cargo build`) is enough to try a change on a real port, and some tests fail for
+reasons of the machine (root, `JAVA_TOOL_OPTIONS`, a POSIX locale): see "A fast loop" in
+[CONTRIBUTING.md](../CONTRIBUTING.md#a-fast-loop), or `rust-anything explain dev`.
 
 Design choices and their reasons: [DECISIONS.md](../DECISIONS.md).
 

@@ -1002,6 +1002,155 @@ fn diff_stops_a_port_that_loops_on_one_case_and_names_it() {
     );
 }
 
+/// Maskito port: the agent wrote its own compare scripts because `diff` could not be narrowed to
+/// one function, `last-diff.json` kept 20 mismatches of one group and none of the 739 of another,
+/// a marker the glue passed on as an object read as `missing key`, and a stack overflow of the
+/// original looked like any other difference.
+#[test]
+fn diff_narrows_to_one_function_and_shows_each_difference() {
+    if !common::have("node") {
+        return;
+    }
+    let root = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-diff-fn-{}", std::process::id())),
+    );
+    std::fs::write(
+        root.join("unit.ts"),
+        "export function twice(n: number): number {\n  return n * 2\n}\n\n\
+         export function deep(n: number): number {\n  return n < 0 ? deep(n) + 1 : n\n}\n\n\
+         export function big(n: number): bigint {\n  return BigInt(n)\n}\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let bridged = Command::new(bin)
+        .arg("bridge")
+        .arg(&*root)
+        .arg("unit.ts")
+        .args(["--kind", "napi"])
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let dir = root.join("rust/unit-rs");
+    let inputs = root.join("inputs.jsonl");
+    let mut lines = String::new();
+    for n in 1..=24 {
+        lines += &format!("{{\"fn\":\"twice\",\"args\":[{n}]}}\n");
+    }
+    lines += "{\"fn\":\"deep\",\"args\":[1]}\n{\"fn\":\"deep\",\"args\":[-1]}\n";
+    lines += "{\"fn\":\"big\",\"args\":[1]}\n{\"fn\":\"big\",\"args\":[2]}\n";
+    std::fs::write(&inputs, lines).unwrap();
+    let recorded = Command::new(bin)
+        .arg("record")
+        .arg(&dir)
+        .arg("--inputs")
+        .arg(&inputs)
+        .args(["--count", "0"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&recorded.stdout).into_owned();
+    assert!(recorded.status.success(), "{recorded:?}");
+    assert!(
+        said.contains("Engine limits: the original ran out of stack or memory on 1 case")
+            && said.contains("deep: stack overflow (1)"),
+        "{said}"
+    );
+    let lib = Manifest::load(&dir).unwrap().lib_name();
+    std::fs::write(dir.join(format!("{lib}.node")), "").unwrap();
+    std::fs::write(
+        dir.join("index.cjs"),
+        "exports.twice = n => n * 3\n\
+         exports.deep = n => n < 0 ? 0 : n\n\
+         exports.big = n => ({ $bigint: String(n) })\n",
+    )
+    .unwrap();
+    let last = dir.join(".rust-anything/last-diff.json");
+    let diff = |args: &[&str]| {
+        let out = Command::new(bin)
+            .arg("diff")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+
+    let (ok, text) = diff(&["--fn", "big"]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains(
+            "0/2 cases match (2 of 28 recorded cases compared; 26 left out: other functions, not \
+             named by --fn (deep, twice))"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("big: return $ (marker not revived)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 cases differ by a wire marker") && text.contains("generated glue"),
+        "{text}"
+    );
+    assert!(!text.contains("twice("), "{text}");
+    assert!(
+        !last.exists(),
+        "a diff of one function must not replace last-diff.json"
+    );
+
+    let (_, text) = diff(&["--fn", "deep"]);
+    assert!(text.contains("1/2 cases match"), "{text}");
+    assert!(
+        text.contains("deep: engine limit (stack overflow)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 mismatch is a case where the original hit an engine limit"),
+        "{text}"
+    );
+
+    let (_, text) = diff(&["--fn", "nothere"]);
+    assert!(
+        text.contains("`nothere` is not an export of this unit"),
+        "{text}"
+    );
+
+    let (ok, text) = diff(&[]);
+    assert!(!ok && text.contains("1/28 cases match"), "{text}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&last).unwrap()).unwrap();
+    let kept = saved["mismatches"].as_array().unwrap();
+    for g in saved["groups"].as_array().unwrap() {
+        assert!(
+            kept.iter().any(|m| m["group"] == g["id"]),
+            "no example of {g} in {saved}"
+        );
+    }
+    let twice = saved["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["fn"] == "twice")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (_, text) = diff(&["--group", &twice, "--show", "2"]);
+    assert!(
+        text.contains(&format!(
+            "2 of 24 cases in {twice} twice: return $ (value):"
+        )),
+        "{text}"
+    );
+    assert_eq!(text.matches("- twice(").count(), 2, "{text}");
+    assert!(!text.contains("- big("), "{text}");
+    let (ok, text) = diff(&["--group", "0000beef"]);
+    assert!(!ok && text.contains("no difference `0000beef`"), "{text}");
+    assert!(text.contains(&twice), "{text}");
+}
+
 #[test]
 fn diff_replays_large_strings_with_lone_surrogates() {
     if !common::have("node") {
@@ -1848,6 +1997,89 @@ fn python_modules_bridge_record_and_diff() {
     let fixed = diff(&dir);
     assert_eq!(fixed.failed, 0, "{:?}", fixed.mismatches);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `diff` stopped a TS port that looped on one case, but a Python port that looped hung it for
+/// ever: its driver now reports each case it starts to the same watchdog.
+#[test]
+fn diff_stops_a_python_port_that_loops_on_one_case_and_names_it() {
+    if !common::have("python3") {
+        return;
+    }
+    let root = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-py-loops-{}", std::process::id())),
+    );
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"t\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("twice.py"),
+        "def twice(n: int) -> int:\n    return n * 2\n",
+    )
+    .unwrap();
+    let bridged = common::cli()
+        .args(["bridge", ".", "twice.py"])
+        .current_dir(&*root)
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let dir = root.join("rust/twice-rs");
+    std::fs::write(
+        root.join("inputs.jsonl"),
+        "{\"fn\":\"twice\",\"args\":[1]}\n{\"fn\":\"twice\",\"args\":[7]}\n{\"fn\":\"twice\",\"args\":[3]}\n",
+    )
+    .unwrap();
+    let recorded = common::cli()
+        .arg("record")
+        .arg(&dir)
+        .arg("--inputs")
+        .arg(root.join("inputs.jsonl"))
+        .args(["--count", "0"])
+        .output()
+        .unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    common::mark_built(&dir);
+    let package = dir
+        .join("python")
+        .join(Manifest::load(&dir).unwrap().lib_name());
+    let diff = |port: &str| {
+        std::fs::write(package.join("__init__.py"), port).unwrap();
+        let started = std::time::Instant::now();
+        let out = common::cli()
+            .arg("diff")
+            .arg(&dir)
+            .env("RUST_ANYTHING_CASE_TIMEOUT", "1")
+            .output()
+            .unwrap();
+        (out, started.elapsed())
+    };
+    let (looping, took) = diff(
+        "import time\n\
+         def twice(n):\n\
+         \x20   until = time.time() + 60\n\
+         \x20   while n == 7 and time.time() < until:\n\
+         \x20       pass\n\
+         \x20   return n * 2\n",
+    );
+    let (fine, _) = diff("def twice(n):\n    return n * 2\n");
+    drop(root);
+    let said = String::from_utf8_lossy(&looping.stderr).into_owned()
+        + &String::from_utf8_lossy(&looping.stdout);
+    assert!(!looping.status.success(), "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "{took:?}: {said}"
+    );
+    assert!(said.contains("was still running after 1s"), "{said}");
+    assert!(said.contains("`twice`") && said.contains("[7]"), "{said}");
+    assert!(
+        fine.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&fine.stdout),
+        String::from_utf8_lossy(&fine.stderr)
+    );
 }
 
 #[test]
@@ -3200,6 +3432,93 @@ fn android_build_installs_a_jni_library() {
 }
 
 #[test]
+fn bridge_kind_advice_follows_the_goal() {
+    let napi = bridge::kind_advice(
+        Kind::Napi,
+        rust_anything::analyze::Bridge::WasmBindgen,
+        "m-rs",
+    )
+    .unwrap();
+    assert!(
+        napi.starts_with("Kind: napi, to port and measure"),
+        "{napi}"
+    );
+    assert!(napi.contains("--kind wasm --name m-rs-wasm"), "{napi}");
+    assert_eq!(
+        bridge::kind_advice(Kind::Napi, rust_anything::analyze::Bridge::NapiRs, "m-rs"),
+        None
+    );
+    let dir = std::env::temp_dir().join(format!("rust-anything-kind-wasm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outcome = bridge::bridge(&bridge::Options {
+        root: &fixture(),
+        unit: "packages/a/src/util.ts",
+        kind: Some(Kind::Wasm),
+        out: Some(dir.clone()),
+        name: Some("util-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Kind: wasm, to ship")
+                && n.contains("--kind napi --name util-rs-napi")),
+        "{:?}",
+        outcome.notes
+    );
+}
+
+#[test]
+fn refresh_drops_a_batch_the_port_can_no_longer_serve() {
+    let dir = bridged("no-batch");
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "pub fn count(text: String) -> f64 { text.matches(' ').count() as f64 }\n\
+         pub fn words(text: String) -> Vec<String> { vec![text] }\n",
+    )
+    .unwrap();
+    bridge::add_batches(&dir, &["count:text".into()]).unwrap();
+    assert!(
+        std::fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap()
+            .contains("mimalloc::MiMalloc")
+    );
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "pub fn count(text: String) -> Vec<String> { vec![text] }\n\
+         pub fn words(text: String) -> Vec<String> { vec![text] }\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", bridge::refresh(&dir).unwrap_err());
+    assert!(err.contains("batch `count:text`"), "{err}");
+    assert!(err.contains("--no-batch count"), "{err}");
+
+    let unknown = bridge::drop_batches(&dir, &["words".into()]).unwrap_err();
+    assert!(
+        format!("{unknown:#}").contains("names no batch of this crate (batches: count:text)"),
+        "{unknown:#}"
+    );
+    assert_eq!(Manifest::load(&dir).unwrap().batches.len(), 1);
+
+    let r = bridge::drop_batches(&dir, &["count".into()]).unwrap();
+    assert!(Manifest::load(&dir).unwrap().batches.is_empty());
+    let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert!(!lib.contains("CountBatch"), "{lib}");
+    assert!(lib.contains("mimalloc::MiMalloc"), "{lib}");
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert!(r.allocator.is_none(), "{:?}", r.allocator);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn batches_keep_items_in_rust() {
     let dir = bridged("batch");
     std::fs::write(
@@ -4415,25 +4734,61 @@ fn batches_use_the_chosen_allocator() {
     assert!(read(&dir, "Cargo.toml").contains("rusty_alloc-api"));
     std::fs::remove_dir_all(&dir).unwrap();
 
-    // Without batches there is no global allocator to choose.
     let dir = std::env::temp_dir().join(format!("rust-anything-alloc-none-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    bridge::bridge(&bridge::Options {
-        root: &fixture(),
-        unit: "packages/a/src/util.ts",
-        kind: Some(Kind::Napi),
-        out: Some(dir.clone()),
-        name: None,
-        force: false,
-        keep: Vec::new(),
-        lang: None,
-        batch: Vec::new(),
-        as_json: Vec::new(),
-        allocator: bridge::Allocator::RustyAlloc,
-    })
+    let bridged = |allocator| {
+        let _ = std::fs::remove_dir_all(&dir);
+        bridge::bridge(&bridge::Options {
+            root: &fixture(),
+            unit: "packages/a/src/util.ts",
+            kind: Some(Kind::Napi),
+            out: Some(dir.clone()),
+            name: None,
+            force: false,
+            keep: Vec::new(),
+            lang: None,
+            batch: Vec::new(),
+            as_json: Vec::new(),
+            allocator,
+        })
+        .unwrap();
+    };
+    bridged(bridge::Allocator::RustyAlloc);
+    let lib = read(&dir, "src/lib.rs");
+    assert!(
+        lib.contains(
+            "#[cfg(feature = \"global-allocator\")]\n#[global_allocator]\nstatic GLOBAL: rusty_alloc_api::RustyAlloc"
+        ),
+        "{lib}"
+    );
+    let cargo = read(&dir, "Cargo.toml");
+    assert!(cargo.contains("rusty_alloc-api"), "{cargo}");
+    assert!(!cargo.contains("rayon"), "{cargo}");
+    assert!(
+        cargo.contains("default = [\"global-allocator\"]\nglobal-allocator = []")
+            || cargo.contains("global-allocator = []\ndefault = [\"global-allocator\"]"),
+        "{cargo}"
+    );
+    bridged(bridge::Allocator::Mimalloc);
+    assert!(read(&dir, "src/lib.rs").contains("static GLOBAL: mimalloc::MiMalloc"));
+    assert!(read(&dir, "Cargo.toml").contains(mimalloc));
+
+    let old_lib = read(&dir, "src/lib.rs");
+    let start = old_lib.find("/// mimalloc").unwrap();
+    let end = old_lib.find("mimalloc::MiMalloc;\n").unwrap() + "mimalloc::MiMalloc;\n".len();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        format!("{}{}", &old_lib[..start], &old_lib[end..]),
+    )
     .unwrap();
-    assert!(!read(&dir, "src/lib.rs").contains("global_allocator"));
-    assert!(!read(&dir, "Cargo.toml").contains("rusty_alloc"));
+    let refreshed = bridge::refresh(&dir).unwrap();
+    let said = refreshed.allocator.unwrap_or_default();
+    assert!(
+        said.contains("now uses mimalloc as its global allocator"),
+        "{said}"
+    );
+    assert!(read(&dir, "src/lib.rs").contains("static GLOBAL: mimalloc::MiMalloc"));
+    assert_eq!(bridge::refresh(&dir).unwrap().allocator, None);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -5849,4 +6204,74 @@ fn a_batch_index_that_returns_code_units_is_checked_on_every_recorded_result() {
         "{batch:?}"
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn bench_counts_the_originals_runtime_calls_and_times_a_baseline_before_the_port() {
+    if !common::have("node") {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "rust-anything-ts-bench-counts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.mts"),
+        "export function words(s: string): number { return (s.match(/\\w+/g) || []).length; }\n\
+         export function stamp(n: number): string { return new Date(n).toISOString(); }\n",
+    )
+    .unwrap();
+    let dir = root.join("bridge");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "main.mts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join(harness::CASES),
+        "{\"fn\":\"words\",\"args\":[\"a b\"],\"ok\":2}\n{\"fn\":\"stamp\",\"args\":[0],\"ok\":\"1970-01-01T00:00:00.000Z\"}\n",
+    )
+    .unwrap();
+    let opts = harness::BenchOptions {
+        crate_dir: &dir,
+        min_ms: 1,
+        resolve_from: None,
+        node_args: &[],
+    };
+    let baseline = harness::baseline(&opts, true);
+    std::fs::write(
+        dir.join("index.cjs"),
+        "exports.words = (s) => (s.match(/\\w+/g) || []).length\nexports.stamp = (n) => new Date(n).toISOString()\n",
+    )
+    .unwrap();
+    common::mark_built(&dir);
+    let rows = harness::bench_with(&opts, true);
+    std::fs::remove_dir_all(root).unwrap();
+    let baseline = baseline.unwrap();
+    let names: Vec<&str> = baseline.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["words", "stamp"]);
+    assert!(baseline.iter().all(|r| r.original_ns > 0.0), "{baseline:?}");
+    assert_eq!(
+        baseline[0].original_calls.get("regex"),
+        Some(&3.0),
+        "{baseline:?}"
+    );
+    let rows = rows.unwrap();
+    let words = &rows[0].original_calls;
+    assert_eq!(words.get("regex"), Some(&3.0), "{rows:?}");
+    assert_eq!(words.get("Date"), None, "{rows:?}");
+    let stamp = &rows[1].original_calls;
+    assert_eq!(stamp.get("Date"), Some(&1.0), "{rows:?}");
+    assert_eq!(stamp.get("regex"), None, "{rows:?}");
 }

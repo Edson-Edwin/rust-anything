@@ -2,6 +2,7 @@
 
 pub mod deps;
 pub mod discover;
+pub mod engines;
 pub mod exports;
 pub mod jsdoc;
 pub mod scan;

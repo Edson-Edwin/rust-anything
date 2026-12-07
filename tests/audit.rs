@@ -224,7 +224,7 @@ fn log_shows_forced_switches_and_map_shows_the_last_switch_per_port() {
     let (repo, crate_dir) = bridged("read");
     let map = port_map::map(&repo, &[]).unwrap();
     assert!(map.ports[0].last_change.is_none());
-    assert!(port_map::markdown(&map).contains("| Last change |"));
+    assert!(port_map::markdown(&map).contains("- **Last change:** none\n"));
 
     cli(&["enable", "--force"], &crate_dir);
     let text = cli(&["log"], &repo);

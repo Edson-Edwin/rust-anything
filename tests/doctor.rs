@@ -24,7 +24,7 @@ fn doctor_json_lists_every_check_with_a_fix_for_each_problem() {
     for c in checks {
         let status = c["status"].as_str().expect("a status");
         assert!(
-            ["ok", "missing", "outdated", "foreign", "unknown"].contains(&status),
+            ["ok", "missing", "outdated", "foreign", "unknown", "warn"].contains(&status),
             "{c}"
         );
         assert!(c["name"].is_string() && c["detail"].is_string(), "{c}");
@@ -43,6 +43,8 @@ fn doctor_json_lists_every_check_with_a_fix_for_each_problem() {
         "java",
         "php",
         "mcp server",
+        "mcp on PATH",
+        "test environment",
     ] {
         assert!(names.contains(&name), "no {name} check in {names:?}");
     }

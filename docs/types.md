@@ -36,7 +36,7 @@ Types are read from the annotations. Local type aliases are resolved first.
 | `Record<string, number>`, `Map<string, number>`, `{ x: number }` | `serde_json::Value` | |
 | `string \| number` | `serde_json::Value` | |
 | `(x: number) => number`, `Function` | refused | takes or returns a function |
-| `RegExp` | refused | takes or returns a RegExp |
+| `RegExp` | `crate::js::RegExp` | its `source` and `flags`, below |
 | `Iterator<number>`, `Generator<number>` | refused | a lazy iterator |
 
 A parameter with no annotation takes its JSDoc type, else the type of its default, else
@@ -59,7 +59,21 @@ source.
 | `{...string}` | refused | takes a rest parameter |
 | `{Object.<string, number>}`, `{Object}`, `{*}` | `serde_json::Value` | |
 | `{function(string): number}` | `serde_json::Value` | not read: the parameter counts as untyped |
-| `{RegExp}` | refused | takes or returns a RegExp |
+| `{RegExp}` | `crate::js::RegExp` | its `source` and `flags`, below |
+
+### RegExp
+
+A `RegExp` crosses as data, not as a compiled pattern: `crate::js::RegExp` in the crate's `js.rs`
+is a plain struct of `source: String` and `flags: String` (`/a+/gi` is `source: "a+"`,
+`flags: "gi"`), which the port compiles with the regex engine it chooses. Both ways it travels as
+the marker `{"$regexp": {"source": "a+", "flags": "gi"}}`: in recordings (`cases.jsonl`), on the
+JSON path of `index.cjs` and on the binary wire (as JSON text, tag 8), and `index.cjs` makes a
+`new RegExp(source, flags)` of a result. A `RegExp` inside a structured value reaches a port that
+takes `serde_json::Value` as that marker; `js::RegExp::from_value` reads it and `to_value` writes
+one. `lastIndex` and other own properties do not cross. A port that takes the user's pattern must
+reproduce the original's engine on it (V8's syntax, its errors and its matching): `bridge` says so
+for each such parameter, and a [domain](../skills/rust-anything/languages/typescript.md#declare-the-domain)
+narrows what `record`, `fuzz` and `gate` draw for it.
 
 ## Python
 

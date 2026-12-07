@@ -251,6 +251,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 

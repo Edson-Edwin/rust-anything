@@ -19,14 +19,16 @@ const CONTEXT: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct At {
-    /// `return`, `throw`, `return vs throw`, `call N`, or a replay field (`status`, `body`, ...).
+    /// `return`, `throw`, `return vs throw`, `engine limit`, `call N`, or a replay field
+    /// (`status`, `body`, ...).
     pub channel: String,
     /// JSON path of the first difference, `$` for the whole value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// `value`, `type`, `missing key`, `extra key`, `length`, `text`, `lines added`,
-    /// `lines missing`, `trailing newline`, `binary`, `no response`, or `<expected>→<actual>` for
-    /// a status.
+    /// `lines missing`, `trailing newline`, `binary`, `no response`, `marker not revived`,
+    /// `object read as a marker`, what ran out at an `engine limit` (`stack overflow`,
+    /// `out of memory`, `string too long`), or `<expected>→<actual>` for a status.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
@@ -215,6 +217,62 @@ fn strings_match(expected: &str, actual: &str) -> bool {
     expected == actual || (expected.contains("[..]") && crate::app::line_matches(expected, actual))
 }
 
+/// What each wire marker (`{"$bigint": "12"}`) stands for in the original.
+const MARKERS: [(&str, &str); 10] = [
+    ("$undefined", "undefined"),
+    ("$num", "number"),
+    ("$bigint", "bigint"),
+    ("$utf16", "string"),
+    ("$map", "Map"),
+    ("$set", "Set"),
+    ("$date", "Date"),
+    ("$bytes", "Uint8Array"),
+    ("$buffer", "Buffer"),
+    ("$typed", "typed array"),
+];
+
+/// The value a one-key wire marker object stands for (`bigint` for `{"$bigint": "0"}`).
+fn marker(v: &Value) -> Option<&'static str> {
+    let map = v.as_object().filter(|m| m.len() == 1)?;
+    let key = map.keys().next()?;
+    MARKERS
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, stands_for)| *stands_for)
+}
+
+/// A plain object the codec escaped because it has a marker's shape: `{"$object": {"$bigint": "0"}}`.
+fn escaped_marker(v: &Value) -> Option<&'static str> {
+    let map = v.as_object().filter(|m| m.len() == 1)?;
+    marker(map.get("$object")?)
+}
+
+/// One side is a wire marker and the other the plain object with its shape: the glue passed the
+/// marker on as an object instead of turning it into the value (or the other way round).
+fn marker_mixup(expected: &Value, actual: &Value, path: &str) -> Option<At> {
+    let (kind, expected_type, actual_type) = match (
+        marker(expected),
+        escaped_marker(actual),
+        escaped_marker(expected),
+        marker(actual),
+    ) {
+        (Some(stands_for), Some(_), _, _) => ("marker not revived", stands_for, "object"),
+        (_, _, Some(_), Some(stands_for)) => ("object read as a marker", "object", stands_for),
+        _ => return None,
+    };
+    Some(At {
+        path: Some(path.to_string()),
+        kind: kind.into(),
+        expected_type: Some(expected_type.into()),
+        actual_type: Some(actual_type.into()),
+        context: Some(Context {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        }),
+        ..At::default()
+    })
+}
+
 fn walk(expected: &Value, actual: &Value, path: &str) -> Option<At> {
     let at = |kind: &str| At {
         path: Some(path.to_string()),
@@ -223,6 +281,11 @@ fn walk(expected: &Value, actual: &Value, path: &str) -> Option<At> {
         actual_type: Some(type_name(actual).to_string()),
         ..At::default()
     };
+    if expected != actual
+        && let Some(found) = marker_mixup(expected, actual, path)
+    {
+        return Some(found);
+    }
     match (expected, actual) {
         (Value::String(e), Value::String(a)) => {
             if strings_match(e, a) {
@@ -316,9 +379,90 @@ fn same_object_order(expected: &Value, actual: &Value) -> bool {
     }
 }
 
+/// Error classes that mean the original's runtime ran out of a resource, not that its code
+/// decided to throw, with what ran out.
+const LIMIT_TYPES: [(&str, &str); 9] = [
+    ("RecursionError", "stack overflow"),
+    ("SystemStackError", "stack overflow"),
+    ("StackOverflowError", "stack overflow"),
+    ("InsufficientExecutionStackException", "stack overflow"),
+    ("MemoryError", "out of memory"),
+    ("NoMemoryError", "out of memory"),
+    ("OutOfMemoryError", "out of memory"),
+    ("OutOfMemoryException", "out of memory"),
+    ("InsufficientMemoryException", "out of memory"),
+];
+
+/// Error messages that mean the same, for runtimes that throw a general class.
+const LIMIT_MESSAGES: [(&str, &str); 8] = [
+    ("Maximum call stack size exceeded", "stack overflow"),
+    ("maximum recursion depth exceeded", "stack overflow"),
+    ("stack level too deep", "stack overflow"),
+    ("goroutine stack exceeds", "stack overflow"),
+    ("Maximum function nesting level", "stack overflow"),
+    ("Invalid string length", "string too long"),
+    ("heap out of memory", "out of memory"),
+    ("Allowed memory size of", "out of memory"),
+];
+
+/// What ran out when a recorded result is an error from the original's runtime reaching a limit
+/// (`RangeError: Maximum call stack size exceeded`, `RecursionError`, out of memory): the stack
+/// depth or memory of the machine it was recorded on, which a port need not share.
+pub fn engine_limit(result: &Value) -> Option<&'static str> {
+    let error = result.get("error")?;
+    let text = error.as_str().unwrap_or_default();
+    let class = result
+        .get("error_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    LIMIT_TYPES
+        .iter()
+        .find(|(name, _)| {
+            class == *name
+                || class
+                    .strip_suffix(name)
+                    .is_some_and(|rest| rest.ends_with(['.', ':']))
+                || text == *name
+                || text
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(':'))
+        })
+        .or_else(|| LIMIT_MESSAGES.iter().find(|(m, _)| text.contains(m)))
+        .map(|(_, what)| *what)
+}
+
 /// The first difference between a unit's recorded result and the port's: `{ok}` and `{error}`
 /// results, or a class scenario's list of steps.
 pub fn locate_value(expected: &Value, actual: &Value) -> At {
+    let at = locate_result(expected, actual);
+    match engine_limit(expected) {
+        Some(what) if matches!(at.channel.as_str(), "return" | "throw" | "return vs throw") => At {
+            channel: "engine limit".into(),
+            expected_type: Some("throw".into()),
+            actual_type: Some(
+                if actual.get("error").is_some() {
+                    "throw"
+                } else {
+                    "return"
+                }
+                .into(),
+            ),
+            ..At::new(what)
+        },
+        _ => at,
+    }
+}
+
+/// Whether the original hit an engine limit ([`engine_limit`]) in a recorded result, or in any
+/// call of a class scenario's steps.
+pub fn hit_engine_limit(expected: &Value) -> bool {
+    match expected {
+        Value::Array(steps) => steps.iter().any(|s| engine_limit(s).is_some()),
+        _ => engine_limit(expected).is_some(),
+    }
+}
+
+fn locate_result(expected: &Value, actual: &Value) -> At {
     if let (Value::Array(e), Value::Array(a)) = (expected, actual) {
         let differs = |i: &usize| e[*i] != a[*i];
         let n = e.len().min(a.len());
@@ -536,15 +680,54 @@ impl Builder {
     }
 }
 
+fn at_of(m: &Value) -> At {
+    serde_json::from_value::<At>(m["at"].clone())
+        .unwrap_or_else(|_| locate_value(&m["expected"], &m["actual"]))
+}
+
 /// The distinct differences among a unit's mismatches, most cases first.
 pub fn group_mismatches(mismatches: &[Value]) -> Vec<Group> {
     let mut b = Builder { groups: Vec::new() };
     for (i, m) in mismatches.iter().enumerate() {
-        let at = serde_json::from_value::<At>(m["at"].clone())
-            .unwrap_or_else(|_| locate_value(&m["expected"], &m["actual"]));
-        b.add(m["fn"].as_str(), &at, i, || m.clone());
+        b.add(m["fn"].as_str(), &at_of(m), i, || m.clone());
     }
     b.finish()
+}
+
+/// The id of the group a unit's mismatch belongs to, as [`group_mismatches`] gives it.
+pub fn group_of(m: &Value) -> String {
+    let at = at_of(m);
+    let path = at.path.as_deref().map(without_indices);
+    group_id(m["fn"].as_str(), &at, path.as_deref())
+}
+
+/// The first `n` mismatches of the group `id`.
+pub fn examples<'a>(mismatches: &'a [Value], id: &str, n: usize) -> Vec<&'a Value> {
+    mismatches
+        .iter()
+        .filter(|m| group_of(m) == id)
+        .take(n)
+        .collect()
+}
+
+/// The first `first` mismatches and up to `per_group` more of each group, in their order, each
+/// with the id of its group: what `last-diff.json` keeps, so every difference can be looked at.
+pub fn sampled(mismatches: &[Value], first: usize, per_group: usize) -> Vec<Value> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (i, m) in mismatches.iter().enumerate() {
+        let id = group_of(m);
+        let n = seen.entry(id.clone()).or_default();
+        if i < first || *n < per_group {
+            *n += 1;
+            let mut m = m.clone();
+            if let Value::Object(map) = &mut m {
+                map.insert("group".into(), Value::String(id));
+            }
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// The distinct differences among an app replay's failing cases, most cases first.
@@ -772,6 +955,110 @@ mod tests {
         );
         assert_eq!(at.channel, "call 2");
         assert_eq!(at.path.as_deref(), Some("$"));
+    }
+
+    /// Maskito port: the binary wire handed back `{"$bigint":"0"}` as a plain object, and `diff`
+    /// called it `return $.$bigint (missing key)`, which sent the agent to its port, not the glue.
+    #[test]
+    fn a_marker_the_glue_passed_on_as_an_object_is_named() {
+        let at = locate_value(
+            &json!({ "ok": { "$bigint": "0" } }),
+            &json!({ "ok": { "$object": { "$bigint": "0" } } }),
+        );
+        assert_eq!(at.label(), "return $ (marker not revived)");
+        assert_eq!(at.expected_type.as_deref(), Some("bigint"));
+        assert_eq!(at.actual_type.as_deref(), Some("object"));
+        let at = locate_value(
+            &json!({ "ok": { "when": { "$date": "2020-01-01T00:00:00.000Z" } } }),
+            &json!({ "ok": { "when": { "$object": { "$date": "2020-01-01T00:00:00.000Z" } } } }),
+        );
+        assert_eq!(at.label(), "return $.when (marker not revived)");
+        assert_eq!(at.expected_type.as_deref(), Some("Date"));
+        let at = locate_value(
+            &json!({ "ok": { "$object": { "$set": [] } } }),
+            &json!({ "ok": { "$set": [] } }),
+        );
+        assert_eq!(at.label(), "return $ (object read as a marker)");
+        let at = locate_value(
+            &json!({ "ok": { "$bigint": "1" } }),
+            &json!({ "ok": { "$bigint": "2" } }),
+        );
+        assert_eq!(at.label(), "return $.$bigint (value)");
+    }
+
+    /// Maskito port: the original recursed until V8 threw `Maximum call stack size exceeded` on
+    /// one generated input; that difference is the engine's, and is named as its own kind.
+    #[test]
+    fn an_engine_limit_of_the_original_is_its_own_kind() {
+        let stack =
+            json!({ "error": "Maximum call stack size exceeded", "error_type": "RangeError" });
+        let at = locate_value(&stack, &json!({ "ok": "12" }));
+        assert_eq!(at.label(), "engine limit (stack overflow)");
+        assert_eq!(at.actual_type.as_deref(), Some("return"));
+        let at = locate_value(&stack, &json!({ "error": "boom", "error_type": "Error" }));
+        assert_eq!(at.label(), "engine limit (stack overflow)");
+        for (result, what) in [
+            (
+                json!({ "error": "RecursionError: maximum recursion depth exceeded" }),
+                "stack overflow",
+            ),
+            (
+                json!({ "error": "stack level too deep", "error_type": "SystemStackError" }),
+                "stack overflow",
+            ),
+            (
+                json!({ "error": "x", "error_type": "java.lang.OutOfMemoryError" }),
+                "out of memory",
+            ),
+            (json!({ "error": "MemoryError" }), "out of memory"),
+            (
+                json!({ "error": "Invalid string length", "error_type": "RangeError" }),
+                "string too long",
+            ),
+        ] {
+            assert_eq!(
+                engine_limit(&result),
+                if what.is_empty() { None } else { Some(what) },
+                "{result}"
+            );
+        }
+        assert_eq!(
+            engine_limit(&json!({ "error": "MemoryErrorHandler failed" })),
+            None
+        );
+        assert_eq!(
+            engine_limit(&json!({ "error": "Invalid array length", "error_type": "RangeError" })),
+            None
+        );
+        assert_eq!(
+            engine_limit(&json!({ "ok": "Maximum call stack size exceeded" })),
+            None
+        );
+        let at = locate_value(
+            &json!({ "error": "Maximum call stack size exceeded", "error_type": "RangeError", "stdout": "a" }),
+            &json!({ "error": "Maximum call stack size exceeded", "error_type": "RangeError", "stdout": "b" }),
+        );
+        assert_eq!(at.channel, "stdout");
+        assert!(hit_engine_limit(&json!([{ "ok": true }, stack])));
+    }
+
+    #[test]
+    fn last_diff_keeps_examples_of_every_group() {
+        let m = |f: &str, i: usize| json!({ "fn": f, "args": [i], "expected": { "ok": 1 }, "actual": { "ok": 2 } });
+        let mismatches: Vec<Value> = (0..30)
+            .map(|i| m("f", i))
+            .chain((0..5).map(|i| m("g", i)))
+            .collect();
+        let kept = sampled(&mismatches, 20, 3);
+        assert_eq!(kept.len(), 23);
+        let g = group_of(&mismatches[30]);
+        assert_eq!(kept.iter().filter(|k| k["group"] == g.as_str()).count(), 3);
+        assert_eq!(kept[22]["args"], json!([2]));
+        let groups = group_mismatches(&mismatches);
+        assert!(groups.iter().any(|x| x.id == g));
+        let shown = examples(&mismatches, &g, 2);
+        assert_eq!(shown.len(), 2);
+        assert!(shown.iter().all(|x| x["fn"] == "g"));
     }
 
     #[test]

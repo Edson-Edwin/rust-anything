@@ -214,7 +214,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest, ignore_key_order: bool) -> Re
         .env("PYTHONDONTWRITEBYTECODE", "1");
     crate::pin::apply(&mut cmd, crate_dir)?;
     crate::enable::original_only(&mut cmd, &Manifest::load(crate_dir)?);
-    run(&mut cmd)?;
+    crate::harness::watched(&mut cmd, &crate_dir.join(WORK_DIR), &cases, "python")?;
     crate::harness::read_result(crate_dir, &out, "python")
 }
 
@@ -901,10 +901,14 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
     sort = key_order == "sort"
     messages = error_text == "messages"
     summary = {"total": 0, "passed": 0, "failed": 0, "missing": [], "mismatches": [], "legacy_cases": 0}
+    progress = os.environ.get("RUST_ANYTHING_PROGRESS")
+    progress = os.open(progress, os.O_WRONLY | os.O_APPEND | os.O_CREAT) if progress else None
     for index, line in enumerate(open(cases_path, encoding="utf-8")):
         if not line.strip():
             continue
         c = json.loads(line)
+        if progress is not None:
+            os.write(progress, b"%d\n" % summary["total"])
         summary["total"] += 1
         name_ = c.get("class") or c["fn"]
         if not hasattr(mod, name_):
@@ -946,6 +950,8 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
         else:
             summary["failed"] += 1
             summary["mismatches"].append({"fn": name_, "args": shown_args(c), "expected": expected, "actual": actual})
+    if progress is not None:
+        os.write(progress, b"end\n")
     json.dump(summary, open(out_path, "w", encoding="utf-8"), ensure_ascii=False)
 
 
@@ -1051,6 +1057,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 

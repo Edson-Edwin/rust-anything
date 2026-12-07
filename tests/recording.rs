@@ -500,12 +500,12 @@ fn js_test_calls_are_captured_with_the_codec_record_uses() {
         .unwrap()
         .replace(r#","post":true"#, "");
     std::fs::remove_dir_all(&root).unwrap();
-    // Values `dec` cannot give back (a function, symbol, cycle, RegExp, Error, URL, ArrayBuffer,
+    // Values `dec` cannot give back (a function, symbol, cycle, Error, URL, ArrayBuffer,
     // boxed string, or anything with `toJSON`, also nested) leave their call out; functions of
     // the unit named like the codec's `enc` and `looksLikeMarker` are still wrapped, and one
     // named `Buffer` does not stop the codec from telling a `Buffer`.
-    assert!(printed.contains("Captured 10 calls"), "{printed}\n{inputs}");
-    assert_eq!(inputs.matches(r#"{"fn":"kind""#).count(), 1, "{inputs}");
+    assert!(printed.contains("Captured 12 calls"), "{printed}\n{inputs}");
+    assert_eq!(inputs.matches(r#"{"fn":"kind""#).count(), 3, "{inputs}");
     // Replayed through `dec`, each captured input gives the original what the test passed.
     for line in [
         r#"{"fn":"hex","args":[{"$buffer":[104,105]}],"ok":"6869"}"#,
@@ -518,6 +518,8 @@ fn js_test_calls_are_captured_with_the_codec_record_uses() {
         r#"{"fn":"enc","args":["a"],"ok":"a!"}"#,
         r#"{"fn":"looksLikeMarker","args":["b"],"ok":"b?"}"#,
         r#"{"fn":"kind","args":[[0]],"ok":"[object Array]"}"#,
+        r#"{"fn":"kind","args":[{"$regexp":{"source":"a","flags":""}}],"ok":"[object RegExp]"}"#,
+        r#"{"fn":"kind","args":[{"r":{"$regexp":{"source":"a","flags":""}}}],"ok":"[object Object]"}"#,
     ] {
         assert!(cases.contains(line), "{line}\n{cases}");
     }
@@ -1495,6 +1497,78 @@ fn a_changed_helper_makes_the_recording_stale() {
     }
 }
 
+/// Issue #1884 (I34): a file the original loads in a way the import walk does not follow (here a
+/// `package.json` subpath import) was neither
+/// fingerprinted nor counted by `size`. `record` now takes the files the cases ran from V8
+/// coverage, says which ones the walk missed, and a change to one makes the recording stale.
+#[test]
+fn a_file_only_the_coverage_finds_is_fingerprinted_and_named() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "ran",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"calc\", \"version\": \"0.1.0\", \"type\": \"module\", \"imports\": {\"#double\": \"./plugins/double.ts\"}}\n",
+            ),
+            (
+                "calc.ts",
+                "import { double } from '#double'\n\nexport function calc(n: number): number {\n  return double(n) + 1\n}\n",
+            ),
+            (
+                "plugins/double.ts",
+                "export function double(n: number): number {\n  return n * 2\n}\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = common::cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "calc.ts".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    let warned = run(&["record".as_ref(), crate_dir.as_os_str()]);
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir.join(recording::RECORDED_FROM)).unwrap(),
+    )
+    .unwrap();
+    let manifest = Manifest::load(&crate_dir).unwrap();
+    let fresh = recording::stale(&crate_dir, &manifest);
+    std::fs::write(
+        root.join("plugins/double.ts"),
+        "export function double(n: number): number {\n  return n * 3\n}\n",
+    )
+    .unwrap();
+    let changed = recording::stale(&crate_dir, &manifest);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        saved["ran"],
+        serde_json::json!(["calc.ts", "plugins/double.ts"]),
+        "{saved}"
+    );
+    assert!(
+        warned.contains(
+            "the recorded cases ran 1 file that the import walk does not reach from calc.ts \
+             (plugins/double.ts)"
+        ),
+        "{warned}"
+    );
+    assert_eq!(fresh, None);
+    assert!(
+        changed.is_some_and(|why| why.contains("plugins/double.ts (imported)")),
+        "a file the cases ran changed and the recording stayed fresh"
+    );
+}
+
 /// Review of the Maskito port: the fingerprint's import walk tried other files than `record`'s
 /// resolve hook, so a `.mts` file the recording loaded through `./double.js` or `./inc.mjs` was
 /// not covered, and editing it left the recording fresh.
@@ -1835,5 +1909,180 @@ fn record_from_tests_reports_capture_byte_cap_from_env() {
     assert!(
         stdout.contains("capture stopped at 4 KiB: later calls were not sampled"),
         "{stdout}"
+    );
+}
+
+#[test]
+fn record_saves_its_invocation_and_record_again_repeats_it() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "again",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"inv\", \"type\": \"module\"}\n",
+            ),
+            (
+                "inv.ts",
+                "export function inverse(x: number): number {\n  if (x === 0) throw new RangeError('zero')\n  return 1 / x\n}\n",
+            ),
+            ("inputs.jsonl", "{\"fn\": \"inverse\", \"args\": [0]}\n"),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        common::cli().current_dir(cwd).args(args).output().unwrap()
+    };
+    let bridged = run(&root, &["bridge", ".", "inv.ts", "--out", "port"]);
+    assert!(bridged.status.success(), "{bridged:?}");
+    let args = [
+        "record",
+        "port",
+        "--count",
+        "3",
+        "--inputs",
+        "inputs.jsonl",
+        "--messages",
+    ];
+    let first = run(&root, &args);
+    assert!(first.status.success(), "{first:?}");
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir.join(recording::RECORDED_FROM)).unwrap(),
+    )
+    .unwrap();
+    let cases = std::fs::read_to_string(crate_dir.join("cases.jsonl")).unwrap();
+    std::fs::remove_file(crate_dir.join("cases.jsonl")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir.join("rust-anything.json")).unwrap(),
+    )
+    .unwrap();
+    manifest["messages"] = serde_json::json!(false);
+    std::fs::write(crate_dir.join("rust-anything.json"), manifest.to_string()).unwrap();
+    let again = run(&crate_dir, &["record", "--again"]);
+    let replayed = std::fs::read_to_string(crate_dir.join("cases.jsonl")).unwrap_or_default();
+    let messages = Manifest::load(&crate_dir).map(|m| m.messages);
+    let refused = run(&root, &["record", "port", "--again", "--count", "5"]);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        saved["invocation"]["args"],
+        serde_json::json!(args),
+        "{saved}"
+    );
+    assert_eq!(saved["invocation"]["cwd"], "..", "{saved}");
+    assert!(saved["locale"].is_object(), "{saved}");
+    assert!(saved["runtime"]["v8"].is_string(), "{saved}");
+    assert!(saved["runtime"]["icu"].is_string(), "{saved}");
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains(
+            "Recording again: rust-anything record port --count 3 --inputs inputs.jsonl --messages"
+        ),
+        "{again:?}"
+    );
+    assert_eq!(replayed, cases, "the same flags record the same cases");
+    assert!(
+        cases.contains("\"args\":[0]"),
+        "the inputs were read: {cases}"
+    );
+    assert!(messages.unwrap(), "--messages was applied again");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("takes no others (--count given)"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn record_summarizes_each_function_and_warns_when_one_mostly_throws() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "summary",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"sum\", \"type\": \"module\"}\n",
+            ),
+            (
+                "sum.ts",
+                "export function next(n: number): number {\n  return n + 1\n}\n\nexport function three(s: string): number {\n  if (s.length !== 3) throw new TypeError('need three letters')\n  return 3\n}\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let bridged = common::cli()
+        .arg("bridge")
+        .arg(&root)
+        .arg("sum.ts")
+        .arg("--out")
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let recorded = common::cli()
+        .arg("record")
+        .arg(&crate_dir)
+        .args(["--count", "30"])
+        .output()
+        .unwrap();
+    let stats = common::cli()
+        .arg("cases")
+        .arg(&crate_dir)
+        .arg("--stats")
+        .output()
+        .unwrap();
+    let json = common::cli()
+        .arg("cases")
+        .arg(&crate_dir)
+        .args(["--stats", "--json"])
+        .output()
+        .unwrap();
+    let mut lines = std::fs::read_to_string(crate_dir.join("cases.jsonl")).unwrap();
+    lines.push_str("{\"fn\":\"three\",\"args\":[\"ab\"],\"error\":\"x\\ud800y\"}\n");
+    std::fs::write(crate_dir.join("cases.jsonl"), &lines).unwrap();
+    let broken = common::cli().arg("cases").arg(&crate_dir).output().unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    let printed = String::from_utf8_lossy(&recorded.stdout);
+    assert!(
+        printed
+            .lines()
+            .any(|l| l.starts_with("  next: ") && l.ends_with("cases, none threw")),
+        "{printed}"
+    );
+    let three = printed
+        .lines()
+        .find(|l| l.starts_with("  three: "))
+        .unwrap_or_else(|| panic!("{printed}"));
+    assert!(three.contains(" threw ("), "{printed}");
+    assert!(
+        printed.contains(" x TypeError: need three letters"),
+        "{printed}"
+    );
+    assert!(printed.contains("Warning: `three` threw on "), "{printed}");
+    assert!(!printed.contains("Warning: `next`"), "{printed}");
+    assert!(stats.status.success(), "{stats:?}");
+    let stats = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.contains("three (function): "), "{stats}");
+    assert!(stats.contains("  args[0]: string "), "{stats}");
+    assert!(stats.contains("  errors: TypeError "), "{stats}");
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let three = json["stats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "three")
+        .unwrap();
+    assert!(three["args"][0]["string"].as_u64().unwrap() > 0, "{json}");
+    assert_eq!(json["warnings"].as_array().unwrap().len(), 1, "{json}");
+    assert!(!broken.status.success());
+    let error = String::from_utf8_lossy(&broken.stderr);
+    let line = lines.lines().count();
+    assert!(
+        error.contains(&format!("cases.jsonl:{line}:")) && error.contains("function `three`"),
+        "{error}"
     );
 }

@@ -1165,6 +1165,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let rs = lib_rs(&m, &crate::codegen::PortApi::default()).unwrap();
         assert!(rs.contains("fn resolve_exception("), "{rs}");
@@ -1208,6 +1209,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let rb = shadow(&m, &format!("{}_native", m.lib_name()));
         let start = rb.find("Tiny::Calc.singleton_class.prepend").unwrap();
@@ -1276,6 +1278,7 @@ end)";
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let rb = shadow(&m, "check_native");
         let report = &rb[rb.find("def report(").unwrap()..];
@@ -1371,6 +1374,7 @@ end)";
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let dir = std::env::temp_dir().join(format!(
             "rust-anything-ruby-shadow-{name}-{}",
@@ -1458,6 +1462,7 @@ end)";
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(
             "/// Port of `Raft::Words.append`.\npub fn append(after: &mut Vec<String>, word: String) -> \
@@ -1605,6 +1610,7 @@ end)";
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(
             "pub fn pong() -> Result<String, String> { Ok(\"pong\".into()) }\n\
@@ -1640,6 +1646,7 @@ end)";
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(
             "pub fn append(after: &mut Vec<String>, word: String) -> Result<i64, String> {\n\

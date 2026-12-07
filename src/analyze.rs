@@ -17,6 +17,14 @@ use crate::ts::deps::{self, Fit};
 use crate::ts::discover::{self, FileKind, Package, Workspace};
 use crate::ts::scan::{self, FileFacts, Platform};
 
+mod next;
+mod scope;
+mod seam;
+
+pub use next::Next;
+pub use scope::{LeftOut, PackageScope, Reason, Scope, ScopeReport};
+pub use seam::SeamItem;
+
 /// Version of the JSON output. Bump on any breaking change to its shape.
 pub const SCHEMA: &str = "rust-anything/analyze@1";
 const SAMPLES_PER_RISK: usize = 3;
@@ -135,6 +143,12 @@ pub struct Report {
     /// Problems with the input itself, such as every source file being excluded by ignore rules.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seam: Vec<SeamItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<Next>,
 }
 
 /// How the warning for a folder with no source of a supported language starts; the folder follows.
@@ -220,6 +234,16 @@ pub struct UnitReport {
     /// The notes that explain `status` when it is blocked or keep, for `map`.
     #[serde(skip)]
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seam: usize,
+    #[serde(skip)]
+    pub unresolved_imports: Vec<(String, String)>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -271,6 +295,9 @@ struct UnitBuild {
     parse_error_files: Vec<usize>,
     direct_tests: usize,
     fan_in: usize,
+    merged: Vec<String>,
+    unresolved_imports: Vec<(String, String)>,
+    left_out: BTreeSet<String>,
 }
 
 /// Compiled or packaged files: what someone may point `analyze` at instead of source.
@@ -368,6 +395,19 @@ pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
 }
 
 pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report> {
+    analyze_inner(root, requested_lang, &Scope::everything(), false)
+}
+
+pub fn analyze_scoped(root: &Path, requested_lang: Option<Lang>, scope: &Scope) -> Result<Report> {
+    analyze_inner(root, requested_lang, scope, true)
+}
+
+fn analyze_inner(
+    root: &Path,
+    requested_lang: Option<Lang>,
+    scope: &Scope,
+    plan: bool,
+) -> Result<Report> {
     let lang = requested_lang.unwrap_or_else(|| Lang::detect(root));
     if !root
         .try_exists()
@@ -438,7 +478,7 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
             f
         }));
     }
-    let mut report = build(root, &ws, &facts, lang, requested_lang);
+    let (mut report, seam_input) = build(root, &ws, &facts, lang, requested_lang, scope)?;
     if !not_utf8.is_empty() {
         let (what, them) = if not_utf8.len() == 1 {
             ("1 source file is", "it")
@@ -497,7 +537,13 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
             detected.name()
         );
     }
-    check_bridgeable(root, &mut report, lang);
+    check_bridgeable(root, &mut report, lang, seam_input);
+    if plan {
+        if lang == Lang::Ts {
+            report.warnings.extend(crate::ts::engines::check(root));
+        }
+        report.next = next::steps(&report);
+    }
     Ok(report)
 }
 
@@ -610,9 +656,9 @@ struct Kept {
 /// Counts each unit's exports that can cross a bridge, with the rules `bridge` applies. A unit
 /// whose exports are all JS-shaped (plugin objects, callbacks) cannot be ported without an API
 /// change: it is marked `caution` and left out of `start_here`.
-fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
-    use crate::ts::exports::exported_classes;
+fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang, seam_input: Option<seam::Input>) {
     crate::profile::use_project_types(root, lang);
+    let mut ts_memo: BTreeMap<String, Vec<seam::Def>> = BTreeMap::new();
     // Every file of every unit reaches the same barrels and workspace packages: parse each once.
     let mut type_cache = crate::bridge::TypeCache::default();
     let mut outside_index = None;
@@ -654,21 +700,12 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
                     .count();
                 continue;
             }
-            let Some((text, _)) = read_source(&root.join(file)) else {
+            let Some(defs) = ts_defs(root, file, &mut type_cache) else {
                 continue;
             };
-            let types = crate::bridge::types_in_scope_cached(root, file, &text, &mut type_cache);
-            // A component's markup is not TypeScript: count from its `<script>` blocks, as the scan does.
-            let code = crate::ts::script_of(file, &text);
-            for f in crate::bridge::ts_functions(root, file, &code, &types) {
-                exports += 1;
-                bridgeable += usize::from(crate::bridge::js_only_reason(&f, &types).is_none());
-            }
-            for class in exported_classes(file, &code) {
-                exports += 1;
-                bridgeable +=
-                    usize::from(crate::bridge::class_reason(&class, &types, true).is_none());
-            }
+            exports += defs.len();
+            bridgeable += defs.iter().filter(|d| d.reason.is_none()).count();
+            ts_memo.insert(file.clone(), defs);
         }
         // The same call chain `bridge` follows: a helper in another unit carries the state it reads
         // (issue #1042), so `bridgeable` has to count the same exports as `bridge`.
@@ -740,6 +777,30 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
             unit.notes.insert(0, note);
         }
     }
+    if let Some(input) = seam_input {
+        let unit_of: BTreeMap<String, String> = report
+            .units
+            .iter()
+            .flat_map(|u| u.files.iter().map(|f| (f.clone(), u.id.clone())))
+            .collect();
+        let mut defs = |file: &str| {
+            ts_memo
+                .get(file)
+                .cloned()
+                .or_else(|| ts_defs(root, file, &mut type_cache))
+                .unwrap_or_default()
+        };
+        report.seam = seam::items(root, &input, &unit_of, &mut defs);
+        for unit in &mut report.units {
+            unit.seam = report
+                .seam
+                .iter()
+                .filter(|item| item.bridgeable && item.unit.as_deref() == Some(unit.id.as_str()))
+                .map(|item| item.at.as_str())
+                .collect::<BTreeSet<_>>()
+                .len();
+        }
+    }
     let summary = &mut report.summary;
     (
         summary.ready,
@@ -757,6 +818,35 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
     }
     report.start_here = start_here(&report.units);
     note_caution_starts(&mut report.units, &report.start_here);
+}
+
+fn ts_defs(
+    root: &Path,
+    file: &str,
+    cache: &mut crate::bridge::TypeCache,
+) -> Option<Vec<seam::Def>> {
+    let (text, _) = read_source(&root.join(file))?;
+    let types = crate::bridge::types_in_scope_cached(root, file, &text, cache);
+    // A component's markup is not TypeScript: count from its `<script>` blocks, as the scan does.
+    let code = crate::ts::script_of(file, &text);
+    let mut out = Vec::new();
+    for f in crate::bridge::ts_functions(root, file, &code, &types) {
+        out.push(seam::Def {
+            reason: crate::bridge::js_only_reason(&f, &types),
+            name: f.name,
+            kind: "function",
+            line: f.line,
+        });
+    }
+    for class in crate::ts::exports::exported_classes(file, &code) {
+        out.push(seam::Def {
+            reason: crate::bridge::class_reason(&class, &types, true),
+            name: class.name.clone(),
+            kind: "class",
+            line: class.line,
+        });
+    }
+    Some(out)
 }
 
 /// A `caution` unit is listed in `start_here` only when too few are ready; the report's table has
@@ -780,7 +870,8 @@ fn build(
     facts: &[Option<FileFacts>],
     lang: Lang,
     requested_lang: Option<Lang>,
-) -> Report {
+    scope: &Scope,
+) -> Result<(Report, Option<seam::Input>)> {
     let file_index: HashMap<&str, usize> = ws
         .files
         .iter()
@@ -844,12 +935,23 @@ fn build(
         }
     };
 
+    let find = |base: &str| resolve_base(base, &file_index);
+    let planned = scope::plan(root, ws, facts, lang, scope, &classify, &find)?;
+    let in_plan = &planned.planned;
+    let planned_packages: BTreeSet<usize> = ws
+        .files
+        .iter()
+        .zip(in_plan)
+        .filter(|(f, planned)| **planned && f.kind != FileKind::Test)
+        .map(|(f, _)| f.package)
+        .collect();
+
     // Group source and UI files into units.
     let mut units: Vec<UnitBuild> = Vec::new();
     let mut unit_ids: HashMap<String, usize> = HashMap::new();
     let mut unit_of: Vec<Option<usize>> = vec![None; ws.files.len()];
     for (i, file) in ws.files.iter().enumerate() {
-        if file.kind == FileKind::Test {
+        if file.kind == FileKind::Test || !in_plan[i] {
             continue;
         }
         let id = unit_id(&ws.packages[file.package], &file.path);
@@ -865,6 +967,7 @@ fn build(
         units[u].ui |= file.kind == FileKind::Ui;
         unit_of[i] = Some(u);
     }
+    merge_cycles(&mut units, &mut unit_of, ws, facts, &classify);
 
     // Aggregate facts and imports per unit; credit tests to what they import.
     let mut package_tests = vec![0usize; ws.packages.len()];
@@ -874,9 +977,14 @@ fn build(
     };
     for (i, file) in ws.files.iter().enumerate() {
         match file.kind {
-            FileKind::Source => summary.source_files += 1,
-            FileKind::Test => summary.test_files += 1,
-            FileKind::Ui => summary.ui_files += 1,
+            FileKind::Source if in_plan[i] => summary.source_files += 1,
+            FileKind::Test
+                if planned.report.is_none() || planned_packages.contains(&file.package) =>
+            {
+                summary.test_files += 1;
+            }
+            FileKind::Ui if in_plan[i] => summary.ui_files += 1,
+            FileKind::Source | FileKind::Ui | FileKind::Test => {}
         }
         let Some(f) = &facts[i] else { continue };
         summary.parse_errors += usize::from(f.parse_errors > 0);
@@ -946,6 +1054,15 @@ fn build(
                 Target::File(j) => {
                     if let Some(v) = unit_of[j].filter(|&v| v != u) {
                         units[u].deps.insert(v);
+                    } else if unit_of[j].is_none()
+                        && !import.type_only
+                        && !in_plan[j]
+                        && ws.files[j].kind != FileKind::Test
+                    {
+                        units[u].left_out.insert(unit_id(
+                            &ws.packages[ws.files[j].package],
+                            &ws.files[j].path,
+                        ));
                     }
                 }
                 Target::Workspace(name) => {
@@ -956,7 +1073,14 @@ fn build(
                 Target::External(name) if !import.type_only => {
                     units[u].external_deps.insert(name);
                 }
-                Target::Unresolved if !import.type_only => units[u].unresolved += 1,
+                Target::Unresolved if !import.type_only => {
+                    units[u].unresolved += 1;
+                    if units[u].unresolved_imports.len() < SAMPLES_PER_RISK {
+                        units[u]
+                            .unresolved_imports
+                            .push((file.path.clone(), import.specifier.clone()));
+                    }
+                }
                 Target::Unresolved => {}
                 Target::External(_) | Target::Platform => {}
             }
@@ -1017,6 +1141,41 @@ fn build(
     note_caution_starts(&mut reports, &start_here);
     let packages = package_reports(ws, &reports, &package_tests, &node_packages);
     let dependencies = dependency_reports(&reports, lang);
+    if planned.report.is_some() {
+        summary.packages = packages.len();
+    }
+    let seam_input = (lang == Lang::Ts && !planned.entries.is_empty()).then(|| {
+        let mut imports = BTreeMap::new();
+        for (i, file) in ws.files.iter().enumerate() {
+            let (true, Some(f)) = (file.kind != FileKind::Test, &facts[i]) else {
+                continue;
+            };
+            let resolved: BTreeMap<String, String> = f
+                .imports
+                .iter()
+                .filter_map(|imp| match classify(&file.path, &imp.specifier) {
+                    Target::File(j) => Some((imp.specifier.clone(), ws.files[j].path.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !resolved.is_empty() {
+                imports.insert(file.path.clone(), resolved);
+            }
+        }
+        seam::Input {
+            entries: planned
+                .entries
+                .iter()
+                .map(|(name, files)| {
+                    (
+                        name.clone(),
+                        files.iter().map(|&i| ws.files[i].path.clone()).collect(),
+                    )
+                })
+                .collect(),
+            imports,
+        }
+    });
     let mut warnings = Vec::new();
     if ws.files.is_empty() {
         // A mixed folder: files of another language are there, but this plan is for `lang`, so they
@@ -1092,7 +1251,7 @@ fn build(
             warnings.push(format!("{NO_SOURCE} under {}", root.display()));
         }
     }
-    Report {
+    let report = Report {
         schema: SCHEMA,
         language: lang,
         summary,
@@ -1102,6 +1261,79 @@ fn build(
         dependencies,
         whole_app: None,
         warnings,
+        scope: planned.report,
+        seam: Vec::new(),
+        next: Vec::new(),
+    };
+    Ok((report, seam_input))
+}
+
+fn merge_cycles(
+    units: &mut Vec<UnitBuild>,
+    unit_of: &mut [Option<usize>],
+    ws: &Workspace,
+    facts: &[Option<FileFacts>],
+    classify: &dyn Fn(&str, &str) -> Target,
+) {
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+    for (i, file) in ws.files.iter().enumerate() {
+        let (Some(u), Some(f)) = (unit_of[i], &facts[i]) else {
+            continue;
+        };
+        for import in f.imports.iter().filter(|imp| !imp.type_only) {
+            if let Target::File(j) = classify(&file.path, &import.specifier)
+                && let Some(v) = unit_of[j]
+                && v != u
+                && !edges[u].contains(&v)
+            {
+                edges[u].push(v);
+            }
+        }
+    }
+    let (_, components) = waves(&edges);
+    let mut keeper: Vec<usize> = (0..units.len()).collect();
+    for component in components.iter().filter(|c| c.len() > 1) {
+        let Some(&k) = component
+            .iter()
+            .min_by(|a, b| units[**a].id.cmp(&units[**b].id))
+        else {
+            continue;
+        };
+        for &m in component {
+            keeper[m] = k;
+        }
+    }
+    if keeper.iter().enumerate().all(|(u, &k)| u == k) {
+        return;
+    }
+    let old = std::mem::take(units);
+    let mut new_index = vec![usize::MAX; old.len()];
+    for (u, unit) in old.iter().enumerate() {
+        if keeper[u] == u {
+            new_index[u] = units.len();
+            units.push(UnitBuild {
+                id: unit.id.clone(),
+                package: unit.package,
+                ..UnitBuild::default()
+            });
+        }
+    }
+    for (u, unit) in old.into_iter().enumerate() {
+        let target = &mut units[new_index[keeper[u]]];
+        if keeper[u] != u {
+            target.merged.push(unit.id);
+        }
+        target.files.extend(unit.files);
+        target.ui |= unit.ui;
+    }
+    for unit in units.iter_mut() {
+        unit.files.sort_unstable();
+        unit.merged.sort();
+    }
+    for slot in unit_of.iter_mut() {
+        if let Some(u) = *slot {
+            *slot = Some(new_index[keeper[u]]);
+        }
     }
 }
 
@@ -1228,14 +1460,26 @@ fn score(u: usize, ctx: &Ctx) -> UnitReport {
             )
         });
     }
+    if !unit.merged.is_empty() {
+        notes.push(format!(
+            "One unit with {}: they import each other, so they are ported together.",
+            unit.merged
+                .iter()
+                .map(|id| format!("`{id}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if cycle.len() > 1 {
-        let others: Vec<&str> = cycle
+        let mut others: Vec<&str> = cycle
             .iter()
             .map(|&v| all[v].id.as_str())
             .filter(|id| *id != unit.id)
             .collect();
+        others.sort_unstable();
         notes.push(format!(
-            "Import cycle with {}: port them together.",
+            "Import cycle with {} through type-only imports: they share types, so either can be \
+             ported first.",
             others.join(", ")
         ));
     }
@@ -1270,6 +1514,18 @@ fn score(u: usize, ctx: &Ctx) -> UnitReport {
                 }
             ));
         }
+    }
+    if !unit.left_out.is_empty() {
+        notes.push(format!(
+            "Imports {}, which this plan leaves out: plan {} with `--include` if the port needs {}.",
+            unit.left_out
+                .iter()
+                .map(|id| format!("`{id}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if unit.left_out.len() == 1 { "it" } else { "them" },
+            if unit.left_out.len() == 1 { "it" } else { "them" },
+        ));
     }
     if unit.direct_tests > 0 {
         notes.push(if unit.direct_tests == 1 {
@@ -1329,7 +1585,12 @@ fn score(u: usize, ctx: &Ctx) -> UnitReport {
             samples: samples.clone(),
         })
         .collect();
-    risks.sort_by(|a, b| b.severity.cmp(&a.severity).then(b.count.cmp(&a.count)));
+    risks.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(b.count.cmp(&a.count))
+            .then(a.risk.cmp(&b.risk))
+    });
 
     UnitReport {
         id: unit.id.clone(),
@@ -1369,6 +1630,9 @@ fn score(u: usize, ctx: &Ctx) -> UnitReport {
         },
         notes,
         reasons,
+        merged: unit.merged.clone(),
+        seam: 0,
+        unresolved_imports: unit.unresolved_imports.clone(),
     }
 }
 
@@ -1379,8 +1643,9 @@ fn start_here(units: &[UnitReport]) -> Vec<String> {
             .filter(|u| statuses.contains(&u.status) && u.loc >= min_loc && u.bridgeable > 0)
             .collect();
         list.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            (b.seam > 0)
+                .cmp(&(a.seam > 0))
+                .then(b.priority.cmp(&a.priority))
                 .then(b.readiness.cmp(&a.readiness))
                 .then(a.wave.cmp(&b.wave))
                 .then(b.density.total_cmp(&a.density))
@@ -1497,6 +1762,7 @@ fn dependency_reports(units: &[UnitReport], lang: Lang) -> Vec<DependencyReport>
         rank(a.fit)
             .cmp(&rank(b.fit))
             .then(b.used_by.cmp(&a.used_by))
+            .then(a.name.cmp(&b.name))
     });
     out
 }

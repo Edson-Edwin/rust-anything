@@ -305,6 +305,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let release = dir.join("target/release");
         std::fs::create_dir_all(&release).unwrap();

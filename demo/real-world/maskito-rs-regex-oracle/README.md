@@ -7,6 +7,9 @@ is that engine and nothing else: its library is `../maskito-rs/src/port/jsre/mod
 what is tested here is exactly what the port runs. The engine's documentation, including its
 differences from V8, is the top of that file.
 
+The same engine, these oracle scripts and a part of the run that CI repeats against Node now ship
+in [`crates/js-compat`](../../../crates/js-compat), for other ports to depend on.
+
 | Path | What it is |
 | --- | --- |
 | `oracle/gen.js` | case generators: `fixed` (hand-written cases for every feature), `maskito` (every regex of Maskito's core and kit, and the ones it builds at run time), `random`, `dense`, `str`, `classes` |

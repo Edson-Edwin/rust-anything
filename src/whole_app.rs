@@ -491,11 +491,20 @@ pub fn whole_app(root: &Path, report: &Report) -> WholeApp {
         if !seen.insert(group.clone()) {
             continue;
         }
+        let mut units: Vec<String> = group
+            .iter()
+            .flat_map(|&j| {
+                std::iter::once(&movable[j].id)
+                    .chain(&movable[j].merged)
+                    .cloned()
+            })
+            .collect();
+        units.sort();
         pieces.push(Piece {
             wave: unit.wave,
-            units: group.iter().map(|&j| movable[j].id.clone()).collect(),
+            tangled: units.len() > 1,
+            units,
             loc: group.iter().map(|&j| movable[j].loc).sum(),
-            tangled: group.len() > 1,
         });
     }
     pieces.sort_by(|a, b| a.wave.cmp(&b.wave).then(a.units.cmp(&b.units)));

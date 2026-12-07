@@ -27,7 +27,7 @@ jobs:
         run: |
           if [ -z "$BASE" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$BASE" HEAD | grep -qE '^(src/|tests/|demo/|Cargo\.(toml|lock)$|build\.rs$|\.github/workflows/ci\.yml$)'; then
+          elif git diff --name-only "$BASE" HEAD | grep -qE '^(src/|tests/|demo/|crates/|Cargo\.(toml|lock)$|build\.rs$|\.github/workflows/ci\.yml$)'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -69,6 +69,26 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # crates/js-compat: its own tests, and its oracle against Node 24.
+  js-compat:
+    runs-on: ubuntu-latest
+    env:
+      RUST_ANYTHING_REQUIRE: node
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/js-compat
+      - run: cargo fmt --check --manifest-path crates/js-compat/Cargo.toml
+      - run: cargo clippy --locked --all-targets --manifest-path crates/js-compat/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path crates/js-compat/Cargo.toml
 
   macos:
     needs: changes

@@ -778,7 +778,9 @@ pub fn read_dyn(r: &mut Reader) -> Result<Value, String> {
 
 /// The markers `write_dyn` sends as JSON text (tag 8) for the JS codec's `revive`, where the
 /// language's side of the wire reads that tag (`JSON_TEXT`).
-const REVIVED: [&str; 7] = ["$bigint", "$date", "$bytes", "$buffer", "$map", "$set", "$object"];
+const REVIVED: [&str; 8] = [
+    "$bigint", "$date", "$regexp", "$bytes", "$buffer", "$map", "$set", "$object",
+];
 
 fn marker<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
     v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(key))

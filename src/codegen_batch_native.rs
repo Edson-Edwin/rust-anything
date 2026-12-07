@@ -1344,6 +1344,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 
@@ -1547,6 +1548,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         // The C prototype and the Rust shim declare the port's parameters and the threshold in
         // one parameter list: the threshold takes a free name instead of a second `min`.

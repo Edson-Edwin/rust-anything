@@ -126,7 +126,11 @@ fn map_markdown_shows_the_last_gate_and_whether_it_matches_the_port() {
 
     let initial = port_map::map(&repo, &[]).unwrap();
     assert!(port_map::markdown(&initial).contains("| Last diff | Last gate |"));
-    assert!(port_map::markdown(&initial).contains("| not run | not run | not recorded |"));
+    assert!(
+        port_map::markdown(&initial).contains("| not recorded | 0 | not run | not run |"),
+        "{}",
+        port_map::markdown(&initial)
+    );
 
     for (passed, port, expected) in [
         (true, initial.ports[0].port.as_str(), "passed"),
@@ -148,7 +152,7 @@ fn map_markdown_shows_the_last_gate_and_whether_it_matches_the_port() {
         let map = port_map::map(&repo, &[]).unwrap();
         let markdown = port_map::markdown(&map);
         assert!(
-            markdown.contains(&format!("| not run | {expected} | not recorded |")),
+            markdown.contains(&format!("| not recorded | 0 | not run | {expected} |")),
             "{markdown}"
         );
     }
@@ -410,10 +414,13 @@ fn one_unit_bridged_twice_counts_as_one_unit() {
     assert!(text.contains("1 of 1 unit has a Rust port"), "{text}");
     // The table still has a row per crate.
     assert!(
-        text.contains("| `src/math.ts` | `rust/math-rs` |"),
+        text.contains("| [`src/math.ts`](../src/math.ts) | [`rust/math-rs`](../rust/math-rs) |"),
         "{text}"
     );
-    assert!(text.contains("| `src/math.ts` | `rust/mathn` |"), "{text}");
+    assert!(
+        text.contains("| [`src/math.ts`](../src/math.ts) | [`rust/mathn`](../rust/mathn) |"),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -450,7 +457,8 @@ fn unrecorded_port_is_marked_not_recorded() {
     assert_eq!(json["ports"][0]["recorded"], serde_json::json!(false));
     let md = port_map::markdown(&map);
     assert!(md.contains("| not recorded |"), "{md}");
-    assert!(!md.contains("| unchanged |"), "{md}");
+    assert!(md.contains("- **Original:** not recorded\n"), "{md}");
+    assert!(!md.contains("unchanged"), "{md}");
     assert!(
         !md.contains("no original changed since it was recorded"),
         "{md}"
@@ -471,7 +479,8 @@ fn unrecorded_port_is_marked_not_recorded() {
     let json = serde_json::to_value(&map).unwrap();
     assert_eq!(json["ports"][0]["recorded"], serde_json::json!(true));
     let md = port_map::markdown(&map);
-    assert!(md.contains("| unchanged |"), "{md}");
+    assert!(md.contains("- **Original:** unchanged\n"), "{md}");
+    assert!(md.contains("| recorded |"), "{md}");
     assert!(!md.contains("| not recorded |"), "{md}");
     assert!(
         md.contains("no original changed since it was recorded"),
@@ -743,4 +752,89 @@ fn a_crate_folder_whose_manifest_does_not_parse_still_maps_its_repository() {
     assert!(!crate_dir.join(port_map::MAP_FILE).exists());
 
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn the_written_map_reads_as_progress_a_status_table_and_a_section_per_port() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
+    let repo = std::env::temp_dir().join(format!("rust-anything-map-rich-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    copy_dir(&fixture, &repo);
+    let crate_dir = repo.join("rust/util-rs");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "packages/a/src/util.ts",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("cases.jsonl"),
+        "{\"fn\":\"count\",\"args\":[\"a b\"],\"ok\":1}\n",
+    )
+    .unwrap();
+    let m = Manifest::load(&crate_dir).unwrap();
+    recording::save_fingerprint(&crate_dir, &m, None).unwrap();
+    let port = rust_anything::state::port_version(&crate_dir);
+    rust_anything::state::save(
+        &crate_dir,
+        rust_anything::state::LAST_GATE,
+        &port_map::LastGate {
+            passed: true,
+            failed: Vec::new(),
+            behavior: None,
+            at: "2026-12-06T09:00:00Z".into(),
+            port: port.clone(),
+        },
+    );
+    rust_anything::state::save(
+        &crate_dir,
+        "report/report.json",
+        &serde_json::json!({
+            "schema": rust_anything::card::SCHEMA,
+            "at": "2026-12-06T10:00:00Z",
+            "port": port,
+            "speedup": 12.3,
+            "bench": [{"failing": false}],
+        }),
+    );
+
+    let map = port_map::map(&repo, &[]).unwrap();
+    let json = serde_json::to_value(&map).unwrap();
+    assert_eq!(
+        json["ports"][0]["files"],
+        serde_json::json!(["packages/a/src/util.ts"])
+    );
+    assert_eq!(json["ports"][0]["recording_bytes"], serde_json::json!(37));
+    assert_eq!(json["ports"][0]["can_enable"], serde_json::json!(true));
+    assert_eq!(
+        json["ports"][0]["last_bench"]["speedup"],
+        serde_json::json!(12.3)
+    );
+    let path = port_map::write(&map, Path::new(".")).unwrap();
+    let md = std::fs::read_to_string(path).unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+    for expected in [
+        "| Ported | 1 of 6 units | `███░░░░░░░░░░░░░░░░░` 17% |",
+        "| Gate passed | 1 of 1 port | `████████████████████` 100% |",
+        "| Switched on | 0 of 1 port | `░░░░░░░░░░░░░░░░░░░░` 0% |",
+        "**Next:** `packages/a/src/util.ts` (gate passed): switch it on with `rust-anything enable rust/util-rs`.",
+        "| [`packages/a/src/util.ts`](../packages/a/src/util.ts) | [`rust/util-rs`](../rust/util-rs) | gate passed | 1 | not run | passed |",
+        "| [`packages/b/src/index.ts`](../packages/b/src/index.ts) | ready |",
+        "### `packages/a/src/util.ts` in `rust/util-rs`\n",
+        "- **Crate:** [`rust/util-rs`](../rust/util-rs), TypeScript/JavaScript (`napi`): [`src/port.rs`](../rust/util-rs/src/port.rs), [`cases.jsonl`](../rust/util-rs/cases.jsonl), [`rust-anything.json`](../rust/util-rs/rust-anything.json)\n",
+        "- **Recording:** 1 case, 37 bytes\n",
+        "- **Last gate:** passed, 2026-12-06\n",
+        "- **Speed:** 12.3x faster (`report`, 2026-12-06)\n",
+        "- **Switched on:** no\n",
+    ] {
+        assert!(md.contains(expected), "{expected}\n{md}");
+    }
 }

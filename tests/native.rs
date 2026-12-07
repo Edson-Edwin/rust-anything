@@ -1599,6 +1599,324 @@ console.log(JSON.stringify([
     );
 }
 
+#[test]
+fn napi_compile_once_keeps_a_handle_per_options_object() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-compile-once",
+        &[
+            (
+                "package.json",
+                r#"{"name":"once","version":"0.1.0","type":"module"}"#,
+            ),
+            (
+                "src/count.ts",
+                "export function count(text: string, spec: { word: string, caseless: boolean }): number {\n  \
+                 const t = spec.caseless ? text.toLowerCase() : text\n  \
+                 const w = spec.caseless ? spec.word.toLowerCase() : spec.word\n  \
+                 return w === '' ? 0 : t.split(w).length - 1\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/count.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("once-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\":\"count\",\"args\":[\"a A a\",{\"word\":\"a\",\"caseless\":true}]}\n\
+         {\"fn\":\"count\",\"args\":[\"a A a\",{\"word\":\"a\",\"caseless\":false}]}\n\
+         {\"fn\":\"count\",\"args\":[\"abab\",{\"word\":\"\",\"caseless\":false}]}\n",
+    )
+    .unwrap();
+    harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "use std::sync::atomic::{AtomicUsize, Ordering};\n\n\
+         static COMPILED: AtomicUsize = AtomicUsize::new(0);\n\n\
+         pub struct Spec {\n    word: String,\n    caseless: bool,\n}\n\n\
+         pub fn compile_spec(spec: serde_json::Value) -> Result<Spec, String> {\n    \
+         COMPILED.fetch_add(1, Ordering::SeqCst);\n    \
+         let word = spec[\"word\"].as_str().ok_or(\"TypeError: no word\")?.to_string();\n    \
+         let caseless = spec[\"caseless\"].as_bool().unwrap_or(false);\n    \
+         Ok(Spec { word, caseless })\n}\n\n\
+         /// Port of `count`.\n\
+         pub fn count(text: String, spec: &Spec) -> Result<f64, String> {\n    \
+         if spec.word.is_empty() {\n        return Ok(0.0);\n    }\n    \
+         let (t, w) = if spec.caseless {\n        (text.to_lowercase(), spec.word.to_lowercase())\n    } else {\n        (text, spec.word.clone())\n    };\n    \
+         Ok(t.matches(w.as_str()).count() as f64)\n}\n\n\
+         pub fn compiled() -> f64 {\n    COMPILED.load(Ordering::SeqCst) as f64\n}\n",
+    )
+    .unwrap();
+    let refreshed = bridge::refresh(&dir).unwrap();
+    assert_eq!(refreshed.not_exports, ["compiled"], "{refreshed:?}");
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed, outcome.total),
+        (0, 3, 3),
+        "{:#?}",
+        outcome.mismatches
+    );
+    let script = r#"
+const m = require(process.argv[1])
+const spec = { word: 'ab', caseless: true }
+const before = m.compiled()
+const first = [m.count('AB ab', spec), m.count('ab', spec), m.count('x', spec)]
+const shared = m.compiled() - before
+const fresh = m.count('ab', { word: 'ab', caseless: false })
+let thrown
+try { m.count('ab', { caseless: true }) } catch (e) { thrown = e.constructor.name + ': ' + e.message }
+console.log(JSON.stringify([first, shared, fresh, m.compiled() - before, thrown]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[[2,1,0],1,1,3,"TypeError: no word"]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn napi_adapter_guard_runs_before_rust() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-adapter-guard",
+        &[
+            (
+                "package.json",
+                r#"{"name":"guarded","version":"0.1.0","type":"module"}"#,
+            ),
+            (
+                "src/fmt.guard.js",
+                "export function pad(s, n) {\n  \
+                 if (typeof s !== 'string') throw new TypeError(`pad: s must be a string, got ${typeof s}`)\n  \
+                 if (!Number.isInteger(n) || n < 0 || n > 64) throw new RangeError(`pad: n must be a whole number from 0 to 64, got ${n}`)\n}\n",
+            ),
+            (
+                "src/fmt.ts",
+                "import * as guard from './fmt.guard.js'\n\
+                 export function pad(s: string, n: number): string {\n  guard.pad(s, n)\n  return s.padStart(n, '*')\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    let outcome = bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/fmt.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("guarded-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.starts_with("src/fmt.guard.js runs in JS")),
+        "{:?}",
+        outcome.notes
+    );
+    let manifest = dir.join("rust-anything.json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    m["messages"] = serde_json::Value::Bool(true);
+    std::fs::write(&manifest, m.to_string()).unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 60,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 0, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    assert!(cases.contains("pad: n must be a whole number"), "{cases}");
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let stub = "unimplemented!(\"port `pad` from src/fmt.ts\")";
+    assert!(port.contains(stub), "{port}");
+    let body = "let width = n as usize;\n    \
+                let len = s.encode_utf16().count();\n    \
+                Ok(\"*\".repeat(width.saturating_sub(len)) + &s)";
+    std::fs::write(dir.join("src/port.rs"), port.replacen(stub, body, 1)).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(index.contains("src/fmt.guard.js"), "{index}");
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed),
+        (0, outcome.total),
+        "{:#?}",
+        outcome.mismatches
+    );
+}
+
+#[test]
+fn napi_regexp_crosses_as_source_and_flags() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-regexp",
+        &[
+            ("package.json", r#"{"name":"regexps","version":"0.1.0"}"#),
+            (
+                "src/re.ts",
+                "export function sourceOf(re: RegExp): string { return re.source + ' ' + re.flags }\n\
+                 export function make(source: string, flags: 'g' | 'i'): RegExp { return new RegExp(source.replace(/[^a-z]/g, ''), flags) }\n\
+                 export function inside(v: unknown): unknown { return v }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/re.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("regexp-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 0, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    assert!(cases.contains(r#"{"$regexp":{"source":"#), "{cases}");
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    assert!(port.contains("re: crate::js::RegExp"), "{port}");
+    assert!(port.contains("Result<crate::js::RegExp, String>"), "{port}");
+    for (name, body) in [
+        ("sourceOf", "Ok(format!(\"{} {}\", re.source, re.flags))"),
+        (
+            "make",
+            "Ok(crate::js::RegExp {\n        source: source.chars().filter(char::is_ascii_lowercase).collect(),\n        flags,\n    })",
+        ),
+        ("inside", "Ok(v)"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/re.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed),
+        (0, outcome.total),
+        "{:#?}",
+        outcome.mismatches
+    );
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("insideWire"),
+        "inside is not on the wire:\n{index}"
+    );
+    let script = r#"
+const fs = require('fs'), path = require('path')
+const dir = path.dirname(process.argv[1])
+const native = require(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.node'))))
+native.inside = () => { throw new Error('the JSON path ran') }
+const m = require(process.argv[1])
+const made = m.make('a/b', 'g')
+const back = m.inside({ at: /x\/y[/]/mu, list: [/z/] })
+console.log(JSON.stringify([
+  m.sourceOf(/a\/b+/gi),
+  made instanceof RegExp && made.source + ' ' + made.flags,
+  back.at instanceof RegExp && back.at.source + ' ' + back.at.flags,
+  back.list[0] instanceof RegExp && back.list[0].source,
+]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"["a\\/b+ gi","ab g","x\\/y[/] mu","z"]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
+}
+
 /// Review of the Maskito port: a typed result (a map, not `serde_json::Value`) whose JSON is a
 /// one-key object shaped like a marker crossed the wire as that marker, and JS made a `Date`, a
 /// `Set` or `undefined` of it, or threw on `BigInt('x')`, while the JSON path, through
@@ -3750,4 +4068,96 @@ fn kotlin_jni_library_changes_the_callers_list_and_prints_through_the_caller() {
         bad.mismatches
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bench_times_the_port_alone_and_blames_a_slow_port_not_the_crossing() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "bench-alone",
+        &[(
+            "main.mts",
+            "export function double(n: number): number { return n * 2; }\n\
+             export function shout(s: string): string { return s.toUpperCase(); }\n",
+        )],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "main.mts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("bench-alone-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join(harness::CASES),
+        "{\"fn\":\"double\",\"args\":[2],\"ok\":4}\n{\"fn\":\"double\",\"args\":[5],\"ok\":10}\n\
+         {\"fn\":\"shout\",\"args\":[\"ab\"],\"ok\":\"AB\"}\n{\"fn\":\"shout\",\"args\":[\"x y\"],\"ok\":\"X Y\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "pub fn double(n: f64) -> Result<f64, String> {\n    Ok(n * 2.0)\n}\n\n\
+         pub fn shout(s: String) -> Result<String, String> {\n    let mut out = String::new();\n    \
+         for _ in 0..20_000 {\n        out = std::hint::black_box(s.to_uppercase());\n    }\n    Ok(out)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("index.cjs"),
+        "exports.double = (n) => n * 2\n\
+         exports.shout = (s) => { let r; for (let i = 0; i < 300; i++) r = s.toUpperCase(); return r }\n",
+    )
+    .unwrap();
+    common::mark_built(&dir);
+    let report = rust_anything::bench::run(&rust_anything::bench::Options {
+        bench: harness::BenchOptions {
+            crate_dir: &dir,
+            min_ms: 20,
+            resolve_from: None,
+            node_args: &[],
+        },
+        explain: true,
+        counts: true,
+        instructions: false,
+        baseline: false,
+    })
+    .unwrap();
+    assert!(report.machine.cores > 0);
+    let row = |name: &str| report.rows.iter().find(|r| r.name == name).unwrap();
+    let shout = row("shout");
+    let port = shout.port_ns.unwrap_or_else(|| panic!("{report:#?}"));
+    assert!(port > shout.original_ns, "{report:#?}");
+    assert!(shout.crossing_ns.is_some(), "{report:#?}");
+    assert!(shout.port_allocations.unwrap() >= 20_000.0, "{report:#?}");
+    assert!(row("double").port_ns.is_some(), "{report:#?}");
+    assert!(shout.speedup < 0.9, "{report:#?}");
+    let verdict = harness::verdict(&report.rows, rust_anything::lang::Lang::Ts, &dir);
+    assert!(
+        verdict
+            .advice
+            .contains("shout is slower in Rust even without the crossing"),
+        "{}",
+        verdict.advice
+    );
+    assert!(
+        !verdict.advice.contains("calling across"),
+        "{}",
+        verdict.advice
+    );
+    let explained = report.explain.join("\n");
+    assert!(
+        explained.contains("shout: the port itself dominates"),
+        "{explained}"
+    );
+    assert!(!dir.join(rust_anything::bench::TEST_FILE).exists());
+    assert!(!dir.join("tests").exists());
 }

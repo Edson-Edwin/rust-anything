@@ -1237,6 +1237,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let cs = wrapper(&m, &Default::default());
         let a = cs.find("WriteBack(a,").unwrap();
@@ -1297,6 +1298,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
 
         let single = manifest_with(vec![exp(
@@ -1375,6 +1377,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let cs = wrapper(&m, &Default::default());
         // Every parameter keeps its name; the three locals move out of their way.

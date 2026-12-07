@@ -142,6 +142,10 @@ pub(crate) fn spec_with<'a>(
     api: &'a PortApi,
     dynamic: bool,
 ) -> Result<Spec<'a>, String> {
+    spec_of(b, api, dynamic).map_err(|e| format!("batch `{}:{}`: {e}", b.function, b.param))
+}
+
+fn spec_of<'a>(b: &Batch, api: &'a PortApi, dynamic: bool) -> Result<Spec<'a>, String> {
     let f = api
         .functions
         .iter()
@@ -1002,6 +1006,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 

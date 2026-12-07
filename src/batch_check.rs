@@ -49,6 +49,13 @@ pub struct BatchDiff {
     /// Recorded cases of the function whose values cannot be written as the batch's Rust types.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub left_out: usize,
+    /// Why each of the `left_out` cases was left out, with how many.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_out_why: BTreeMap<String, usize>,
+    /// Recorded cases whose arguments were written as the batch's Rust types but panicked when
+    /// the check built them, so they were not compared either.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_decoded: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +67,33 @@ pub struct BatchDiff {
 impl BatchDiff {
     pub fn ok(&self) -> bool {
         self.error.is_none() && self.failed == 0 && self.rank_failed == 0
+    }
+
+    /// The recorded cases of the function the check did not compare, each group with why.
+    pub fn left_out_groups(&self) -> Vec<crate::harness::LeftOut> {
+        let mut groups: Vec<crate::harness::LeftOut> = self
+            .left_out_why
+            .iter()
+            .map(|(why, cases)| crate::harness::LeftOut {
+                cases: *cases,
+                why: why.clone(),
+            })
+            .collect();
+        let named: usize = groups.iter().map(|g| g.cases).sum();
+        if self.left_out > named {
+            groups.push(crate::harness::LeftOut {
+                cases: self.left_out - named,
+                why: "values the batch's Rust types cannot hold".into(),
+            });
+        }
+        if self.not_decoded > 0 {
+            groups.push(crate::harness::LeftOut {
+                cases: self.not_decoded,
+                why: "values that panicked when the check built them as the batch's Rust types"
+                    .into(),
+            });
+        }
+        groups
     }
 }
 
@@ -109,7 +143,7 @@ fn custom_batches<'a>(manifest: &'a Manifest, api: &'a PortApi) -> Vec<CustomBat
         .collect()
 }
 
-fn crate_ident(crate_dir: &Path, manifest: &Manifest) -> String {
+pub(crate) fn crate_ident(crate_dir: &Path, manifest: &Manifest) -> String {
     if let Ok(cargo) = std::fs::read_to_string(crate_dir.join("Cargo.toml"))
         && let Ok(doc) = cargo.parse::<toml_edit::DocumentMut>()
     {
@@ -131,7 +165,7 @@ fn crate_ident(crate_dir: &Path, manifest: &Manifest) -> String {
     manifest.lib_name()
 }
 
-fn crate_has_unbounded_depth(crate_dir: &Path) -> bool {
+pub(crate) fn crate_has_unbounded_depth(crate_dir: &Path) -> bool {
     let Ok(cargo) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) else {
         return false;
     };
@@ -168,12 +202,13 @@ fn is_undefined(v: &Value) -> bool {
 }
 
 fn unwrap_object_markers(value: Value) -> Value {
-    const MARKER_KEYS: [&str; 10] = [
+    const MARKER_KEYS: [&str; 11] = [
         "$undefined",
         "$utf16",
         "$num",
         "$bigint",
         "$date",
+        "$regexp",
         "$bytes",
         "$buffer",
         "$map",
@@ -286,7 +321,7 @@ fn rust_expr_for(
     rust_expr_with(v, ty, unwrap_markers, uses_serde)
 }
 
-fn rust_expr_with(
+pub(crate) fn rust_expr_with(
     v: &Value,
     ty: &str,
     unwrap_markers: bool,
@@ -384,7 +419,11 @@ fn rust_expr_with(
     }
 }
 
-fn extract_case_args(case: &Value, f: &PortFn, export: Option<&ExportedFn>) -> Option<Vec<Value>> {
+pub(crate) fn extract_case_args(
+    case: &Value,
+    f: &PortFn,
+    export: Option<&ExportedFn>,
+) -> Option<Vec<Value>> {
     let args = case.get("args")?.as_array()?;
     let kwargs = case.get("kwargs").and_then(Value::as_object);
     let mut out = Vec::with_capacity(f.params.len());
@@ -748,27 +787,31 @@ fn build_batch_test_body(
     let mut groups: BTreeMap<String, OkGroup> = BTreeMap::new();
     let mut single_cases: Vec<SingleCase> = Vec::new();
     // Recorded cases of the function that cannot be written as values of the batch's Rust
-    // types: reported, and more than a tenth of them fails the check.
-    let mut left_out = 0usize;
+    // types, by why: reported, and more than a tenth of them fails the check.
+    let mut left_out: BTreeMap<String, usize> = BTreeMap::new();
+    let mut leave_out = |why: String| *left_out.entry(why).or_default() += 1;
 
     for case in ctx.cases {
         if case["fn"].as_str() != Some(cb.batch.function.as_str()) {
             continue;
         }
         let Some(full_args) = extract_case_args(case, s.f, cb.export) else {
-            left_out += 1;
+            leave_out(format!(
+                "arguments that do not fit `{}`'s parameters",
+                cb.batch.function
+            ));
             continue;
         };
         let Some((item_expr, _)) =
             rust_expr_for(ctx, cb, &full_args[s.item], &s.item_ty, uses_serde)
         else {
-            left_out += 1;
+            leave_out(format!("items not readable as `{}`", s.item_ty));
             continue;
         };
         let mut fixed_exprs = Vec::with_capacity(fixed_indices.len());
         let mut fixed_keys = Vec::with_capacity(fixed_indices.len());
         let mut fixed_disp = Vec::with_capacity(fixed_indices.len());
-        let mut valid_fixed = true;
+        let mut unreadable_fixed = None;
         for (idx, (_, fty)) in fixed_indices.iter().zip(&fixed_params) {
             match rust_expr_for(ctx, cb, &full_args[*idx], fty, uses_serde) {
                 Some((expr, key)) => {
@@ -777,13 +820,13 @@ fn build_batch_test_body(
                     fixed_disp.push(format_display(&full_args[*idx]));
                 }
                 None => {
-                    valid_fixed = false;
+                    unreadable_fixed = Some(fty);
                     break;
                 }
             }
         }
-        if !valid_fixed {
-            left_out += 1;
+        if let Some(fty) = unreadable_fixed {
+            leave_out(format!("other parameters not readable as `{}`", fty.trim()));
             continue;
         }
         let group_key = fixed_keys.join("\x1f");
@@ -792,7 +835,7 @@ fn build_batch_test_body(
 
         if let Some(ok_val) = case.get("ok") {
             let Some((ok_expr, _)) = rust_expr_for(ctx, cb, ok_val, ret_ty, uses_serde) else {
-                left_out += 1;
+                leave_out(format!("results not readable as `{ret_ty}`"));
                 continue;
             };
             let mut expected_exprs = vec![(ok_expr, None)];
@@ -870,9 +913,11 @@ fn build_batch_test_body(
                 expected_display: disp_parts.join(" or "),
             });
         } else {
-            left_out += 1;
+            leave_out("neither a result nor an error recorded".to_string());
         }
     }
+    let left_out_why = serde_json::to_string(&left_out).unwrap_or_else(|_| "{}".into());
+    let left_out: usize = left_out.values().sum();
 
     let test_fn = format!("{}_batch_index", snake_case(&cb.batch.function));
     let mut out = String::new();
@@ -1275,15 +1320,19 @@ fn build_batch_test_body(
         out,
         "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\">= 1 recorded case\")), (\"actual\", json_string(\"0 recorded cases matched\"))]));"
     );
-    let _ = writeln!(out, "    }} else if left_out * 10 > cases + left_out {{");
+    let _ = writeln!(
+        out,
+        "    }} else if (left_out + skipped) * 10 > cases + skipped + left_out {{"
+    );
     let _ = writeln!(out, "        failed += 1;");
     let _ = writeln!(
         out,
-        "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\"at most a tenth of the recorded cases left out\")), (\"actual\", json_string(&format!(\"{{left_out}} of {{}} recorded cases left out: their values cannot be written as the batch's Rust types\", cases + left_out)))]));"
+        "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\"at most a tenth of the recorded cases left out\")), (\"actual\", json_string(&format!(\"{{}} of {{}} recorded cases left out: their values cannot be written as the batch's Rust types\", left_out + skipped, cases + skipped + left_out)))]));"
     );
     let _ = writeln!(out, "    }}");
 
     let report_lit = format!("{report_file:?}");
+    let left_out_why_lit = format!("{left_out_why:?}");
     let tmp_report_lit = format!("{:?}", format!(".{report_file}.tmp"));
     let _ = writeln!(
         out,
@@ -1302,6 +1351,8 @@ fn build_batch_test_body(
          \x20       (\"rank_passed\", rank_passed.to_string()),\n\
          \x20       (\"rank_failed\", rank_failed.to_string()),\n\
          \x20       (\"left_out\", left_out.to_string()),\n\
+         \x20       (\"left_out_why\", {left_out_why_lit}.to_string()),\n\
+         \x20       (\"not_decoded\", skipped.to_string()),\n\
          \x20       (\"mismatches\", format!(\"[{{}}]\", shown.join(\",\"))),\n\
          \x20       (\"used_known_diffs\", format!(\"[{{}}]\", used_known.iter().map(ToString::to_string).collect::<Vec<_>>().join(\",\"))),\n\
          \x20   ]);"
@@ -1367,6 +1418,7 @@ fn compare_expr(
 }
 
 fn remove_generated_test(crate_dir: &Path) {
+    crate::bench::remove_generated(crate_dir);
     let test_path = crate_dir.join(TEST_FILE);
     let Some(tests_dir) = test_path.parent() else {
         return;
@@ -1408,7 +1460,7 @@ fn open_crate_lock_file(crate_dir: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening batch lock {}", path.display()))
 }
 
-fn with_crate_lock<T>(crate_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_crate_lock<T>(crate_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let key = crate_lock_key(crate_dir);
     let mutex = {
         let mut map = CRATE_LOCKS
@@ -1666,8 +1718,12 @@ fn sync_generated_tests(
     let text = std::fs::read_to_string(&cases_path)
         .with_context(|| format!("reading {}", cases_path.display()))?;
     let mut cases = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        cases.push(crate::harness::parse_deep(line)?);
+    for (i, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        cases.push(crate::harness::parse_recorded(&cases_path, i + 1, line)?);
     }
     let known = crate::recording::known_diffs(crate_dir)?;
     let tol = float_tolerance.or(manifest.float_tolerance);
@@ -1955,14 +2011,10 @@ pub fn diff_line(b: &BatchDiff) -> String {
     if b.failed > 0 {
         let _ = write!(line, " ({} failed)", b.failed);
     }
-    if b.left_out > 0 {
-        let _ = write!(
-            line,
-            "; {} recorded {} left out (values the batch's Rust types cannot hold)",
-            b.left_out,
-            if b.left_out == 1 { "case" } else { "cases" }
-        );
-    }
+    line.push_str(&crate::harness::compared_of_available(
+        b.cases,
+        &b.left_out_groups(),
+    ));
     if b.rank_checks > 0 {
         let _ = write!(
             line,
@@ -2775,9 +2827,22 @@ mod tests {
         );
         assert!(body.contains("let cases: usize = 1 - skipped;"), "{body}");
         assert!(body.contains("let left_out: usize = 1;"), "{body}");
-        assert!(body.contains("left_out * 10 > cases + left_out"), "{body}");
+        assert!(
+            body.contains("(left_out + skipped) * 10 > cases + skipped + left_out"),
+            "{body}"
+        );
         assert!(
             body.contains("(\"left_out\", left_out.to_string())"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"("left_out_why", "{\"results not readable as `f64`\":1}".to_string())"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("(\"not_decoded\", skipped.to_string())"),
             "{body}"
         );
         let line = diff_line(&BatchDiff {
@@ -2791,8 +2856,40 @@ mod tests {
         });
         assert_eq!(
             line,
-            "Batch CountIndex (count): 1/1 cases match across 1 group; 1 recorded case left out \
-             (values the batch's Rust types cannot hold)"
+            "Batch CountIndex (count): 1/1 cases match across 1 group (1 of 2 recorded cases \
+             compared; 1 left out: values the batch's Rust types cannot hold)"
+        );
+    }
+
+    /// Maskito port: `gate` said "80/80 cases match" for a batch whose check had left out 3,267 of
+    /// 3,347 recorded cases, because their `Vec<u16>` results could not be read. Each group left
+    /// out is now named with why, and cases that panicked while being built count as left out.
+    #[test]
+    fn every_case_a_batch_check_left_out_is_named_with_why() {
+        let b = BatchDiff {
+            function: "transform".into(),
+            index: "TransformIndex".into(),
+            groups: 1,
+            cases: 80,
+            passed: 80,
+            left_out: 3267,
+            left_out_why: BTreeMap::from([("results not readable as `Vec<u16>`".into(), 3267)]),
+            not_decoded: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            diff_line(&b),
+            "Batch TransformIndex (transform): 80/80 cases match across 1 group (80 of 3349 \
+             recorded cases compared; 3267 left out: results not readable as `Vec<u16>`; 2 left \
+             out: values that panicked when the check built them as the batch's Rust types)"
+        );
+        let parsed: BatchDiff = serde_json::from_str(
+            r#"{"function":"f","index":"FIndex","groups":1,"cases":3,"passed":3,"failed":0,"left_out":1,"left_out_why":{"items not readable as `u8`":1},"not_decoded":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.left_out_why.get("items not readable as `u8`"),
+            Some(&1)
         );
     }
 

@@ -555,6 +555,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 
@@ -914,6 +915,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::PortApi {
             functions: vec![crate::codegen::PortFn {
@@ -965,6 +967,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let php = wrapper(&m, &Default::default());
         assert!(php.contains("} catch (\\FFI\\Exception $e) {"), "{php}");

@@ -237,6 +237,76 @@ pub fn exported_classes(path: &str, source: &str) -> Vec<ExportedClass> {
 }
 
 /// Top-level `export function f()` and `export const f = () => ...` declarations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReExport {
+    All(String),
+    Named(String, Vec<(String, String)>),
+}
+
+pub fn reexports(path: &str, source: &str) -> Vec<ReExport> {
+    use oxc_ast::ast::ImportDeclarationSpecifier;
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let mut imported = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for statement in &ret.program.body {
+        match statement {
+            Statement::ImportDeclaration(import) if !import.import_kind.is_type() => {
+                for spec in import.specifiers.iter().flatten() {
+                    let (local, name) = match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(s)
+                            if !s.import_kind.is_type() =>
+                        {
+                            (s.local.name.to_string(), s.imported.name().to_string())
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            (s.local.name.to_string(), "default".to_string())
+                        }
+                        _ => continue,
+                    };
+                    imported.insert(local, (import.source.value.display().to_string(), name));
+                }
+            }
+            Statement::ExportAllDeclaration(export)
+                if export.exported.is_none() && !export.export_kind.is_type() =>
+            {
+                out.push(ReExport::All(export.source.value.display().to_string()));
+            }
+            Statement::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
+                let names: Vec<(String, String)> = export
+                    .specifiers
+                    .iter()
+                    .filter(|s| !s.export_kind.is_type())
+                    .map(|s| (s.local.name().to_string(), s.exported.name().to_string()))
+                    .collect();
+                if !names.is_empty() {
+                    out.push(ReExport::Named(
+                        export.source.value.display().to_string(),
+                        names,
+                    ));
+                }
+            }
+            Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+                for s in export
+                    .specifiers
+                    .iter()
+                    .filter(|s| !s.export_kind.is_type())
+                {
+                    if let Some((from, name)) = imported.get(s.local.name().as_str()) {
+                        out.push(ReExport::Named(
+                            from.clone(),
+                            vec![(name.clone(), s.exported.name().to_string())],
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn exported_functions(path: &str, source: &str) -> Vec<ExportedFn> {
     functions(path, source, false)
 }
@@ -904,6 +974,27 @@ mod tests {
         assert_eq!(names, ["LineIndex", "Id"]);
         assert!(types[0].text.contains("=>") && !types[0].alias);
         assert_eq!((types[1].text.as_str(), types[1].alias), ("string", true));
+    }
+
+    #[test]
+    fn reads_reexports_and_imported_names_exported_again() {
+        let found = reexports(
+            "index.ts",
+            "import { a as b } from './a'\nimport type { T } from './t'\nexport * from './all'\n\
+             export * as ns from './ns'\nexport { x, y as z } from './xy'\n\
+             export type { U } from './u'\nexport { b, T }\n",
+        );
+        assert_eq!(
+            found,
+            [
+                ReExport::All("./all".into()),
+                ReExport::Named(
+                    "./xy".into(),
+                    vec![("x".into(), "x".into()), ("y".into(), "z".into())]
+                ),
+                ReExport::Named("./a".into(), vec![("a".into(), "b".into())]),
+            ]
+        );
     }
 
     #[test]

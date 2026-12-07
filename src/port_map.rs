@@ -65,7 +65,10 @@ pub struct Port {
     pub in_rust: Vec<String>,
     pub kept_in_original: Vec<String>,
     pub cases: usize,
+    pub recording_bytes: u64,
     pub recorded: bool,
+    pub can_enable: bool,
+    pub files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_diff: Option<(usize, usize)>,
     /// When that diff ran and on which port version, from `.rust-anything/last-diff.json`.
@@ -74,6 +77,8 @@ pub struct Port {
     /// The last `gate`, from `.rust-anything/last-gate.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_gate: Option<LastGate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_bench: Option<LastBench>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_upstream: Option<String>,
     /// Why the recording cannot be trusted besides a changed original: its fingerprint file is
@@ -99,6 +104,13 @@ pub struct LastGate {
     pub failed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<crate::audit::Count>,
+    pub at: String,
+    pub port: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LastBench {
+    pub speedup: f64,
     pub at: String,
     pub port: String,
 }
@@ -313,6 +325,16 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         .chain(m.classes.iter().map(|c| c.name.clone()))
         .collect();
     let kept_in_original = m.js_only.iter().map(|j| j.name.clone()).collect();
+    let mut files: Vec<String> = m
+        .exports
+        .iter()
+        .map(|f| f.file.clone())
+        .chain(m.classes.iter().map(|c| c.file.clone()))
+        .chain(m.js_only.iter().map(|j| j.file.clone()))
+        .filter(|f| !f.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
     let cases = std::fs::read_to_string(dir.join(CASES))
         .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0);
@@ -337,10 +359,14 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         in_rust,
         kept_in_original,
         cases,
+        recording_bytes: std::fs::metadata(dir.join(CASES)).map_or(0, |f| f.len()),
         recorded: dir.join(recording::RECORDED_FROM).is_file(),
+        can_enable: crate::enable::is_supported(m),
+        files,
         last_diff: recording::last_diff(dir),
         last_diff_at: crate::state::load(dir, crate::state::LAST_DIFF),
         last_gate: crate::state::load(dir, crate::state::LAST_GATE),
+        last_bench: last_bench(dir),
         changed_upstream: recording::stale(dir, m),
         recording_problems: recording::verify(
             dir,
@@ -357,6 +383,24 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         .collect(),
     }
 }
+fn last_bench(dir: &Path) -> Option<LastBench> {
+    let card: serde_json::Value = crate::state::load(dir, "report/report.json")?;
+    if card["schema"] != crate::card::SCHEMA {
+        return None;
+    }
+    let bench = card["bench"].as_array()?;
+    if bench.iter().all(|b| b["failing"].as_bool() == Some(true)) {
+        return None;
+    }
+    Some(LastBench {
+        speedup: card["speedup"]
+            .as_f64()
+            .filter(|s| s.is_finite() && *s > 0.0)?,
+        at: card["at"].as_str()?.to_string(),
+        port: card["port"].as_str()?.to_string(),
+    })
+}
+
 fn manifests(dir: &Path) -> Vec<PathBuf> {
     ignore::WalkBuilder::new(dir)
         .hidden(false)
@@ -505,6 +549,10 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
         )?;
     }
 
+    let links = Links::new(map, written);
+    progress(out, map, total)?;
+    next_line(out, map, repo)?;
+
     if !map.crate_errors.is_empty() {
         writeln!(out, "## Crate folders that could not be read\n")?;
         writeln!(
@@ -523,59 +571,27 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
     } else {
         writeln!(
             out,
-            "| Unit | Crate | In Rust | Kept in the original | Cases | Last diff | Last gate | Original | Last change |"
+            "| Unit | Crate | Status | Cases | Last diff | Last gate | Next step |"
         )?;
-        writeln!(
-            out,
-            "| --- | --- | --- | --- | ---: | ---: | --- | --- | --- |"
-        )?;
+        writeln!(out, "| --- | --- | --- | ---: | ---: | --- | --- |")?;
         for p in &map.ports {
-            let last_gate = p.last_gate.as_ref().map_or_else(
-                || "not run".into(),
-                |gate| {
-                    let outcome = if gate.passed { "passed" } else { "failed" };
-                    if gate.port == p.port {
-                        outcome.into()
-                    } else {
-                        format!("{outcome} (previous port)")
-                    }
-                },
-            );
+            let mut status = stage(p).word().to_string();
+            if p.enabled {
+                status.push_str(", switched on");
+            }
             writeln!(
                 out,
-                "| `{}` | `{}` | {} | {} | {} | {} | {last_gate} | {} | {} |",
-                p.unit,
-                p.crate_dir,
-                list(&p.in_rust),
-                list(&p.kept_in_original),
+                "| {} | {} | {status} | {} | {} | {} | {} |",
+                links.unit(&p.unit),
+                links.krate(&p.crate_dir, ""),
                 p.cases,
-                p.last_diff
-                    .map_or("not run".into(), |(m, t)| format!("{m}/{t}")),
-                if !p.recording_problems.is_empty() {
-                    format!(
-                        "**cannot be trusted**: `rust-anything record {}`",
-                        crate::app::cli_path(&p.crate_dir)
-                    )
-                } else if !p.recorded {
-                    "not recorded".into()
-                } else if p.changed_upstream.is_some() {
-                    format!(
-                        "**changed**: `rust-anything record {}`",
-                        crate::app::cli_path(&p.crate_dir)
-                    )
-                } else {
-                    "unchanged".into()
-                },
-                p.last_change.as_ref().map_or("none".into(), |e| format!(
-                    "{}: {}",
-                    e.time.get(..10).unwrap_or(&e.time),
-                    crate::audit::summary(e)
-                ))
+                diff_cell(p),
+                gate_cell(p),
+                next_step(p).unwrap_or_else(|| "none".into()),
             )?;
         }
         writeln!(out)?;
     }
-
     if !map.glue.is_empty() {
         writeln!(out, "## Whole app\n")?;
         writeln!(out, "| Glue | Runs |")?;
@@ -609,8 +625,8 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
         for u in &map.not_ported {
             writeln!(
                 out,
-                "| `{}` | {} | {} | {} | {} |",
-                u.unit,
+                "| {} | {} | {} | {} | {} |",
+                links.unit(&u.unit),
                 status_name(u.status),
                 u.loc,
                 u.exports,
@@ -670,6 +686,7 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
             writeln!(out)?;
         }
     }
+    details(out, map, &links)?;
     let cmd = format!(
         "rust-anything map{} --write",
         crate::app::cli_root_arg(repo)
@@ -687,6 +704,474 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
              upstream, the next map marks every port whose recording it outdated."
         )
     }
+}
+
+struct Links<'a> {
+    root: &'a Path,
+    base: &'static str,
+}
+
+impl Links<'_> {
+    fn new(map: &PortMap, written: bool) -> Links<'_> {
+        Links {
+            root: &map.root,
+            base: if written { "../" } else { "" },
+        }
+    }
+
+    fn path(&self, rel: &str, shown: &str) -> String {
+        let rel_path = Path::new(rel);
+        if rel.is_empty() || rel_path.is_absolute() || !self.root.join(rel_path).exists() {
+            return format!("`{shown}`");
+        }
+        let target = rel
+            .replace(' ', "%20")
+            .replace('(', "%28")
+            .replace(')', "%29");
+        format!("[`{shown}`]({}{target})", self.base)
+    }
+
+    fn unit(&self, unit: &str) -> String {
+        self.path(unit, unit)
+    }
+
+    fn krate(&self, crate_dir: &str, file: &str) -> String {
+        if file.is_empty() {
+            self.path(crate_dir, crate_dir)
+        } else {
+            self.path(&format!("{crate_dir}/{file}"), file)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Untrusted,
+    NotRecorded,
+    Changed,
+    Recorded,
+    Differs,
+    Matching,
+    GateFailed,
+    GatePassed,
+}
+
+impl Stage {
+    fn word(self) -> &'static str {
+        match self {
+            Stage::Untrusted => "recording not trusted",
+            Stage::NotRecorded => "not recorded",
+            Stage::Changed => "original changed",
+            Stage::Recorded => "recorded",
+            Stage::Differs => "differs",
+            Stage::Matching => "matching",
+            Stage::GateFailed => "gate failed",
+            Stage::GatePassed => "gate passed",
+        }
+    }
+
+    fn urgency(self) -> u8 {
+        match self {
+            Stage::Untrusted => 0,
+            Stage::Changed => 1,
+            Stage::GateFailed => 2,
+            Stage::Differs => 3,
+            Stage::Matching => 4,
+            Stage::Recorded => 5,
+            Stage::NotRecorded => 6,
+            Stage::GatePassed => 7,
+        }
+    }
+
+    fn recorded(self) -> bool {
+        matches!(
+            self,
+            Stage::Recorded
+                | Stage::Differs
+                | Stage::Matching
+                | Stage::GateFailed
+                | Stage::GatePassed
+        )
+    }
+}
+
+fn current_diff(p: &Port) -> Option<(usize, usize)> {
+    p.last_diff
+        .filter(|_| p.last_diff_at.as_ref().is_none_or(|s| s.port == p.port))
+}
+
+fn stage(p: &Port) -> Stage {
+    if !p.recording_problems.is_empty() {
+        return Stage::Untrusted;
+    }
+    if !p.recorded {
+        return Stage::NotRecorded;
+    }
+    if p.changed_upstream.is_some() {
+        return Stage::Changed;
+    }
+    if let Some(gate) = p.last_gate.as_ref().filter(|g| g.port == p.port) {
+        return if gate.passed {
+            Stage::GatePassed
+        } else {
+            Stage::GateFailed
+        };
+    }
+    match current_diff(p) {
+        Some((matched, total)) if total > 0 && matched == total => Stage::Matching,
+        Some((_, total)) if total > 0 => Stage::Differs,
+        _ => Stage::Recorded,
+    }
+}
+
+fn matches_original(p: &Port) -> bool {
+    let s = stage(p);
+    s == Stage::GatePassed
+        || (s.recorded() && current_diff(p).is_some_and(|(m, t)| t > 0 && m == t))
+}
+
+fn next_step(p: &Port) -> Option<String> {
+    let c = crate::app::cli_path(&p.crate_dir);
+    Some(match stage(p) {
+        Stage::Untrusted | Stage::NotRecorded => {
+            format!("record it with `rust-anything record {c}`")
+        }
+        Stage::Changed => format!("record it again with `rust-anything record {c}`, then diff it"),
+        Stage::Recorded => format!("diff it with `rust-anything diff {c}`"),
+        Stage::Differs => format!("fix the port until `rust-anything diff {c}` matches"),
+        Stage::Matching => format!("gate it with `rust-anything gate {c}`"),
+        Stage::GateFailed => {
+            let failed = p.last_gate.as_ref().map(|g| list(&g.failed));
+            match failed.filter(|f| f != "-") {
+                Some(f) => format!("fix {f}, then run `rust-anything gate {c}`"),
+                None => format!("fix the port, then run `rust-anything gate {c}`"),
+            }
+        }
+        Stage::GatePassed if p.can_enable && !p.enabled => {
+            format!("switch it on with `rust-anything enable {c}`")
+        }
+        Stage::GatePassed if p.last_bench.is_none() => {
+            format!("measure the speedup with `rust-anything report {c}`")
+        }
+        Stage::GatePassed => return None,
+    })
+}
+
+fn previous(saved_port: &str, p: &Port) -> &'static str {
+    if saved_port == p.port {
+        ""
+    } else {
+        " (previous port)"
+    }
+}
+
+fn date(at: &str) -> &str {
+    at.get(..10).unwrap_or(at)
+}
+
+fn diff_cell(p: &Port) -> String {
+    p.last_diff.map_or_else(
+        || "not run".into(),
+        |(m, t)| {
+            let prev = p.last_diff_at.as_ref().map_or("", |s| previous(&s.port, p));
+            format!("{m}/{t}{prev}")
+        },
+    )
+}
+
+fn gate_cell(p: &Port) -> String {
+    p.last_gate.as_ref().map_or_else(
+        || "not run".into(),
+        |gate| {
+            let outcome = if gate.passed { "passed" } else { "failed" };
+            format!("{outcome}{}", previous(&gate.port, p))
+        },
+    )
+}
+
+fn original_cell(p: &Port) -> String {
+    if !p.recording_problems.is_empty() {
+        format!(
+            "**cannot be trusted**: `rust-anything record {}`",
+            crate::app::cli_path(&p.crate_dir)
+        )
+    } else if !p.recorded {
+        "not recorded".into()
+    } else if p.changed_upstream.is_some() {
+        format!(
+            "**changed**: `rust-anything record {}`",
+            crate::app::cli_path(&p.crate_dir)
+        )
+    } else {
+        "unchanged".into()
+    }
+}
+
+fn noun(n: usize, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+fn bar(n: usize, of: usize) -> String {
+    const WIDTH: usize = 20;
+    let share = |scale: usize| {
+        let rounded = (n * scale + of / 2) / of;
+        if n > 0 && rounded == 0 {
+            1
+        } else if n < of && rounded == scale {
+            scale - 1
+        } else {
+            rounded
+        }
+    };
+    let filled = share(WIDTH);
+    format!(
+        "`{}{}` {}%",
+        "█".repeat(filled),
+        "░".repeat(WIDTH - filled),
+        share(100)
+    )
+}
+
+fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} {}", if bytes == 1 { "byte" } else { "bytes" })
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    }
+}
+
+fn progress(out: &mut String, map: &PortMap, total: usize) -> std::fmt::Result {
+    let mut rows: Vec<(&str, usize, usize, &str, &str)> = Vec::new();
+    if map.analyze_error.is_none() && total > 0 {
+        rows.push(("Ported", map.ported_units(), total, "unit", "units"));
+    }
+    let ports = map.ports.len();
+    if ports > 0 {
+        let count = |f: &dyn Fn(&Port) -> bool| map.ports.iter().filter(|p| f(p)).count();
+        rows.push((
+            "Recorded",
+            count(&|p| stage(p).recorded()),
+            ports,
+            "port",
+            "ports",
+        ));
+        rows.push((
+            "Matching the original",
+            count(&matches_original),
+            ports,
+            "port",
+            "ports",
+        ));
+        rows.push((
+            "Gate passed",
+            count(&|p| stage(p) == Stage::GatePassed),
+            ports,
+            "port",
+            "ports",
+        ));
+        let switchable = count(&|p| p.can_enable);
+        if switchable > 0 {
+            rows.push((
+                "Switched on",
+                count(&|p| p.can_enable && p.enabled),
+                switchable,
+                "port",
+                "ports",
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "| Stage | Done | Progress |")?;
+    writeln!(out, "| --- | ---: | --- |")?;
+    for (name, n, of, one, many) in rows {
+        writeln!(
+            out,
+            "| {name} | {n} of {of} {} | {} |",
+            noun(of, one, many),
+            bar(n, of)
+        )?;
+    }
+    writeln!(out)
+}
+
+fn next_line(out: &mut String, map: &PortMap, repo: &Path) -> std::fmt::Result {
+    let mut steps: Vec<(u8, &Port, String)> = map
+        .ports
+        .iter()
+        .filter_map(|p| next_step(p).map(|s| (stage(p).urgency(), p, s)))
+        .collect();
+    steps.sort_by_key(|(urgency, _, _)| *urgency);
+    if let Some((_, p, step)) = steps.first() {
+        write!(out, "**Next:** `{}` ({}): {step}.", p.unit, stage(p).word())?;
+        let more = steps.len() - 1;
+        if more > 0 {
+            write!(
+                out,
+                " {more} more {} a next step in the table below.",
+                noun(more, "port has", "ports have")
+            )?;
+        }
+        return writeln!(out, "\n");
+    }
+    if map.analyze_error.is_some() {
+        return Ok(());
+    }
+    let first_left = map
+        .not_ported
+        .iter()
+        .find(|u| !matches!(u.status, Status::Keep | Status::Blocked));
+    if let Some(u) = first_left {
+        if repo.join(MANIFEST).is_file() {
+            writeln!(
+                out,
+                "**Next:** port `{}`, the unit `analyze` suggests first.\n",
+                u.unit
+            )
+        } else {
+            writeln!(
+                out,
+                "**Next:** port `{}`, the unit `analyze` suggests first: `rust-anything bridge {} {}`.\n",
+                u.unit,
+                crate::app::cli_path(repo),
+                crate::app::cli_arg(&u.unit)
+            )
+        }
+    } else if !map.ports.is_empty() {
+        writeln!(
+            out,
+            "**Next:** nothing left. Every port passed its gate, and every other unit stays in the original on purpose.\n"
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn details(out: &mut String, map: &PortMap, links: &Links) -> std::fmt::Result {
+    if map.ports.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "## Port details\n")?;
+    for p in &map.ports {
+        writeln!(out, "### `{}` in `{}`\n", p.unit, p.crate_dir)?;
+        let mut status = stage(p).word().to_string();
+        if p.enabled {
+            status.push_str(", switched on");
+        }
+        writeln!(out, "- **Status:** {status}")?;
+        if let Some(step) = next_step(p) {
+            writeln!(out, "- **Next step:** {step}")?;
+        }
+        let sources: Vec<String> = if p.files.is_empty() {
+            vec![links.unit(&p.unit)]
+        } else {
+            p.files.iter().map(|f| links.unit(f)).collect()
+        };
+        writeln!(out, "- **Source:** {}", sources.join(", "))?;
+        let crate_files: Vec<String> = ["src/port.rs", CASES, MANIFEST, "report/REPORT.md"]
+            .iter()
+            .filter(|f| {
+                let dir = Path::new(&p.crate_dir);
+                let dir = if dir.is_absolute() {
+                    dir.to_path_buf()
+                } else {
+                    links.root.join(dir)
+                };
+                dir.join(f).is_file()
+            })
+            .map(|f| links.krate(&p.crate_dir, f))
+            .collect();
+        write!(
+            out,
+            "- **Crate:** {}, {} (`{}`)",
+            links.krate(&p.crate_dir, ""),
+            p.language_name,
+            p.kind
+        )?;
+        if crate_files.is_empty() {
+            writeln!(out)?;
+        } else {
+            writeln!(out, ": {}", crate_files.join(", "))?;
+        }
+        if p.cases == 0 {
+            writeln!(out, "- **Recording:** no cases yet")?;
+        } else {
+            writeln!(
+                out,
+                "- **Recording:** {} {}, {}",
+                p.cases,
+                noun(p.cases, "case", "cases"),
+                size(p.recording_bytes)
+            )?;
+        }
+        writeln!(out, "- **Original:** {}", original_cell(p))?;
+        let last_diff = match (p.last_diff, &p.last_diff_at) {
+            (None, _) => "not run".to_string(),
+            (Some((m, t)), None) => format!("{m}/{t} cases match"),
+            (Some((m, t)), Some(at)) => format!(
+                "{m}/{t} cases match, {}{}",
+                date(&at.at),
+                previous(&at.port, p)
+            ),
+        };
+        writeln!(out, "- **Last diff:** {last_diff}")?;
+        let last_gate = p.last_gate.as_ref().map_or_else(
+            || "not run".to_string(),
+            |g| {
+                let mut s = if g.passed {
+                    "passed".to_string()
+                } else if g.failed.is_empty() {
+                    "failed".to_string()
+                } else {
+                    format!("failed ({})", list(&g.failed))
+                };
+                if let Some(b) = &g.behavior {
+                    let _ = write!(s, ", {}/{} cases match", b.matched, b.total);
+                }
+                let _ = write!(s, ", {}{}", date(&g.at), previous(&g.port, p));
+                s
+            },
+        );
+        writeln!(out, "- **Last gate:** {last_gate}")?;
+        let speed = p.last_bench.as_ref().map_or_else(
+            || "not measured (`rust-anything report` measures it)".to_string(),
+            |b| {
+                format!(
+                    "{} (`report`, {}{})",
+                    crate::harness::speed_phrase(b.speedup),
+                    date(&b.at),
+                    previous(&b.port, p)
+                )
+            },
+        );
+        writeln!(out, "- **Speed:** {speed}")?;
+        writeln!(out, "- **In Rust:** {}", list(&p.in_rust))?;
+        writeln!(
+            out,
+            "- **Kept in the original:** {}",
+            list(&p.kept_in_original)
+        )?;
+        let switched = if !p.can_enable {
+            format!(
+                "`enable` does not switch a {} `{}` crate",
+                p.language_name, p.kind
+            )
+        } else if p.enabled {
+            "yes".into()
+        } else {
+            "no".into()
+        };
+        writeln!(out, "- **Switched on:** {switched}")?;
+        let last_change = p.last_change.as_ref().map_or("none".into(), |e| {
+            format!("{}: {}", date(&e.time), crate::audit::summary(e))
+        });
+        writeln!(out, "- **Last change:** {last_change}\n")?;
+    }
+    Ok(())
 }
 
 fn list(items: &[String]) -> String {
@@ -967,10 +1452,14 @@ mod tests {
                 in_rust: Vec::new(),
                 kept_in_original: Vec::new(),
                 cases: 0,
+                recording_bytes: 0,
                 recorded: false,
+                can_enable: true,
+                files: Vec::new(),
                 last_diff: None,
                 last_diff_at: None,
                 last_gate: None,
+                last_bench: None,
                 changed_upstream: None,
                 recording_problems: Vec::new(),
                 last_change: None,
@@ -1017,6 +1506,368 @@ mod tests {
                 "Regenerate with `rust-anything map {quoted} --write`. Commit this file:"
             )),
             "{written_footer}"
+        );
+    }
+
+    fn sample_port(unit: &str, crate_dir: &str) -> Port {
+        Port {
+            unit: unit.into(),
+            crate_dir: crate_dir.into(),
+            language: "ts".into(),
+            language_name: "TypeScript/JavaScript".into(),
+            kind: "napi".into(),
+            port: "now".into(),
+            enabled: false,
+            in_rust: vec!["f".into()],
+            kept_in_original: Vec::new(),
+            cases: 40,
+            recording_bytes: 3 * 1024,
+            recorded: true,
+            can_enable: true,
+            files: Vec::new(),
+            last_diff: None,
+            last_diff_at: None,
+            last_gate: None,
+            last_bench: None,
+            changed_upstream: None,
+            recording_problems: Vec::new(),
+            last_change: None,
+        }
+    }
+
+    fn saved(port: &str) -> Saved {
+        Saved {
+            at: "2026-12-05T08:00:00Z".into(),
+            port: port.into(),
+        }
+    }
+
+    fn gate(passed: bool, failed: &[&str], port: &str) -> LastGate {
+        LastGate {
+            passed,
+            failed: failed.iter().map(|f| (*f).to_string()).collect(),
+            behavior: Some(crate::audit::Count {
+                matched: 40,
+                total: 40,
+            }),
+            at: "2026-12-06T09:00:00Z".into(),
+            port: port.into(),
+        }
+    }
+
+    #[test]
+    fn the_map_opens_with_progress_and_the_most_urgent_next_step() {
+        let mut map = empty_map();
+        let fresh = Port {
+            recorded: false,
+            cases: 0,
+            recording_bytes: 0,
+            ..sample_port("src/a.ts", "rust/a-rs")
+        };
+        let differs = Port {
+            last_diff: Some((31, 40)),
+            last_diff_at: Some(saved("now")),
+            ..sample_port("src/b.ts", "rust/b-rs")
+        };
+        let done = Port {
+            enabled: true,
+            last_diff: Some((40, 40)),
+            last_diff_at: Some(saved("now")),
+            last_gate: Some(gate(true, &[], "now")),
+            last_bench: Some(LastBench {
+                speedup: 7.42,
+                at: "2026-12-06T10:00:00Z".into(),
+                port: "now".into(),
+            }),
+            ..sample_port("src/c.ts", "rust/c-rs")
+        };
+        map.ports = vec![fresh, differs, done];
+        map.not_ported = vec![unit("src/d.ts")];
+        let text = markdown(&map);
+        assert!(text.contains("| Stage | Done | Progress |"), "{text}");
+        assert!(
+            text.contains("| Ported | 3 of 4 units | `███████████████░░░░░` 75% |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| Recorded | 2 of 3 ports | `█████████████░░░░░░░` 67% |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| Matching the original | 1 of 3 ports | `███████░░░░░░░░░░░░░` 33% |"),
+            "{text}"
+        );
+        assert!(text.contains("| Gate passed | 1 of 3 ports |"), "{text}");
+        assert!(text.contains("| Switched on | 1 of 3 ports |"), "{text}");
+        assert!(
+            text.contains(
+                "**Next:** `src/b.ts` (differs): fix the port until `rust-anything diff rust/b-rs` matches. \
+                 1 more port has a next step in the table below."
+            ),
+            "{text}"
+        );
+        let progress = text.find("| Stage |").unwrap();
+        let ports = text.find("## Ports").unwrap();
+        let details = text.find("## Port details").unwrap();
+        assert!(progress < ports && ports < details, "{text}");
+        assert!(text.find("## Not ported yet").unwrap() < details, "{text}");
+    }
+
+    #[test]
+    fn each_port_gets_one_status_word_and_a_detail_section() {
+        let mut map = empty_map();
+        map.ports = vec![
+            Port {
+                recorded: false,
+                cases: 0,
+                recording_bytes: 0,
+                ..sample_port("src/a.ts", "rust/a-rs")
+            },
+            Port {
+                last_diff: Some((31, 40)),
+                last_diff_at: Some(saved("now")),
+                ..sample_port("src/b.ts", "rust/b-rs")
+            },
+            Port {
+                last_diff: Some((40, 40)),
+                last_diff_at: Some(saved("now")),
+                last_gate: Some(gate(false, &["clippy", "size"], "now")),
+                ..sample_port("src/c.ts", "rust/c-rs")
+            },
+            Port {
+                enabled: true,
+                last_diff: Some((40, 40)),
+                last_diff_at: Some(saved("now")),
+                last_gate: Some(gate(true, &[], "now")),
+                last_bench: Some(LastBench {
+                    speedup: 7.42,
+                    at: "2026-12-06T10:00:00Z".into(),
+                    port: "now".into(),
+                }),
+                ..sample_port("src/d.ts", "rust/d-rs")
+            },
+        ];
+        let text = markdown(&map);
+        assert!(
+            text.contains("| Unit | Crate | Status | Cases | Last diff | Last gate | Next step |"),
+            "{text}"
+        );
+        for row in [
+            "| `src/a.ts` | `rust/a-rs` | not recorded | 0 | not run | not run | record it with `rust-anything record rust/a-rs` |",
+            "| `src/b.ts` | `rust/b-rs` | differs | 40 | 31/40 | not run | fix the port until `rust-anything diff rust/b-rs` matches |",
+            "| `src/c.ts` | `rust/c-rs` | gate failed | 40 | 40/40 | failed | fix `clippy`, `size`, then run `rust-anything gate rust/c-rs` |",
+            "| `src/d.ts` | `rust/d-rs` | gate passed, switched on | 40 | 40/40 | passed | none |",
+        ] {
+            assert!(text.contains(row), "{row}\n{text}");
+        }
+        assert!(text.contains("### `src/d.ts` in `rust/d-rs`\n"), "{text}");
+        for line in [
+            "- **Status:** gate passed, switched on\n",
+            "- **Recording:** 40 cases, 3.0 KB\n",
+            "- **Last diff:** 40/40 cases match, 2026-12-05\n",
+            "- **Last gate:** passed, 40/40 cases match, 2026-12-06\n",
+            "- **Speed:** 7.4x faster (`report`, 2026-12-06)\n",
+            "- **In Rust:** `f`\n",
+            "- **Switched on:** yes\n",
+            "- **Last gate:** failed (`clippy`, `size`), 40/40 cases match, 2026-12-06\n",
+            "- **Recording:** no cases yet\n",
+            "- **Speed:** not measured (`rust-anything report` measures it)\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(!text.contains("- **Next step:** none"), "{text}");
+    }
+
+    #[test]
+    fn a_result_from_a_previous_port_does_not_count_as_matching() {
+        let mut map = empty_map();
+        map.ports = vec![Port {
+            last_diff: Some((40, 40)),
+            last_diff_at: Some(saved("before")),
+            last_gate: Some(gate(true, &[], "before")),
+            ..sample_port("src/a.ts", "rust/a-rs")
+        }];
+        let text = markdown(&map);
+        assert!(
+            text.contains(
+                "| `src/a.ts` | `rust/a-rs` | recorded | 40 | 40/40 (previous port) | passed (previous port) | diff it with `rust-anything diff rust/a-rs` |"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("| Matching the original | 0 of 1 port |"),
+            "{text}"
+        );
+        assert!(text.contains("| Gate passed | 0 of 1 port |"), "{text}");
+        assert!(
+            text.contains("- **Last diff:** 40/40 cases match, 2026-12-05 (previous port)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_changed_or_untrusted_recording_comes_before_every_other_next_step() {
+        let mut map = empty_map();
+        map.ports = vec![
+            Port {
+                last_diff: Some((1, 40)),
+                ..sample_port("src/a.ts", "rust/a-rs")
+            },
+            Port {
+                changed_upstream: Some("src/b.ts changed".into()),
+                ..sample_port("src/b.ts", "rust/b-rs")
+            },
+        ];
+        let text = markdown(&map);
+        assert!(
+            text.contains(
+                "**Next:** `src/b.ts` (original changed): record it again with `rust-anything record rust/b-rs`, then diff it."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("- **Original:** **changed**: `rust-anything record rust/b-rs`\n"),
+            "{text}"
+        );
+        map.ports[0].recording_problems = vec!["cases edited".into()];
+        let text = markdown(&map);
+        assert!(
+            text.contains("**Next:** `src/a.ts` (recording not trusted): record it with"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn with_no_step_left_on_a_port_next_names_the_unit_to_port_or_says_it_is_done() {
+        let mut map = empty_map();
+        map.ports = vec![Port {
+            enabled: true,
+            last_gate: Some(gate(true, &[], "now")),
+            last_bench: Some(LastBench {
+                speedup: 2.0,
+                at: "2026-12-06T10:00:00Z".into(),
+                port: "now".into(),
+            }),
+            ..sample_port("src/a.ts", "rust/a-rs")
+        }];
+        map.not_ported = vec![
+            Unported {
+                status: crate::analyze::Status::Keep,
+                ..unit("src/view/")
+            },
+            unit("src/b.ts"),
+        ];
+        let text = markdown_with(&map, Path::new("app"), false);
+        assert!(
+            text.contains(
+                "**Next:** port `src/b.ts`, the unit `analyze` suggests first: `rust-anything bridge app src/b.ts`."
+            ),
+            "{text}"
+        );
+        map.not_ported.pop();
+        let text = markdown(&map);
+        assert!(
+            text.contains("**Next:** nothing left. Every port passed its gate"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| gate passed, switched on | 40 | not run | passed | none |"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn units_and_crates_link_to_their_files_from_where_the_map_is_read() {
+        let dir = crate::app::temp_dir("map-links").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("rust/a-rs/src")).unwrap();
+        std::fs::write(dir.join("src/a b.ts"), "").unwrap();
+        std::fs::write(dir.join("src/next.ts"), "").unwrap();
+        std::fs::write(dir.join("rust/a-rs/src/port.rs"), "").unwrap();
+        std::fs::write(dir.join("rust/a-rs/cases.jsonl"), "{}\n").unwrap();
+        let mut map = empty_map();
+        map.root = dir.clone();
+        map.ports = vec![Port {
+            files: vec!["src/a b.ts".into(), "src/gone.ts".into()],
+            ..sample_port("src/a b.ts", "rust/a-rs")
+        }];
+        map.not_ported = vec![unit("src/next.ts")];
+        let written = markdown_with(&map, Path::new("."), true);
+        let printed = markdown_with(&map, Path::new("."), false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            written.contains("| [`src/a b.ts`](../src/a%20b.ts) | [`rust/a-rs`](../rust/a-rs) |"),
+            "{written}"
+        );
+        assert!(
+            written.contains("| [`src/next.ts`](../src/next.ts) | ready |"),
+            "{written}"
+        );
+        assert!(
+            written.contains("- **Source:** [`src/a b.ts`](../src/a%20b.ts), `src/gone.ts`\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains(
+                "- **Crate:** [`rust/a-rs`](../rust/a-rs), TypeScript/JavaScript (`napi`): \
+                 [`src/port.rs`](../rust/a-rs/src/port.rs), [`cases.jsonl`](../rust/a-rs/cases.jsonl)\n"
+            ),
+            "{written}"
+        );
+        assert!(
+            printed.contains("| [`src/a b.ts`](src/a%20b.ts) | [`rust/a-rs`](rust/a-rs) |"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn the_progress_bar_is_never_full_or_empty_unless_the_count_is() {
+        assert_eq!(bar(0, 3), "`░░░░░░░░░░░░░░░░░░░░` 0%");
+        assert_eq!(bar(3, 3), "`████████████████████` 100%");
+        assert_eq!(bar(1, 1000), "`█░░░░░░░░░░░░░░░░░░░` 1%");
+        assert_eq!(bar(999, 1000), "`███████████████████░` 99%");
+        assert_eq!(size(1), "1 byte");
+        assert_eq!(size(1536), "1.5 KB");
+        assert_eq!(size(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn the_speedup_comes_from_the_last_report_when_it_timed_anything() {
+        let dir = crate::app::temp_dir("map-last-bench").unwrap();
+        let none = last_bench(&dir);
+        std::fs::create_dir_all(dir.join("report")).unwrap();
+        let card = |bench: serde_json::Value| {
+            serde_json::json!({
+                "schema": crate::card::SCHEMA,
+                "at": "2026-12-06T10:00:00Z",
+                "port": "abc",
+                "speedup": 3.5,
+                "bench": bench,
+            })
+            .to_string()
+        };
+        std::fs::write(
+            dir.join("report/report.json"),
+            card(serde_json::json!([{"failing": true}])),
+        )
+        .unwrap();
+        let all_failing = last_bench(&dir);
+        std::fs::write(
+            dir.join("report/report.json"),
+            card(serde_json::json!([{"failing": true}, {"failing": false}])),
+        )
+        .unwrap();
+        let timed = last_bench(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(all_failing, None);
+        assert_eq!(
+            timed,
+            Some(LastBench {
+                speedup: 3.5,
+                at: "2026-12-06T10:00:00Z".into(),
+                port: "abc".into(),
+            })
         );
     }
 }

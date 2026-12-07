@@ -330,6 +330,7 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
                 original_ns: o,
                 rust_ns: n,
                 speedup: o / n,
+                ..Default::default()
             })
         })
         .collect())

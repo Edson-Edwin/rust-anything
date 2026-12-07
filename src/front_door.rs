@@ -1331,9 +1331,10 @@ fn unit_dependency(path: &str, crate_dir: &Path) -> InlineTable {
         .ok()
         .and_then(|text| text.parse::<DocumentMut>().ok())
         .is_some_and(|doc| {
-            doc.get("features")
-                .and_then(|f| f.get(crate::codegen::PYTHON_MODULE))
-                .is_some()
+            doc.get("features").is_some_and(|f| {
+                f.get(crate::codegen::PYTHON_MODULE).is_some()
+                    || f.get(crate::bridge::ALLOCATOR_FEATURE).is_some()
+            })
         });
     if has_module {
         dep.insert("default-features", false.into());
@@ -1679,6 +1680,13 @@ mod tests {
             "[package]\nname = \"x-rs\"\n\n[features]\ndefault = [\"python-module\"]\npython-module = []\n",
         );
         assert_eq!(python, "{ path = \"../x-rs\", default-features = false }");
+        let allocator = dep(
+            "[package]\nname = \"x-rs\"\n\n[features]\ndefault = [\"global-allocator\"]\nglobal-allocator = []\n",
+        );
+        assert_eq!(
+            allocator,
+            "{ path = \"../x-rs\", default-features = false }"
+        );
         // A unit that has no such feature (Node, a hand-written crate) is linked as before.
         assert_eq!(
             dep("[package]\nname = \"x-rs\"\n"),

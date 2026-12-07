@@ -59,6 +59,11 @@ pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
     snapshot(m).map(|s| (s.hash, s.files))
 }
 
+/// Key in `recorded-from.json`: the original's files the recorded cases ran, by their path from
+/// the repository root, from V8 coverage (TS/JS). The fingerprint covers them with the files the
+/// import walk finds, and `gate`'s `size` counts them.
+pub(crate) const RAN: &str = "ran";
+
 /// What `record` keeps of the original's unit: the FNV-1a `fingerprint`, which recordings have
 /// always carried, and the SHA-256 of each file, so a stale recording names the files that
 /// changed and a change that keeps the 64-bit fingerprint is still seen.
@@ -76,8 +81,149 @@ const FILE_DIGESTS: &str = "file_sha256";
 /// The unit's files and what they hold now; `None` when the unit is not there or a file of it
 /// cannot be read.
 pub fn snapshot(m: &Manifest) -> Option<Snapshot> {
+    snapshot_with(m, &[])
+}
+
+/// [`snapshot`] that also covers `ran`, files the recording ran that the import walk may not
+/// reach.
+fn snapshot_with(m: &Manifest, ran: &[std::path::PathBuf]) -> Option<Snapshot> {
     // What the unit imports from the rest of the repository is part of what the recording shows.
-    hash_files(m, crate::harness::imported_closure(m, unit_files(m)?))
+    let mut files = crate::harness::imported_closure(m, unit_files(m)?);
+    if !ran.is_empty() {
+        let walked: std::collections::HashSet<std::path::PathBuf> = files
+            .iter()
+            .map(|f| f.canonical().unwrap_or_else(|_| f.clone()))
+            .collect();
+        files.extend(ran.iter().filter(|f| !walked.contains(*f)).cloned());
+    }
+    hash_files(m, files)
+}
+
+/// The unit as it is now, over the files `saved` (a parsed `recorded-from.json`) says the
+/// recording ran too.
+fn saved_snapshot(m: &Manifest, saved: &Value) -> Option<Snapshot> {
+    snapshot_with(m, &ran_in(saved, m))
+}
+
+/// The files `saved` lists under [`RAN`] that still exist, by their real paths.
+fn ran_in(saved: &Value, m: &Manifest) -> Vec<std::path::PathBuf> {
+    let root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
+    saved[RAN]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|f| root.join(f).canonical().ok())
+        .filter(|f| f.starts_with(&root) && f.is_file())
+        .collect()
+}
+
+/// The original's files the recorded cases ran, as `record` saved them from V8 coverage; `None`
+/// for a recording that saved none (another language, or made before they were saved).
+pub fn ran_files(crate_dir: &Path, m: &Manifest) -> Option<Vec<std::path::PathBuf>> {
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    saved[RAN].as_array()?;
+    Some(ran_in(&saved, m))
+}
+
+/// The files of the original that V8 coverage in `dir` (`NODE_V8_COVERAGE`) shows code ran in:
+/// under the repository root, not under `node_modules` or in a Rust crate (the driver `record`
+/// writes, another unit's bindings), in the unit's language. Real paths, sorted.
+pub fn node_ran(dir: &Path, m: &Manifest) -> Vec<std::path::PathBuf> {
+    let root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(report) = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        for script in report["result"].as_array().into_iter().flatten() {
+            let ran = script["functions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| {
+                    f["ranges"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|r| r["count"].as_u64().is_some_and(|n| n > 0))
+                });
+            let Some(path) = script["url"]
+                .as_str()
+                .filter(|_| ran)
+                .and_then(|u| crate::walk::file_url_path(u, &root))
+                .and_then(|p| Path::new(&p).canonical().ok())
+            else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let in_crate = path
+                .ancestors()
+                .skip(1)
+                .take_while(|a| *a != root && a.starts_with(&root))
+                .any(|a| a.join("Cargo.toml").is_file());
+            let language = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| m.language.extensions().contains(&e));
+            if language && !in_crate && !rel.components().any(|c| c.as_os_str() == "node_modules") {
+                out.insert(path);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `before`, the snapshot `record` took before the cases ran, over `ran` too. A file of `before`
+/// keeps the digest it had then, so a change made while the cases ran is stale at the next check.
+pub(crate) fn with_ran(m: &Manifest, before: Snapshot, ran: &[std::path::PathBuf]) -> Snapshot {
+    if ran.is_empty() {
+        return before;
+    }
+    let Some(mut after) = snapshot_with(m, ran) else {
+        return before;
+    };
+    for (file, digest) in &before.digests {
+        if let Some(d) = after.digests.get_mut(file) {
+            d.clone_from(digest);
+        }
+    }
+    after
+}
+
+/// How `recorded-from.json` lists `ran`: by path from the repository root.
+pub(crate) fn ran_keys(m: &Manifest, ran: &[std::path::PathBuf]) -> Vec<String> {
+    let root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
+    ran.iter()
+        .map(|f| digest_key(f.strip_prefix(&root).unwrap_or(f)))
+        .collect()
+}
+
+/// The files of `ran` the import walk does not reach from the unit, by path from the root.
+pub(crate) fn unwalked(m: &Manifest, ran: &[std::path::PathBuf]) -> Vec<String> {
+    let Some(unit) = unit_files(m) else {
+        return Vec::new();
+    };
+    let walked: std::collections::HashSet<std::path::PathBuf> =
+        crate::harness::imported_closure(m, unit)
+            .into_iter()
+            .map(|f| f.canonical().unwrap_or(f))
+            .collect();
+    let missing: Vec<std::path::PathBuf> = ran
+        .iter()
+        .filter(|f| !walked.contains(*f))
+        .cloned()
+        .collect();
+    ran_keys(m, &missing)
 }
 
 /// The unit's own files: the file, or every file under the folder.
@@ -439,9 +585,55 @@ fn cases_hash(text: &str, n: usize) -> String {
 /// it with) and the first line that program prints about its version. `record` saves it as
 /// `runtime` in `recorded-from.json`. `None` when the program does not run or prints nothing.
 pub fn runtime_identity(lang: crate::lang::Lang) -> Option<Value> {
+    if lang == crate::lang::Lang::Ts
+        && let Some(node) = node_identity()
+    {
+        return Some(node);
+    }
     let (program, args) = runtime_program(lang);
     let banner = crate::doctor::probe(&program, args)?;
     (!banner.is_empty()).then(|| json!({ "program": program, "version": banner }))
+}
+
+const NODE_IDENTITY: &str = "const v = process.versions; let l = null; try { l = \
+    Intl.DateTimeFormat().resolvedOptions().locale } catch {} console.log(JSON.stringify({ \
+    version: process.version, v8: v.v8, icu: v.icu, unicode: v.unicode, tz: v.tz, cldr: v.cldr, \
+    intl_locale: l }))";
+
+fn node_identity() -> Option<Value> {
+    let out = crate::process::output(
+        std::process::Command::new("node").args(["-e", NODE_IDENTITY]),
+        crate::process::QUICK,
+    )
+    .ok()?;
+    if !out.success() {
+        return None;
+    }
+    let text = out.stdout_text();
+    let found: Value = serde_json::from_str(text.lines().last()?).ok()?;
+    let version = found["version"].as_str().filter(|v| v.starts_with('v'))?;
+    let mut identity = json!({ "program": "node", "version": version });
+    for key in ["v8", "icu", "unicode", "tz", "cldr", "intl_locale"] {
+        if let Some(v) = found[key].as_str() {
+            identity[key] = json!(v);
+        }
+    }
+    Some(identity)
+}
+
+const LOCALE_VARIABLES: [&str; 4] = ["LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG"];
+
+pub fn locale() -> Value {
+    locale_of(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+}
+
+fn locale_of(var: impl Fn(&str) -> Option<String>) -> Value {
+    Value::Object(
+        LOCALE_VARIABLES
+            .iter()
+            .map(|name| ((*name).to_string(), json!(var(name))))
+            .collect(),
+    )
 }
 
 /// The program each harness runs the original with, and the arguments that print its version.
@@ -471,7 +663,7 @@ fn runtime_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<
     let now = now?;
     let (program, version) = (now["program"].as_str()?, now["version"].as_str()?);
     if (was_program, was_version) == (program, version) {
-        return None;
+        return data_note(was, now, crate_dir);
     }
     Some(format!(
         "the recording was made under `{was_program}` ({was_version}) and this run uses \
@@ -480,6 +672,40 @@ fn runtime_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<
          like",
         crate::app::cli_path(crate_dir)
     ))
+}
+
+fn data_note(was: &Value, now: &Value, crate_dir: &Path) -> Option<String> {
+    let differ: Vec<String> = [
+        ("icu", "ICU"),
+        ("unicode", "Unicode"),
+        ("tz", "tz data"),
+        ("cldr", "CLDR"),
+    ]
+    .iter()
+    .filter_map(|(key, name)| {
+        let (a, b) = (was[key].as_str()?, now[key].as_str()?);
+        (a != b).then(|| format!("{name} {a} -> {b}"))
+    })
+    .collect();
+    if differ.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the recording was made under `{}` {} with other data than this run's ({}): a mismatch in \
+         text, case folding, `Intl` or dates may come from that rather than the port. Record again \
+         here (`rust-anything record {}`) to compare like with like",
+        was["program"].as_str().unwrap_or_default(),
+        was["version"].as_str().unwrap_or_default(),
+        differ.join(", "),
+        crate::app::cli_path(crate_dir)
+    ))
+}
+
+pub fn runtime_mismatch(crate_dir: &Path, m: &Manifest) -> Option<String> {
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    saved.get("runtime")?;
+    runtime_note(&saved, runtime_identity(m.language).as_ref(), crate_dir)
 }
 
 /// Where the machine's zone is kept when `TZ` names none.
@@ -739,6 +965,7 @@ pub(crate) fn save_recorded_from(
         "messages": m.messages,
     });
     saved["time_zone"] = time_zone(crate_dir);
+    saved["locale"] = locale();
     if let Ok(text) = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)) {
         let n = text.lines().count();
         saved["cases"] = json!(n);
@@ -752,10 +979,93 @@ pub(crate) fn save_recorded_from(
             saved[key] = value;
         }
     }
+    write_recorded_from(crate_dir, &path, &saved)
+}
+
+fn write_recorded_from(crate_dir: &Path, path: &Path, saved: &Value) -> Result<()> {
     let tmp = crate_dir.join(format!(".{RECORDED_FROM}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&saved)? + "\n")
+    std::fs::write(&tmp, serde_json::to_string_pretty(saved)? + "\n")
         .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub args: Vec<String>,
+    pub cwd: std::path::PathBuf,
+}
+
+pub fn save_invocation(crate_dir: &Path, args: &[String], cwd: &Path) -> Result<()> {
+    let path = crate_dir.join(RECORDED_FROM);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut saved: Value =
+        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    saved["invocation"] = json!({
+        "args": args,
+        "cwd": folder_from(crate_dir, cwd),
+    });
+    write_recorded_from(crate_dir, &path, &saved)
+}
+
+fn folder_from(base: &Path, to: &Path) -> String {
+    use std::path::Component;
+    let from: Vec<Component> = base.components().collect();
+    let to_parts: Vec<Component> = to.components().collect();
+    let common = from
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let rooted = |c: &Component| matches!(c, Component::Prefix(_) | Component::RootDir);
+    if from.iter().take(common).filter(|c| rooted(c)).count()
+        < from.iter().filter(|c| rooted(c)).count()
+    {
+        return to.to_string_lossy().into_owned();
+    }
+    let mut parts: Vec<String> =
+        std::iter::repeat_n("..".to_string(), from.len() - common).collect();
+    parts.extend(
+        to_parts[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
+}
+
+pub fn saved_invocation(crate_dir: &Path) -> Result<Invocation> {
+    let dir = crate::app::cli_path(crate_dir);
+    let path = crate_dir.join(RECORDED_FROM);
+    let saved: Option<Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let Some(saved) = saved else {
+        anyhow::bail!(
+            "{} is missing or unreadable, so there is no `record` to run again: run \
+             `rust-anything record {dir}` with the flags you mean",
+            path.display()
+        );
+    };
+    let invocation = &saved["invocation"];
+    let args: Option<Vec<String>> = invocation["args"]
+        .as_array()
+        .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
+    let (Some(args), Some(cwd)) = (args, invocation["cwd"].as_str()) else {
+        anyhow::bail!(
+            "{} does not say how the recording was made (it was made by an older rust-anything, \
+             through MCP or `go`): run `rust-anything record {dir}` with the flags you mean, and \
+             `--again` repeats them from then on",
+            path.display()
+        );
+    };
+    Ok(Invocation {
+        args,
+        cwd: crate_dir.join(cwd),
+    })
 }
 
 /// The coverage `record` saved: `{"lines", "reached", "files": [{"file", "lines", "reached",
@@ -852,6 +1162,7 @@ pub fn node_coverage(dir: &Path, m: &Manifest) -> Option<Value> {
         crate::gate::with_local_imports(&m.root, &aliases, unit)
             .into_iter()
             .filter_map(|p| p.canonical().ok())
+            .chain(node_ran(dir, m))
             .collect();
     files.sort();
     files.dedup();
@@ -1033,7 +1344,7 @@ pub fn stale(crate_dir: &Path, m: &Manifest) -> Option<String> {
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
     saved["fingerprint"].as_str()?;
-    stale_against(&saved, &snapshot(m)?, m, crate_dir)
+    stale_against(&saved, &saved_snapshot(m, &saved)?, m, crate_dir)
 }
 
 /// Why `cases.jsonl` is no longer what `record` wrote, if it is not: its recorded lines were
@@ -1196,7 +1507,7 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                     )));
                 }
             } else {
-                match snapshot(m) {
+                match saved_snapshot(m, saved) {
                     // `try_exists`: a parent folder that denies access makes `exists()` say
                     // false, which would read as an absent unit; only `Ok(false)` is absent.
                     None if !matches!(m.root.join(&m.unit).try_exists(), Ok(false)) => v.problems.push(format!(
@@ -2256,6 +2567,79 @@ mod verify_tests {
         (dir, m)
     }
 
+    #[test]
+    fn files_the_recorded_cases_ran_are_fingerprinted_with_what_the_walk_finds() {
+        let (dir, m) = recorded("fingerprint-ran");
+        let krate = dir.join("port");
+        let coverage = krate.join(".rust-anything/coverage");
+        std::fs::create_dir_all(&coverage).unwrap();
+        std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        for (file, text) in [
+            ("plugins/extra.ts", "export const e = 1\n"),
+            ("plugins/never.ts", "export const n = 1\n"),
+            ("node_modules/x/index.js", "module.exports = 1\n"),
+            ("port/.rust-anything/record.mjs", "export {}\n"),
+        ] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let url = |file: &str| format!("file://{}", dir.join(file).canonical().unwrap().display());
+        let script = |url: String, count: u64| json!({"url": url, "functions": [{"ranges": [{"startOffset": 0, "endOffset": 5, "count": count}]}]});
+        let report = json!({"result": [
+            script(url("lib.ts"), 1),
+            script(url("plugins/extra.ts"), 1),
+            script(url("plugins/never.ts"), 0),
+            script(url("node_modules/x/index.js"), 1),
+            script(url("port/.rust-anything/record.mjs"), 1),
+            script("node:internal/main".into(), 1),
+        ]});
+        std::fs::write(coverage.join("coverage-1.json"), report.to_string()).unwrap();
+
+        let ran = node_ran(&coverage, &m);
+        assert_eq!(ran_keys(&m, &ran), ["lib.ts", "plugins/extra.ts"]);
+        assert_eq!(unwalked(&m, &ran), ["plugins/extra.ts"]);
+        let before = snapshot(&m).unwrap();
+        let snap = with_ran(&m, before, &ran);
+        assert_eq!(snap.files, 2);
+        save_recorded_from(&dir, &m, &snap, None, json!({ RAN: ran_keys(&m, &ran) })).unwrap();
+        assert_eq!(stale(&dir, &m), None);
+        assert_eq!(
+            ran_files(&dir, &m).map(|f| ran_keys(&m, &f)),
+            Some(vec!["lib.ts".to_string(), "plugins/extra.ts".to_string()])
+        );
+
+        std::fs::write(dir.join("plugins/extra.ts"), "export const e = 2\n").unwrap();
+        let why = stale(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("changed: plugins/extra.ts (imported)")),
+            "{why:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_changed_while_the_cases_ran_leaves_the_recording_stale() {
+        let (dir, m) = recorded("fingerprint-ran-during");
+        std::fs::write(dir.join("extra.ts"), "export const e = 1\n").unwrap();
+        let before = snapshot(&m).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export function f(x: number) { return -x }\n",
+        )
+        .unwrap();
+        let ran = vec![dir.join("extra.ts").canonical().unwrap()];
+        let snap = with_ran(&m, before, &ran);
+        save_recorded_from(&dir, &m, &snap, None, json!({ RAN: ran_keys(&m, &ran) })).unwrap();
+        let why = stale(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("changed: lib.ts")),
+            "{why:?}"
+        );
+    }
+
     fn saved(dir: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(dir.join(RECORDED_FROM)).unwrap()).unwrap()
     }
@@ -2393,6 +2777,117 @@ mod verify_tests {
         // will say that itself).
         assert_eq!(runtime_note(&json!({}), Some(&newer), dir), None);
         assert_eq!(runtime_note(&saved, None, dir), None);
+    }
+
+    #[test]
+    fn the_same_runtime_with_other_icu_or_tz_data_is_noted() {
+        let dir = Path::new("/repo/rust/a-rs");
+        let saved = json!({ "runtime": {
+            "program": "node", "version": "v24.15.0", "v8": "13.6", "icu": "77.1",
+            "unicode": "16.0", "tz": "2025b"
+        } });
+        let same = saved["runtime"].clone();
+        assert_eq!(runtime_note(&saved, Some(&same), dir), None);
+        let mut system_icu = same.clone();
+        system_icu["icu"] = json!("74.2");
+        system_icu["tz"] = json!("2024a");
+        let note = runtime_note(&saved, Some(&system_icu), dir).unwrap();
+        assert!(
+            note.contains("made under `node` v24.15.0 with other data than this run's (ICU 77.1 -> 74.2, tz data 2025b -> 2024a)"),
+            "{note}"
+        );
+        let mut unknown = same.clone();
+        unknown.as_object_mut().unwrap().remove("icu");
+        assert_eq!(runtime_note(&saved, Some(&unknown), dir), None);
+    }
+
+    #[test]
+    fn a_node_recording_saves_v8_icu_and_the_intl_locale() {
+        let Some(now) = runtime_identity(crate::lang::Lang::Ts) else {
+            eprintln!("skipped: node does not run here");
+            return;
+        };
+        assert_eq!(now["program"], "node");
+        assert!(now["version"].as_str().unwrap().starts_with('v'), "{now}");
+        for key in ["v8", "icu", "unicode", "tz", "intl_locale"] {
+            assert!(now[key].is_string(), "no {key}: {now}");
+        }
+        let banner = crate::doctor::probe("node", &["--version"]).unwrap();
+        assert_eq!(now["version"], json!(banner), "{now}");
+    }
+
+    #[test]
+    fn the_locale_is_saved_as_the_environment_holds_it() {
+        let locale = locale_of(|name| (name == "LANG").then(|| "tr_TR.UTF-8".to_string()));
+        assert_eq!(
+            locale,
+            json!({ "LC_ALL": null, "LC_CTYPE": null, "LC_MESSAGES": null, "LANG": "tr_TR.UTF-8" })
+        );
+        let (dir, _) = recorded_folder("locale-saved");
+        let saved = saved(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saved["locale"].is_object(), "{saved}");
+        assert!(saved["locale"].get("LANG").is_some(), "{saved}");
+    }
+
+    #[test]
+    fn the_invocation_is_saved_relative_to_the_crate_and_read_back() {
+        let (dir, _) = recorded_folder("invocation");
+        let crate_dir = dir.join("rust").join("unit");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::copy(dir.join(RECORDED_FROM), crate_dir.join(RECORDED_FROM)).unwrap();
+        let missing = saved_invocation(&crate_dir).unwrap_err().to_string();
+        let args: Vec<String> = ["record", "rust/unit", "--inputs", "in.jsonl", "--messages"]
+            .map(String::from)
+            .to_vec();
+        save_invocation(&crate_dir, &args, &dir).unwrap();
+        let saved_now = saved(&crate_dir);
+        let back = saved_invocation(&crate_dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            missing.contains("does not say how the recording was made"),
+            "{missing}"
+        );
+        assert_eq!(saved_now["invocation"]["cwd"], "../..", "{saved_now}");
+        assert_eq!(saved_now["invocation"]["args"], json!(args));
+        assert!(saved_now["fingerprint"].is_string(), "{saved_now}");
+        assert_eq!(back.args, args);
+        assert_eq!(back.cwd, crate_dir.join("../.."));
+    }
+
+    #[test]
+    fn the_folder_of_an_invocation_is_relative_where_it_can_be() {
+        assert_eq!(folder_from(Path::new("/a/b/c"), Path::new("/a/b/c")), ".");
+        assert_eq!(folder_from(Path::new("/a/b/c"), Path::new("/a")), "../..");
+        assert_eq!(
+            folder_from(Path::new("/a/b"), Path::new("/a/x/y")),
+            "../x/y"
+        );
+        assert_eq!(folder_from(Path::new("/a/b"), Path::new("/a/b/x")), "x");
+    }
+
+    #[test]
+    fn runtime_mismatch_compares_the_saved_runtime_with_this_machine() {
+        let Some(now) = runtime_identity(crate::lang::Lang::Ts) else {
+            eprintln!("skipped: node does not run here");
+            return;
+        };
+        let (dir, m) = recorded_folder("runtime-mismatch");
+        let unsaved = runtime_mismatch(&dir, &m);
+        let mut recorded = saved(&dir);
+        recorded["runtime"] = json!({ "program": "node", "version": "v0.0.1" });
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let other = runtime_mismatch(&dir, &m);
+        recorded["runtime"] = now;
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let same = runtime_mismatch(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unsaved, None);
+        assert!(
+            other.is_some_and(|n| n.contains("made under `node` (v0.0.1)")),
+            "a bench on another node says so"
+        );
+        assert_eq!(same, None);
     }
 
     #[test]

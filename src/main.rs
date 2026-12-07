@@ -1,6 +1,7 @@
+mod explain;
 use rust_anything::walk::Canonical;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// `println!` that stops quietly when stdout is closed (`rust-anything ... | head`).
@@ -78,6 +79,19 @@ enum Cmd {
         /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
         #[arg(long, value_enum, requires = "json")]
         detail: Option<rust_anything::delivery::Detail>,
+        /// Plan only this package (its name or folder); repeat for more. Without `--package` or
+        /// `--include`, the plan covers the published code: packages not marked `"private":
+        /// true`, from their entry files (package.json `exports`/`main`/`bin`, tsconfig `paths`),
+        /// leaving out demo, docs and example folders and tool configs, and says what it left out.
+        #[arg(long, value_name = "NAME")]
+        package: Vec<String>,
+        /// Plan only files matching this gitignore-style pattern; repeat for more. `--include '**'`
+        /// plans everything.
+        #[arg(long, value_name = "GLOB")]
+        include: Vec<String>,
+        /// Leave out files matching this gitignore-style pattern; repeat for more.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
     },
     /// 2. Scaffold a Rust crate with bindings for one unit.
     Bridge {
@@ -111,8 +125,8 @@ enum Cmd {
         /// fills it with data, instead of keeping the generic export in TS. Repeatable.
         #[arg(long, value_name = "TYPE_PARAM")]
         as_json: Vec<String>,
-        /// Global allocator for crates with batches: `mimalloc` (C; wasm keeps Rust's default)
-        /// or `rusty_alloc` (pure Rust, no C compiler; wasm too). Kept in `rust-anything.json`.
+        /// Global allocator of the crate: `mimalloc` (C; wasm keeps Rust's default) or
+        /// `rusty_alloc` (pure Rust, no C compiler; wasm too). Kept in `rust-anything.json`.
         #[arg(long, value_enum, default_value = "mimalloc")]
         allocator: bridge::Allocator,
         /// What the bindings are for once the port is done: `replace` (the original is deleted
@@ -131,6 +145,10 @@ enum Cmd {
         /// booleans, `String` or `Vec<u16>` (napi). Repeat for more.
         #[arg(long)]
         batch: Vec<String>,
+        /// Drop a batch class: `function` (all of its batches) or `function:param`. Repeat for
+        /// more.
+        #[arg(long, value_name = "FUNCTION", conflicts_with = "batch")]
+        no_batch: Vec<String>,
     },
     /// 3a. Record what the original's functions return on generated and given inputs.
     Record {
@@ -223,6 +241,25 @@ enum Cmd {
         /// The longest call sequence state exploration follows.
         #[arg(long, value_name = "N", default_value_t = 8)]
         explore_depth: usize,
+        /// Run `record` again as it last ran for this crate: the flags, inputs and folder saved
+        /// as `invocation` in `recorded-from.json`. Takes no other flag.
+        #[arg(long)]
+        again: bool,
+    },
+    /// What the recording holds: per function, its cases, how many threw and the errors thrown
+    /// most.
+    Cases {
+        /// Crate folder made by `bridge`.
+        #[arg(default_value = ".", value_parser = absolute)]
+        crate_dir: PathBuf,
+        /// Also count, per function, the kinds of each argument, the items of array arguments,
+        /// the kinds of the results, the error classes and where codec markers (`$utf16`,
+        /// `$num`, ...) appear.
+        #[arg(long)]
+        stats: bool,
+        /// Print the machine-readable report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// 3b. Build the crate's native module for its language (napi-rs `.node` or wasm-bindgen output
     /// for TS/JS, a PyO3 extension for Python, a shared library for the others) or, with
@@ -277,6 +314,16 @@ enum Cmd {
         /// values or arguments; safe to paste into an issue or hand to another agent.
         #[arg(long)]
         redact: bool,
+        /// Compare only the recorded cases of this function or class (repeatable or
+        /// comma-separated); the verdict counts the rest as left out. Leaves last-diff.json alone.
+        #[arg(long = "fn", value_name = "NAME", value_delimiter = ',')]
+        functions: Vec<String>,
+        /// Print the mismatches of one distinct difference, by the id the grouped output shows.
+        #[arg(long, value_name = "ID")]
+        group: Option<String>,
+        /// How many mismatches of `--group` to print.
+        #[arg(long, value_name = "N", default_value_t = 5, requires = "group")]
+        show: usize,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -284,7 +331,8 @@ enum Cmd {
         #[arg(long = "node-arg", allow_hyphen_values = true)]
         node_args: Vec<String>,
     },
-    /// 3d. Time the recorded cases on the original and on Rust, bridge included.
+    /// 3d. Time the recorded cases on the original and on Rust, bridge included, with the port
+    /// alone and the crossing apart, and the machine's load and Node version.
     Bench {
         /// Crate folder made by `bridge`.
         #[arg(default_value = ".", value_parser = absolute)]
@@ -301,6 +349,20 @@ enum Cmd {
         /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
         #[arg(long = "node-arg", allow_hyphen_values = true)]
         node_args: Vec<String>,
+        /// Say per function which dominates (the original, the port alone or the crossing) and
+        /// what to do about it.
+        #[arg(long)]
+        explain: bool,
+        /// Count the port's heap allocations per call and, for TS/JS, the original's calls into
+        /// regex, Date, JSON, Intl and locale functions per call.
+        #[arg(long)]
+        counts: bool,
+        /// Count the port's instructions per call with valgrind's callgrind (Linux).
+        #[arg(long)]
+        instructions: bool,
+        /// Time the original alone, before there is a port (TS/JS; nothing is built).
+        #[arg(long)]
+        baseline: bool,
     },
     /// 3e. Run fresh inputs from a new seed through the original and the port and report where
     /// they differ: what the recorded cases did not cover.
@@ -388,9 +450,10 @@ enum Cmd {
     },
     /// Run a real workload under the language's profiler and say what to port: hot functions,
     /// their callers, and loops to batch. `rust-anything profile <repo> -- node bench.mjs` (also
-    /// `python3 x.py`, `go test -bench . ./pkg`, `java ...`, `ruby x.rb`)
+    /// `python3 x.py`, `go test -bench . ./pkg`, `java ...`, `ruby x.rb`). With `--hotpath`,
+    /// time every function of a port instead: `rust-anything profile --hotpath <crate>`
     Profile {
-        /// Repository root.
+        /// Repository root (with `--hotpath`, the crate folder made by `bridge`).
         root: PathBuf,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
@@ -399,8 +462,14 @@ enum Cmd {
         /// omitted. Any other language stops with the profiler to use instead.
         #[arg(long, value_enum, hide_possible_values = true)]
         lang: Option<rust_anything::lang::Lang>,
+        /// Replay the recorded cases through the port in Rust with hotpath
+        /// (https://hotpath.rs) measuring every function of `port.rs`, and print calls, total,
+        /// p95 and allocations per function. Builds an instrumented copy in
+        /// `target/hotpath`; the crate itself is not changed.
+        #[arg(long, conflicts_with_all = ["lang", "command"])]
+        hotpath: bool,
         /// The workload, after `--`.
-        #[arg(last = true, required = true)]
+        #[arg(last = true, required_unless_present = "hotpath")]
         command: Vec<String>,
     },
     /// The hot-path loop in one command: profile the workload, bridge the top portable function,
@@ -651,6 +720,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    #[command(flatten)]
+    Docs(explain::Cmd),
     /// The audit log (rust/audit.jsonl): every enable, disable, app wire and app lift, and each
     /// gate result, oldest first, with the time, the version and the commit.
     Log {
@@ -1336,6 +1407,94 @@ fn recorded_summary(
 /// an unoptimized `run` overflows before it parses the arguments.
 const STACK_SIZE: usize = 8 << 20;
 
+fn record_again(command: Cmd) -> Result<(Cmd, Vec<String>)> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let Cmd::Record {
+        again: true,
+        crate_dir,
+        ..
+    } = &command
+    else {
+        return Ok((command, raw));
+    };
+    let others: Vec<&str> = raw
+        .iter()
+        .skip_while(|a| *a != "record")
+        .skip(1)
+        .map(String::as_str)
+        .filter(|a| a.starts_with('-') && *a != "--again")
+        .collect();
+    anyhow::ensure!(
+        others.is_empty(),
+        "`--again` runs the saved flags and takes no others ({} given): run `rust-anything record \
+         {}` with the flags you mean instead",
+        others.join(" "),
+        rust_anything::app::cli_path(crate_dir)
+    );
+    let saved = rust_anything::recording::saved_invocation(crate_dir)?;
+    let shown = shell_line(&saved.args);
+    std::env::set_current_dir(&saved.cwd).with_context(|| {
+        format!(
+            "the folder the last `rust-anything {shown}` ran from, {}, is not there any more: run \
+             `rust-anything record {}` with the flags you mean",
+            saved.cwd.display(),
+            rust_anything::app::cli_path(crate_dir)
+        )
+    })?;
+    let replayed = Cli::try_parse_from(
+        std::iter::once("rust-anything".to_string()).chain(saved.args.iter().cloned()),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "the saved `rust-anything {shown}` no longer parses ({}): run `rust-anything record {}` \
+             with the flags you mean",
+            e.kind(),
+            rust_anything::app::cli_path(crate_dir)
+        )
+    })?;
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    match &replayed.command {
+        Cmd::Record {
+            again: false,
+            crate_dir: replayed_dir,
+            ..
+        } if same(replayed_dir, crate_dir) => {}
+        _ => anyhow::bail!(
+            "the saved `rust-anything {shown}`, run from {}, does not record {}: the crate or the \
+             folder it was run from moved. Run `rust-anything record {}` with the flags you mean",
+            saved.cwd.display(),
+            crate_dir.display(),
+            rust_anything::app::cli_path(crate_dir)
+        ),
+    }
+    eprintln!(
+        "Recording again: rust-anything {shown} (in {})",
+        std::env::current_dir()
+            .unwrap_or_else(|_| saved.cwd.clone())
+            .display()
+    );
+    Ok((replayed.command, saved.args))
+}
+
+fn shell_line(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+%".contains(c));
+            if plain {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Under `--json` a failure is JSON on stdout too, so a tool reading the output never has to
 /// parse a sentence from stderr.
 fn wants_json() -> bool {
@@ -1460,6 +1619,7 @@ fn run() -> Result<ExitCode> {
             }
         }
     };
+    let (command, invocation) = record_again(command)?;
     match command {
         Cmd::Analyze {
             root,
@@ -1468,6 +1628,9 @@ fn run() -> Result<ExitCode> {
             lang,
             whole_app,
             detail,
+            package,
+            include,
+            exclude,
         } => {
             // Said here, not under "analyzing X", so the path is named once (#267).
             if !root
@@ -1479,7 +1642,8 @@ fn run() -> Result<ExitCode> {
             // A crate folder made by `bridge` stands for its repository, as `analyze` plans it:
             // the title and `--whole-app` describe the folder the plan is about, not the crate.
             let root = rust_anything::rules::repo_of(&root);
-            let mut report = analyze::analyze_opts(&root, lang)
+            let scope = analyze::Scope::for_plan(package, include, exclude, whole_app);
+            let mut report = analyze::analyze_scoped(&root, lang, &scope)
                 .with_context(|| format!("analyzing {}", root.display()))?;
             let mut nothing_to_port = false;
             if whole_app {
@@ -1583,6 +1747,7 @@ fn run() -> Result<ExitCode> {
             allow_dropped,
             explore_states,
             explore_depth,
+            again: _,
         } => {
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
@@ -1708,14 +1873,31 @@ fn run() -> Result<ExitCode> {
                     return Err(settings.put_back_after(error));
                 }
             };
+            if let Err(e) = std::env::current_dir()
+                .map_err(anyhow::Error::from)
+                .and_then(|cwd| {
+                    rust_anything::recording::save_invocation(&crate_dir, &invocation, &cwd)
+                })
+            {
+                eprintln!(
+                    "warning: the flags of this recording could not be saved, so `record --again` \
+                     will not find them: {e:#}"
+                );
+            }
             say!(
                 "Recorded {} ({} threw) in {}",
                 counted(outcome.cases, "case"),
                 outcome.errors,
                 outcome.path.display()
             );
-            for (name, n) in &outcome.per_function {
-                say!("  {name}: {n}");
+            if let Some(domain) = bridge::Manifest::load(&crate_dir)?.domain.describe() {
+                say!(
+                    "Generated inputs drawn within the domain in {}: {domain}",
+                    bridge::MANIFEST
+                );
+            }
+            for line in rust_anything::cases::summary_lines(&outcome.functions) {
+                say!("{line}");
             }
             for explored in &outcome.explored {
                 say!(
@@ -1726,8 +1908,25 @@ fn run() -> Result<ExitCode> {
             if let Some(why) = &outcome.explore_skipped {
                 say!("Not explored: {why}");
             }
-            if let Some(warning) = outcome.mostly_threw() {
+            let warnings = rust_anything::cases::throw_warnings(&outcome.functions);
+            for warning in &warnings {
                 say!("Warning: {warning}.");
+            }
+            if let Some(warning) = outcome.mostly_threw().filter(|_| warnings.is_empty()) {
+                say!("Warning: {warning}.");
+            }
+            if !outcome.engine_limits.is_empty() {
+                let shown: Vec<String> = outcome
+                    .engine_limits
+                    .iter()
+                    .map(|(what, n)| format!("{what} ({n})"))
+                    .collect();
+                say!(
+                    "Engine limits: the original ran out of stack or memory on {} (kept in the \
+                     recording; the port decides whether to fail the same way): {}",
+                    counted(outcome.engine_limits.values().sum(), "case"),
+                    shown.join(", ")
+                );
             }
             if let Some(pin) = &outcome.pinned {
                 say!(
@@ -1810,8 +2009,56 @@ fn run() -> Result<ExitCode> {
                 );
             }
         }
-        Cmd::Refresh { crate_dir, batch } => {
-            let r = if batch.is_empty() {
+        Cmd::Cases {
+            crate_dir,
+            stats,
+            json,
+        } => {
+            let cases = rust_anything::cases::read(&crate_dir)?;
+            let summaries = rust_anything::cases::summaries(&cases);
+            let warnings = rust_anything::cases::throw_warnings(&summaries);
+            let stats = stats.then(|| rust_anything::cases::stats(&cases));
+            if json {
+                let mut report = serde_json::json!({
+                    "cases": cases.len(),
+                    "functions": summaries,
+                    "warnings": warnings,
+                });
+                if let Some(stats) = &stats {
+                    report["stats"] = serde_json::to_value(stats)?;
+                }
+                say!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                say!(
+                    "{} in {}",
+                    counted(cases.len(), "case"),
+                    crate_dir.join(harness::CASES).display()
+                );
+                match &stats {
+                    Some(stats) => {
+                        for line in rust_anything::cases::stats_lines(stats) {
+                            say!("{line}");
+                        }
+                    }
+                    None => {
+                        for line in rust_anything::cases::summary_lines(&summaries) {
+                            say!("{line}");
+                        }
+                    }
+                }
+                for warning in &warnings {
+                    say!("Warning: {warning}.");
+                }
+            }
+        }
+        Cmd::Refresh {
+            crate_dir,
+            batch,
+            no_batch,
+        } => {
+            let r = if !no_batch.is_empty() {
+                bridge::drop_batches(&crate_dir, &no_batch)?
+            } else if batch.is_empty() {
                 bridge::refresh(&crate_dir)?
             } else {
                 bridge::add_batches(&crate_dir, &batch)?
@@ -1821,6 +2068,12 @@ fn run() -> Result<ExitCode> {
                 r.files.join(", "),
                 r.functions.join(", ")
             );
+            if let Some(line) = &r.allocator {
+                say!("{line}");
+            }
+            for note in &r.notes {
+                say!("{note}");
+            }
             if !r.not_exports.is_empty() {
                 let unit = bridge::Manifest::load(&crate_dir)?.unit;
                 for name in &r.not_exports {
@@ -1877,6 +2130,9 @@ fn run() -> Result<ExitCode> {
             float_tolerance,
             allow_large_tolerance,
             redact,
+            functions,
+            group,
+            show,
             json,
             node_args,
         } => {
@@ -1899,12 +2155,23 @@ fn run() -> Result<ExitCode> {
                     if device.is_some() || jni_libs.is_some() {
                         anyhow::bail!("`--device` and `--jni-libs` need `--profile android`");
                     }
-                    harness::diff(&opts)?
+                    harness::diff_keeping_all(&opts, &functions)?
                 }
                 Profile::Android => {
+                    if !functions.is_empty() || group.is_some() {
+                        anyhow::bail!("`--fn` and `--group` need `--profile host`");
+                    }
                     harness::diff_android(&opts, device.as_deref(), jni_libs.as_deref())?
                 }
             };
+            let picked = match &group {
+                Some(id) => Some(harness::group_examples(&d, id, show)?),
+                None => None,
+            };
+            harness::shown_only(&mut d);
+            if let Some((_, examples)) = picked.as_ref() {
+                d.mismatches = examples.clone();
+            }
             if redact {
                 rust_anything::mismatch::redact_diff(&mut d);
             }
@@ -1937,6 +2204,9 @@ fn run() -> Result<ExitCode> {
             loosening.ignore_key_order |= ignore_key_order;
             if json {
                 let mut report = serde_json::to_value(&d)?;
+                if let Some((g, _)) = &picked {
+                    report["group"] = serde_json::to_value(g)?;
+                }
                 report["comparison"] = serde_json::to_value(&loosening)?;
                 report["recording"] = serde_json::to_value(&verified)?;
                 say!("{}", serde_json::to_string_pretty(&report)?);
@@ -1954,13 +2224,12 @@ fn run() -> Result<ExitCode> {
                 for note in &verified.notes {
                     say!("Note: {note}");
                 }
-                if d.accepted > 0 {
-                    say!(
-                        "{}",
-                        rust_anything::recording::accepted_line(d.passed, d.total, d.accepted)
-                    );
-                } else {
-                    say!("{}/{} cases match", d.passed, d.total);
+                say!("{}", d.verdict());
+                if d.engine_limits > 0 {
+                    say!("{}", harness::engine_limits_line(d.engine_limits));
+                }
+                if let Some(line) = harness::marker_line(&d.groups) {
+                    say!("{line}");
                 }
                 for b in &d.batches {
                     say!("{}", rust_anything::batch_check::diff_line(b));
@@ -1989,8 +2258,19 @@ fn run() -> Result<ExitCode> {
                 if !d.missing.is_empty() {
                     say!("Missing exports: {}", d.missing.join(", "));
                 }
-                for line in diff_group_lines(&d) {
-                    say!("{line}");
+                match &picked {
+                    Some((g, examples)) => say!(
+                        "{} of {} in {} {}:",
+                        examples.len(),
+                        counted(g.cases, "case"),
+                        g.id,
+                        g.label()
+                    ),
+                    None => {
+                        for line in diff_group_lines(&d) {
+                            say!("{line}");
+                        }
+                    }
                 }
                 for m in &d.mismatches {
                     if m.get("case").is_some() {
@@ -2073,6 +2353,14 @@ fn run() -> Result<ExitCode> {
                 say!("{}", serde_json::to_string_pretty(&f)?);
             } else {
                 say!("Seed {} (replay with --seed {})", f.seed, f.seed);
+                if generator.is_none()
+                    && let Some(domain) = bridge::Manifest::load(&crate_dir)?.domain.describe()
+                {
+                    say!(
+                        "Inputs drawn within the domain in {}: {domain}",
+                        bridge::MANIFEST
+                    );
+                }
                 let rounds = format!("{} round{}", f.rounds, if f.rounds == 1 { "" } else { "s" });
                 if f.cases == 0 {
                     // "0/0 fresh cases match" reads as a pass, and nothing was tested.
@@ -2152,46 +2440,84 @@ fn run() -> Result<ExitCode> {
             resolve_from,
             json,
             node_args,
+            explain,
+            counts,
+            instructions,
+            baseline,
         } => {
-            let rows = harness::bench(&harness::BenchOptions {
-                crate_dir: &crate_dir,
-                min_ms,
-                resolve_from: resolve_from.as_deref(),
-                node_args: &node_args,
+            let report = rust_anything::bench::run(&rust_anything::bench::Options {
+                bench: harness::BenchOptions {
+                    crate_dir: &crate_dir,
+                    min_ms,
+                    resolve_from: resolve_from.as_deref(),
+                    node_args: &node_args,
+                },
+                explain,
+                counts,
+                instructions,
+                baseline,
             })?;
+            let runtime = bridge::Manifest::load(&crate_dir)
+                .ok()
+                .and_then(|m| rust_anything::recording::runtime_mismatch(&crate_dir, &m));
+            let machine = rust_anything::bench::machine_lines(&report.machine);
             if json {
-                say!("{}", serde_json::to_string_pretty(&rows)?);
-            } else {
-                say!(
-                    "{:<24} {:>6} {:>12} {:>12} {:>12}",
-                    "function",
-                    "cases",
-                    "orig ns/call",
-                    "Rust ns/call",
-                    "speedup"
-                );
-                for r in &rows {
-                    let mark = if r.failing {
-                        "  cases do not match"
-                    } else {
-                        ""
-                    };
-                    say!(
-                        "{:<24} {:>6} {:>12.0} {:>12.0} {:>12}{mark}",
-                        r.name,
-                        r.cases,
-                        r.original_ns,
-                        r.rust_ns,
-                        harness::speed_phrase(r.speedup)
-                    );
+                for line in machine.iter().skip(1).chain(&report.notes) {
+                    eprintln!("{line}");
                 }
-                let lang = bridge::Manifest::load(&crate_dir)
-                    .map(|m| m.language)
-                    .unwrap_or_default();
-                let v = harness::verdict(&rows, lang, &crate_dir);
-                for line in bench_summary_lines(&rows, &v, &crate_dir) {
+                if let Some(note) = &runtime {
+                    eprintln!("Note: {note}");
+                }
+                if baseline {
+                    say!("{}", serde_json::to_string_pretty(&report.baseline)?);
+                } else {
+                    say!("{}", serde_json::to_string_pretty(&report.rows)?);
+                }
+            } else {
+                if let Some(note) = &runtime {
+                    say!("Note: {note}");
+                }
+                for line in &machine {
                     say!("{line}");
                 }
+                if baseline {
+                    for line in rust_anything::bench::baseline_lines(&report.baseline, &crate_dir) {
+                        say!("{line}");
+                    }
+                } else {
+                    for line in rust_anything::bench::table_lines(&report.rows) {
+                        say!("{line}");
+                    }
+                    let lang = bridge::Manifest::load(&crate_dir)
+                        .map(|m| m.language)
+                        .unwrap_or_default();
+                    let v = harness::verdict(&report.rows, lang, &crate_dir);
+                    for line in bench_summary_lines(&report.rows, &v, &crate_dir) {
+                        say!("{line}");
+                    }
+                }
+                for line in &report.notes {
+                    say!("{line}");
+                }
+                if !report.explain.is_empty() {
+                    say!("");
+                    for line in &report.explain {
+                        say!("{line}");
+                    }
+                }
+            }
+        }
+        Cmd::Profile {
+            root,
+            json,
+            hotpath: true,
+            ..
+        } => {
+            let report = rust_anything::profile_hotpath::profile(&root)?;
+            if json {
+                say!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                say!("{}", rust_anything::profile_hotpath::markdown(&report));
             }
         }
         Cmd::Profile {
@@ -2199,6 +2525,7 @@ fn run() -> Result<ExitCode> {
             json,
             lang,
             command,
+            ..
         } => {
             let report = rust_anything::profile::profile(&root, &command, lang)?;
             if json {
@@ -2574,6 +2901,7 @@ fn run() -> Result<ExitCode> {
         }
         Cmd::App { command } => return run_app(*command),
         Cmd::Mcp => mcp::serve()?,
+        Cmd::Docs(command) => return explain::run(command),
         Cmd::Setup {
             agents,
             remove,
@@ -3444,6 +3772,7 @@ mod tests {
             rust_ns: 100.0,
             speedup,
             failing,
+            ..Default::default()
         }
     }
 

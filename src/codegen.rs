@@ -478,8 +478,9 @@ pub fn parse_port(source: &str) -> PortApi {
 
 /// Type names a port may import instead of spelling out. The bindings repeat a port's types
 /// in files that have none of its `use` lines, so they need the path.
-const IMPORTABLE: [(&str, &str); 3] = [
+const IMPORTABLE: [(&str, &str); 4] = [
     ("Value", "serde_json::Value"),
+    ("RegExp", "crate::js::RegExp"),
     ("HashMap", "std::collections::HashMap"),
     ("PathBuf", "std::path::PathBuf"),
 ];
@@ -838,7 +839,7 @@ fn flatten_union(s: &Shape, types: &[LocalType], depth: usize, out: &mut Vec<Sha
 pub(crate) fn mentions_json_value(source: &str) -> bool {
     source
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|word| word == "serde_json" || word == "Value")
+        .any(|word| matches!(word, "serde_json" | "Value" | "RegExp"))
 }
 
 pub(crate) fn uses_json_value(api: &PortApi, ty: &str) -> bool {
@@ -1474,6 +1475,192 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct CompileOnce {
+    pub function: PortFn,
+    pub at: usize,
+    pub compile: PortFn,
+    pub class: String,
+}
+
+pub fn compile_once(m: &Manifest, api: &PortApi) -> Vec<CompileOnce> {
+    if m.kind != Kind::Napi {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in &api.functions {
+        if f.is_async || f.has_effects() {
+            continue;
+        }
+        let found = f.params.iter().enumerate().find_map(|(at, (name, ty))| {
+            let handle = ty.trim().strip_prefix('&')?.trim();
+            if handle.starts_with("mut ") || handle == "str" {
+                return None;
+            }
+            let compile = api.functions.iter().find(|c| {
+                c.rust_name == format!("compile_{name}")
+                    && c.params.len() == 1
+                    && !c.is_async
+                    && !c.has_effects()
+                    && c.ret.split_whitespace().collect::<String>()
+                        == handle.split_whitespace().collect::<String>()
+            })?;
+            let last = handle.rsplit("::").next().unwrap_or(handle);
+            let class: String = last.chars().filter(|c| c.is_alphanumeric()).collect();
+            Some(CompileOnce {
+                function: f.clone(),
+                at,
+                compile: compile.clone(),
+                class: format!("RustAnythingCompiled{class}"),
+            })
+        });
+        out.extend(found);
+    }
+    out
+}
+
+pub fn without_compile_once(m: &Manifest, api: &PortApi) -> PortApi {
+    let once = compile_once(m, api);
+    let mut plain = api.clone();
+    plain.functions.retain(|f| {
+        !once
+            .iter()
+            .any(|o| o.function.rust_name == f.rust_name || o.compile.rust_name == f.rust_name)
+    });
+    plain
+}
+
+pub fn compile_once_rs(api: &PortApi, once: &[CompileOnce]) -> String {
+    let mut out = String::new();
+    let mut classes: Vec<&str> = Vec::new();
+    let mut compiles: Vec<&str> = Vec::new();
+    for o in once {
+        let handle = o.function.params[o.at]
+            .1
+            .trim()
+            .trim_start_matches('&')
+            .trim();
+        if !classes.contains(&o.class.as_str()) {
+            classes.push(&o.class);
+            let _ = writeln!(
+                out,
+                "\n#[napi]\npub struct {} {{\n    inner: port::{},\n}}",
+                o.class,
+                handle
+                    .trim_start_matches("crate::port::")
+                    .trim_start_matches("port::")
+            );
+        }
+        if !compiles.contains(&o.compile.rust_name.as_str()) {
+            compiles.push(&o.compile.rust_name);
+            let body = body(
+                api,
+                &o.compile,
+                &format!("port::{}", o.compile.rust_name),
+                Kind::Napi,
+                true,
+                false,
+            )
+            .replace(
+                "Ok(Self { inner: out })",
+                &format!("Ok({} {{ inner: out }})", o.class),
+            );
+            let _ = writeln!(
+                out,
+                "\n#[napi(js_name = \"rustAnything_{}\")]\npub fn rust_anything_{}({}) -> napi::Result<{}> {{\n    run(move || {{\n{body}    }})\n}}",
+                o.compile.rust_name,
+                o.compile.rust_name,
+                binding_params(&o.compile).join(", "),
+                o.class
+            );
+        }
+        let (name, _) = &o.function.params[o.at];
+        let mut call = o.function.clone();
+        call.params[o.at] = (format!("&{name}.inner"), "()".to_string());
+        let body = body(
+            api,
+            &call,
+            &format!("port::{}", o.function.rust_name),
+            Kind::Napi,
+            false,
+            false,
+        );
+        let params: Vec<String> = binding_params(&o.function)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i == o.at {
+                    format!("{name}: &{}", o.class)
+                } else {
+                    p
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "\n#[napi(js_name = \"rustAnythingCompiled_{}\")]\npub fn rust_anything_compiled_{}({}) -> napi::Result<{}> {{\n    run(move || {{\n{body}    }})\n}}",
+            o.function.js_name,
+            o.function.rust_name.trim_start_matches("r#"),
+            params.join(", "),
+            binding_ret(&o.function, Kind::Napi, false)
+        );
+    }
+    out
+}
+
+pub fn compile_once_cjs(once: &[CompileOnce]) -> String {
+    if once.is_empty() {
+        return String::new();
+    }
+    let entries: Vec<String> = once
+        .iter()
+        .map(|o| {
+            let structured: Vec<String> = o
+                .function
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, (_, t))| (i != o.at && wire(t) == Wire::Json).to_string())
+                .collect();
+            let result = match wire(&o.function.ret) {
+                Wire::Json => "json",
+                Wire::Units => "units",
+                Wire::Native => "native",
+            };
+            let compile_json = o.compile.params.iter().any(|(_, t)| wire(t) == Wire::Json);
+            format!(
+                "  {}: [{}, \"rustAnything_{}\", \"rustAnythingCompiled_{}\", [{}], \"{result}\", {compile_json}],",
+                serde_json::to_string(&o.function.js_name).unwrap_or_default(),
+                o.at,
+                o.compile.rust_name,
+                o.function.js_name,
+                structured.join(", ")
+            )
+        })
+        .collect();
+    format!(
+        "{{\n{CODEC_CJS}\nconst compiledOnce = {{\n{}\n}}\n{COMPILE_ONCE_CJS}}}\n",
+        entries.join("\n")
+    )
+}
+
+const COMPILE_ONCE_CJS: &str = r#"for (const [name, [at, compile, call, structured, result, compileJson]] of Object.entries(compiledOnce)) {
+  const handles = new WeakMap()
+  const out = result === 'json' ? decode : result === 'units' ? fromUnits : x => x
+  module.exports[name] = { [name]: function (...a) {
+    const key = a[at]
+    const keyed = key !== null && (typeof key === 'object' || typeof key === 'function')
+    let handle = keyed ? handles.get(key) : undefined
+    if (handle === undefined) {
+      handle = native[compile](compileJson ? encode(key) : key)
+      if (keyed) handles.set(key, handle)
+    }
+    const args = Array.from({ length: Math.max(a.length, structured.length) }, (_, i) => i === at ? handle : structured[i] ? encode(a[i]) : a[i])
+    return out(native[call](...args))
+  } }[name]
+}
+"#;
+
 /// The last layer of `index.cjs`: errors keep their JS class (`TypeError: x` from Rust throws a
 /// `TypeError`), panics carry `code: 'RUST_PANIC'`, async exports reject instead of throwing, and
 /// a string a Rust `String` cannot hold (a lone surrogate) is refused instead of altered.
@@ -1534,6 +1721,37 @@ pub fn guard_cjs(api: &PortApi, wired: &[String]) -> String {
     format!("const guards = {{\n{}\n}}\n{GUARD_CJS}", guards.join("\n"))
 }
 
+pub fn adapter_guard_cjs(api: &PortApi, require: &str) -> String {
+    if api.functions.is_empty() {
+        return String::new();
+    }
+    let checked: Vec<String> = api
+        .functions
+        .iter()
+        .map(|f| {
+            format!(
+                "  {}: {},",
+                serde_json::to_string(&f.js_name).unwrap_or_default(),
+                f.is_async
+            )
+        })
+        .collect();
+    format!(
+        "const adapterChecks = require({require})\nconst checked = {{\n{}\n}}\n{ADAPTER_GUARD_CJS}",
+        checked.join("\n")
+    )
+}
+
+const ADAPTER_GUARD_CJS: &str = r#"for (const [name, isAsync] of Object.entries(checked)) {
+  const check = adapterChecks[name]
+  const f = module.exports[name]
+  if (typeof check !== 'function' || typeof f !== 'function') continue
+  module.exports[name] = isAsync
+    ? { [name]: async function (...a) { check(...a); return f(...a) } }[name]
+    : { [name]: function (...a) { check(...a); return f(...a) } }[name]
+}
+"#;
+
 const GUARD_CJS: &str = r#"const JS_ERRORS = /^(TypeError|RangeError|SyntaxError|ReferenceError|URIError|EvalError): ([\s\S]*)$/
 const jsError = e => {
   const message = typeof e?.message === 'string' ? e.message : ''
@@ -1561,9 +1779,10 @@ for (const [name, [isAsync, strings]] of Object.entries(guards)) {
 const CODEC_CJS: &str = r#"
 // Structured values cross as JSON text. JSON has no `undefined`, NaN, -0, bigint, Date, Map, Set
 // or bytes, and Rust strings no lone surrogates: those travel as one-key marker objects
-// (`{"$undefined": true}`, `{"$num": "NaN"}`, `{"$map": [[k, v]]}`, `{"$bytes": [...]}`, ...),
+// (`{"$undefined": true}`, `{"$num": "NaN"}`, `{"$map": [[k, v]]}`, `{"$bytes": [...]}`, a RegExp
+// as `{"$regexp": {"source": "a+", "flags": "g"}}`, ...),
 // the same markers recordings use. Plain marker-shaped objects are escaped under `$object`.
-const MARKERS = ['$undefined', '$utf16', '$num', '$bigint', '$date', '$bytes', '$buffer', '$map', '$set', '$object']
+const MARKERS = ['$undefined', '$utf16', '$num', '$bigint', '$date', '$regexp', '$bytes', '$buffer', '$map', '$set', '$object']
 const single = (v, key) => Object.keys(v).length === 1 && key in v
 const looksLikeMarker = v => {
   const keys = Object.keys(v)
@@ -1577,6 +1796,7 @@ const enc = (v, key = '', skipToJson = false) => {
   if (v === null || typeof v !== 'object') return v
   if (Array.isArray(v)) return v.map((x, i) => enc(x, String(i)))
   if (v instanceof Date) return { $date: Number.isNaN(v.getTime()) ? 'Invalid' : v.toISOString() }
+  if (v instanceof RegExp) return { $regexp: { source: v.source, flags: v.flags } }
   if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) return { $buffer: Array.from(v) }
   if (v instanceof Uint8Array) return { $bytes: Array.from(v) }
   if (v instanceof Map) return { $map: [...v].map(([k, x]) => [enc(k), enc(x)]) }
@@ -1599,6 +1819,7 @@ const revive = v => Array.isArray(v) ? v.map(revive)
       : single(v, '$num') ? Number(v.$num)
       : single(v, '$bigint') ? BigInt(v.$bigint)
       : single(v, '$date') ? new Date(v.$date)
+      : single(v, '$regexp') && v.$regexp !== null && typeof v.$regexp === 'object' ? new RegExp(v.$regexp.source, v.$regexp.flags)
       : single(v, '$bytes') ? Uint8Array.from(v.$bytes)
       : single(v, '$buffer') ? Buffer.from(v.$buffer)
       : single(v, '$map') ? new Map(v.$map.map(([k, x]) => [revive(k), revive(x)]))
@@ -1706,12 +1927,13 @@ pub const JS_RS: &str = concat!(
 
 #![forbid(unsafe_code)]
 
-const MARKER_KEYS: [&str; 10] = [
+const MARKER_KEYS: [&str; 11] = [
     "$undefined",
     "$utf16",
     "$num",
     "$bigint",
     "$date",
+    "$regexp",
     "$bytes",
     "$buffer",
     "$map",
@@ -2018,45 +2240,42 @@ pub fn number(n: f64) -> serde_json::Value {
     }
 }
 
-/// JS `Array.prototype.sort(compare)`, as V8 runs it.
-///
-/// With a consistent comparator any stable sort agrees with JS. With one that returns NaN or
-/// contradicts itself, the order depends on the algorithm: under 64 elements this reproduces
-/// V8's TimSort exactly (one run, then binary insertion); longer arrays use Rust's stable sort.
-pub fn sort<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> f64) {
-    let n = items.len();
-    if n < 2 {
-        return;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RegExp {
+    pub source: String,
+    pub flags: String,
+}
+
+impl RegExp {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let inner = value
+            .as_object()
+            .filter(|o| o.len() == 1)?
+            .get("$regexp")?
+            .as_object()?;
+        Some(Self {
+            source: inner.get("source")?.as_str()?.to_string(),
+            flags: inner.get("flags")?.as_str()?.to_string(),
+        })
     }
-    if n >= 64 {
-        items.sort_by(|a, b| compare(a, b).partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal));
-        return;
+
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({ "$regexp": { "source": self.source, "flags": self.flags } })
     }
-    // CountAndMakeRun: the leading ascending run, or strictly descending run (reversed).
-    let mut run = 2;
-    let descending = compare(&items[1], &items[0]) < 0.0;
-    while run < n {
-        let order = compare(&items[run], &items[run - 1]);
-        if (descending && order >= 0.0) || (!descending && order < 0.0) {
-            break;
-        }
-        run += 1;
+}
+
+impl serde::Serialize for RegExp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.to_value(), serializer)
     }
-    if descending {
-        items[..run].reverse();
-    }
-    // BinaryInsertionSort of the rest.
-    for start in run..n {
-        let (mut left, mut right) = (0, start);
-        while left < right {
-            let mid = left + ((right - left) >> 1);
-            if compare(&items[start], &items[mid]) < 0.0 {
-                right = mid;
-            } else {
-                left = mid + 1;
-            }
-        }
-        items[left..=start].rotate_right(1);
+}
+
+impl<'de> serde::Deserialize<'de> for RegExp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_value(&value).ok_or_else(|| {
+            serde::de::Error::custom(format!("expected a RegExp, got {value}"))
+        })
     }
 }
 
@@ -2075,6 +2294,7 @@ pub fn as_number(value: &serde_json::Value) -> Option<f64> {
     }
 }
 "#,
+    include_str!("js_sort.rs"),
     include_str!("js_number.rs")
 );
 
@@ -2262,6 +2482,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 
@@ -2856,6 +3077,107 @@ mod tests {
         assert_eq!(dedent(&indent("a\nb\n")), "a\nb\n");
     }
 
+    fn js_sort_orders(n: usize, modulus: u64, kind: u8) -> Vec<usize> {
+        let mut x = 1u64;
+        let vals: Vec<i64> = (0..n)
+            .map(|_| {
+                x = (x * 75 + 74) % 65537;
+                i64::try_from(x % modulus).unwrap()
+            })
+            .collect();
+        let cmp = |a: i64, b: i64| -> f64 {
+            match kind {
+                0 => (a - b) as f64,
+                1 if a % 3 == 0 => f64::NAN,
+                1 => (a - b) as f64,
+                2 => ((a * 7 + b * 13) % 5 - 2) as f64,
+                3 => {
+                    if (a ^ b) & 1 == 1 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                _ if b % 4 == 0 => -1.0,
+                _ => (a - b) as f64,
+            }
+        };
+        let mut order: Vec<usize> = (0..n).collect();
+        crate::js_sort::sort(&mut order, |&i, &j| cmp(vals[i], vals[j]));
+        order
+    }
+
+    const JS_SORT_SIZES: [(usize, u64); 9] = [
+        (3, 9),
+        (10, 4),
+        (63, 10),
+        (64, 10),
+        (65, 7),
+        (100, 50),
+        (257, 3),
+        (1000, 100),
+        (3000, 20),
+    ];
+
+    #[test]
+    fn js_sort_reads_a_nan_comparison_as_zero() {
+        let mut items = vec![7, 4, 3];
+        crate::js_sort::sort(&mut items, |&a, &b| {
+            if a % 3 == 0 {
+                f64::NAN
+            } else {
+                f64::from(a - b)
+            }
+        });
+        assert_eq!(items, [4, 7, 3]);
+    }
+
+    #[test]
+    fn js_sort_matches_v8_with_comparators_that_contradict_themselves() {
+        let mut ours = Vec::new();
+        for (n, modulus) in JS_SORT_SIZES {
+            for kind in 0..5 {
+                ours.push(js_sort_orders(n, modulus, kind));
+            }
+        }
+        let script = format!(
+            r#"
+const out = []
+for (const [n, m] of {sizes}) {{
+  let x = 1
+  const vals = Array.from({{ length: n }}, () => {{ x = (x * 75 + 74) % 65537; return x % m }})
+  const cmps = [
+    (a, b) => a - b,
+    (a, b) => a % 3 === 0 ? NaN : a - b,
+    (a, b) => ((a * 7 + b * 13) % 5) - 2,
+    (a, b) => ((a ^ b) & 1) ? 1 : -1,
+    (a, b) => b % 4 === 0 ? -1 : a - b,
+  ]
+  for (const cmp of cmps) out.push(Array.from({{ length: n }}, (_, i) => i).sort((i, j) => cmp(vals[i], vals[j])))
+}}
+console.log(JSON.stringify(out))
+"#,
+            sizes = serde_json::to_string(&JS_SORT_SIZES).unwrap()
+        );
+        let Ok(out) = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v8: Vec<Vec<usize>> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v8.len(), ours.len());
+        for (i, (want, got)) in v8.iter().zip(&ours).enumerate() {
+            let (n, modulus) = JS_SORT_SIZES[i / 5];
+            assert_eq!(got, want, "n {n}, modulus {modulus}, comparator {}", i % 5);
+        }
+    }
+
     #[test]
     fn the_cjs_codec_keeps_marker_shaped_data() {
         let script = format!(
@@ -2875,11 +3197,12 @@ const plain = [
   { $buffer: [3, 4] },
   { $object: 'abc' },
   { $object: { $map: [['nested', 2]] } },
+  { $regexp: { source: 'a', flags: 'g' } },
 ]
 for (const v of plain) {
   const out = round(v)
   assert(out !== null && typeof out === 'object', 'plain object ' + JSON.stringify(v))
-  assert(!(out instanceof Map || out instanceof Set || out instanceof Date || out instanceof Uint8Array || Buffer.isBuffer(out)), 'not revived as marker ' + JSON.stringify(v))
+  assert(!(out instanceof Map || out instanceof Set || out instanceof Date || out instanceof RegExp || out instanceof Uint8Array || Buffer.isBuffer(out)), 'not revived as marker ' + JSON.stringify(v))
   assert(JSON.stringify(out) === JSON.stringify(v), 'roundtrip mismatch ' + JSON.stringify(v))
 }
 assert(JSON.stringify(decode('{"$object":"abc"}')) === '{"$object":"abc"}', 'non-object $object is left intact')
@@ -2900,6 +3223,9 @@ const nonReentrant = round({ toJSON() { return { toJSON() { throw new Error('nes
 assert(JSON.stringify(nonReentrant) === '{"ok":1}', 'toJSON replacement is not re-projected at the root')
 const dt = new Date('2024-01-01T00:00:00.000Z')
 assert(round(dt) instanceof Date && round(dt).toISOString() === dt.toISOString(), 'Date skips string toJSON and stays Date')
+const re = round(/a+\/b[/]/giu)
+assert(re instanceof RegExp && re.source === 'a+\\/b[/]' && re.flags === 'giu', 'RegExp crosses as its source and flags')
+assert(encode(/x/y) === '{"$regexp":{"source":"x","flags":"y"}}', 'RegExp marker')
 assert(Buffer.isBuffer(round(Buffer.from('hi'))) && round(Buffer.from('hi')).toString() === 'hi', 'Buffer skips Buffer.prototype.toJSON')
 "#
         );

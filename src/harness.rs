@@ -71,6 +71,8 @@ pub struct RecordOutcome {
     #[serde(skip_serializing_if = "is_zero")]
     pub nested: usize,
     pub per_function: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<crate::cases::Summary>,
     /// Functions in files that use regexes: their string parameters also got the regex traps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub regex_functions: Vec<String>,
@@ -80,6 +82,10 @@ pub struct RecordOutcome {
     /// Inputs left out because the original ran past the per-case time limit on them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timed_out: Vec<Value>,
+    /// Recorded cases where the original hit an engine limit (stack depth, memory), by
+    /// `<function>: <what ran out>`: kept, and named so the port decides whether to match them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_limits: BTreeMap<String, usize>,
     /// Lines of the original the cases ran (TS/JS from V8's coverage, Python from the driver's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Value>,
@@ -153,19 +159,76 @@ pub struct DiffOutcome {
     /// Custom batch index checks (`port::<Fn>Index::run` and `rank`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batches: Vec<crate::batch_check::BatchDiff>,
+    /// Mismatches where the original hit an engine limit (stack depth, memory), counted in
+    /// `failed` and grouped apart: the port meets the same input without the original's limits.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub engine_limits: usize,
+    /// Recorded cases this diff did not compare, each group with why (`diff --fn`): `total` is
+    /// what was compared, `total` plus these what the recording holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Recorded cases a verdict did not compare, and why.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftOut {
+    pub cases: usize,
+    pub why: String,
+}
+
+impl DiffOutcome {
+    /// The recorded cases there were to compare: those compared and those left out.
+    pub fn available(&self) -> usize {
+        self.total + self.left_out.iter().map(|l| l.cases).sum::<usize>()
+    }
+
+    /// `229/229 cases match`, and when cases were left out, how many of the recorded were
+    /// compared and each group left out with why.
+    pub fn verdict(&self) -> String {
+        let head = if self.accepted > 0 {
+            crate::recording::accepted_line(self.passed, self.total, self.accepted)
+        } else {
+            format!("{}/{} cases match", self.passed, self.total)
+        };
+        format!(
+            "{head}{}",
+            compared_of_available(self.total, &self.left_out)
+        )
+    }
+}
+
+/// `` (nothing left out), or ` (229 of 16256 recorded cases compared; 16027 left out: why)`.
+pub fn compared_of_available(compared: usize, left_out: &[LeftOut]) -> String {
+    let skipped: usize = left_out.iter().map(|l| l.cases).sum();
+    if skipped == 0 {
+        return String::new();
+    }
+    let groups: Vec<String> = left_out
+        .iter()
+        .filter(|l| l.cases > 0)
+        .map(|l| format!("{} left out: {}", l.cases, l.why))
+        .collect();
+    format!(
+        " ({compared} of {} recorded cases compared; {})",
+        compared + skipped,
+        groups.join("; ")
+    )
 }
 
 /// Stamps a diff of the crate's own port with `port`, the version taken before it ran, and saves
-/// it as `.rust-anything/last-diff.json`, with the first mismatches only, as `diff` prints it.
+/// it as `.rust-anything/last-diff.json`, with the first mismatches, as `diff` prints them, and a
+/// few of every distinct difference, each marked with its group.
 fn keep_last(crate_dir: &Path, outcome: &mut DiffOutcome, port: String) {
     let stamp = crate::state::Stamp::of(port, "diff");
     outcome.schema = Some(stamp.schema);
     outcome.at = Some(stamp.at);
     outcome.port = Some(stamp.port);
     if let Ok(mut saved) = serde_json::to_value(&*outcome) {
-        if let Some(m) = saved["mismatches"].as_array_mut() {
-            m.truncate(SHOWN_MISMATCHES);
-        }
+        saved["mismatches"] = Value::Array(crate::mismatch::sampled(
+            &outcome.mismatches,
+            SHOWN_MISMATCHES,
+            EXAMPLES_PER_GROUP,
+        ));
         if let Some(batches) = saved.get_mut("batches").and_then(Value::as_array_mut) {
             for b in batches {
                 if let Some(m) = b.get_mut("mismatches").and_then(Value::as_array_mut) {
@@ -251,6 +314,13 @@ pub(crate) fn generate_cases_salted(
     let mut decoded_files: BTreeMap<String, Vec<crate::ts::scan::Decoded>> = BTreeMap::new();
     let mut decoded = Vec::new();
     let mut traps = 0;
+    manifest.domain.check(manifest)?;
+    let from_command = match &manifest.domain.generator {
+        Some(command) => Some(crate::fuzz::from_generator(
+            command, opts, manifest, salt, opts.count,
+        )?),
+        None => None,
+    };
     for f in &manifest.exports {
         let module = module_for(&f.file)?;
         if !scopes.contains_key(&f.file) {
@@ -314,18 +384,27 @@ pub(crate) fn generate_cases_salted(
                 traps += 1;
             }
         }
+        if from_command.is_some() {
+            continue;
+        }
+        let mut within = Rng::new(salt ^ 0xD0_4A1E);
+        let mut emitted = std::collections::HashSet::new();
         for (i, mut args) in all.into_iter().enumerate() {
             // Python callers pass ints where floats are expected, and int-ness can leak into
             // results: every fourth case passes integral `number` arguments as ints.
             if manifest.language == crate::lang::Lang::Python && i % 4 == 3 {
                 intify(&f.params, &mut args);
             }
+            in_domain(&manifest.domain, f, &mut args, &mut within);
+            if !emitted.insert(serde_json::to_string(&args).unwrap_or_default()) {
+                continue;
+            }
             let mut case = json!({ "fn": f.name, "module": module, "args": args });
             split_keyword_only(&f.params, &mut case);
             cases.push(case);
         }
     }
-    for class in &manifest.classes {
+    for class in manifest.classes.iter().filter(|_| from_command.is_none()) {
         let module = module_for(&class.file)?;
         let text = std::fs::read_to_string(manifest.root.join(&class.file)).unwrap_or_default();
         let types = crate::bridge::types_in_scope(&manifest.root, &class.file, &text);
@@ -334,6 +413,7 @@ pub(crate) fn generate_cases_salted(
             cases.push(scenario);
         }
     }
+    cases.extend(from_command.into_iter().flatten());
     if let Some(path) = opts.inputs.filter(|_| salt == 0) {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -368,6 +448,22 @@ pub(crate) fn generate_cases_salted(
         nested,
         decoded,
     })
+}
+
+fn in_domain(
+    domain: &crate::bridge::Domain,
+    f: &crate::ts::exports::ExportedFn,
+    args: &mut Value,
+    rng: &mut Rng,
+) {
+    let Some(args) = args.as_array_mut() else {
+        return;
+    };
+    for (i, p) in f.params.iter().enumerate() {
+        if let (Some(values), Some(arg)) = (domain.values(&f.name, &p.name), args.get_mut(i)) {
+            *arg = values[rng.below(values.len())].clone();
+        }
+    }
 }
 
 /// The module a case of `file` is imported from: `--module` when given, else the file in the
@@ -742,6 +838,29 @@ pub fn record_exploring(
     } else {
         crate::recording::node_coverage(&coverage_dir, &manifest)
     };
+    let ran = if manifest.language == crate::lang::Lang::Ts {
+        crate::recording::node_ran(&coverage_dir, &manifest)
+    } else {
+        Vec::new()
+    };
+    let unwalked = crate::recording::unwalked(&manifest, &ran);
+    if !unwalked.is_empty() {
+        eprintln!(
+            "warning: the recorded cases ran {} that the import walk does not reach from {} ({}): \
+             the fingerprint and `gate`'s `size` cover {} from V8 coverage",
+            crate::report::count(unwalked.len(), "file"),
+            manifest.unit,
+            unwalked
+                .iter()
+                .take(5)
+                .cloned()
+                .chain((unwalked.len() > 5).then(|| format!("{} more", unwalked.len() - 5)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if unwalked.len() == 1 { "it" } else { "them" }
+        );
+    }
+    let fingerprint = fingerprint.map(|f| crate::recording::with_ran(&manifest, f, &ran));
     if let Some(fingerprint) = &fingerprint {
         let mut counts = serde_json::json!({
             "generated": generated,
@@ -749,6 +868,10 @@ pub fn record_exploring(
             "inapplicable": inapplicable.len(),
             "explored": explored,
         });
+        if !ran.is_empty() {
+            counts[crate::recording::RAN] =
+                serde_json::json!(crate::recording::ran_keys(&manifest, &ran));
+        }
         // What the original ran under, so a later `diff` on another version can say so.
         if let Some(runtime) = crate::recording::runtime_identity(manifest.language) {
             counts["runtime"] = runtime;
@@ -926,7 +1049,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
             &manifest,
             fingerprint,
             None,
-            serde_json::json!({ "time_zone": null }),
+            serde_json::json!({ "time_zone": null, "locale": null }),
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, None)?;
@@ -944,10 +1067,12 @@ fn summarize(
 ) -> Result<RecordOutcome> {
     let text = std::fs::read_to_string(out)?;
     let mut per_function = BTreeMap::new();
+    let mut engine_limits = BTreeMap::new();
     let mut errors = 0;
     let mut count = 0;
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let case: Value = parse_deep(line)?;
+    let mut cases = Vec::new();
+    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let case: Value = parse_recorded(out, i + 1, line)?;
         count += 1;
         let class_error = case["results"]
             .as_array()
@@ -959,6 +1084,15 @@ fn summarize(
             .or_else(|| case["class"].as_str())
             .unwrap_or_default();
         *per_function.entry(name.to_string()).or_default() += 1;
+        let limit = crate::mismatch::engine_limit(&case).or_else(|| {
+            case["results"]
+                .as_array()
+                .and_then(|r| r.iter().find_map(crate::mismatch::engine_limit))
+        });
+        if let Some(what) = limit {
+            *engine_limits.entry(format!("{name}: {what}")).or_default() += 1;
+        }
+        cases.push(case);
     }
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let timed_out: Vec<Value> = std::fs::read_to_string(&timed_out_path)
@@ -972,6 +1106,8 @@ fn summarize(
         traps,
         nested: 0,
         per_function,
+        engine_limits,
+        functions: crate::cases::summaries(&cases),
         regex_functions,
         decoded: Vec::new(),
         timed_out: timed_out
@@ -1491,6 +1627,14 @@ pub fn verdict(rows: &[BenchRow], lang: crate::lang::Lang, crate_dir: &std::path
     } else {
         (rows.iter().map(|r| r.speedup.max(1e-9).ln()).sum::<f64>() / rows.len() as f64).exp()
     };
+    let port_slow: Vec<String> = rows
+        .iter()
+        .filter(|r| r.speedup < 0.9 && port_is_slow(r) == Some(true))
+        .map(|r| r.name.clone())
+        .collect();
+    let untold = rows
+        .iter()
+        .any(|r| r.speedup < 0.9 && port_is_slow(r).is_none());
     let q = crate::app::cli_path(crate_dir);
     let can_enable = matches!(lang, crate::lang::Lang::Ts | crate::lang::Lang::Python);
     let only_flags = faster
@@ -1521,38 +1665,86 @@ pub fn verdict(rows: &[BenchRow], lang: crate::lang::Lang, crate_dir: &std::path
             "No call overhead in C: these are slower as Rust code. Profile and optimize them, or keep them in C: {}.",
             slower.join(", ")
         )
-    } else if speedup >= 1.1 && slower.len() == 1 {
-        if can_enable {
-            format!(
-                "Ship the faster functions. Keep the slower one in the original (`rust-anything enable {q} {only_flags}`) or move its callers to Rust too: {}.",
-                slower.join(", ")
-            )
-        } else {
-            format!(
-                "Ship the faster functions. Keep calling the original for the slower one or move its callers to Rust too: {}.",
-                slower.join(", ")
-            )
-        }
     } else if speedup >= 1.1 {
-        if can_enable {
+        let one = slower.len() == 1;
+        let remedy = if port_slow.len() == slower.len() {
+            if one {
+                "or speed up its port, which is slower than the original even without the crossing"
+            } else {
+                "or speed up their ports, which are slower than the original even without the crossing"
+            }
+        } else if one {
+            "or move its callers to Rust too"
+        } else {
+            "or move their callers to Rust too"
+        };
+        let (the, keep) = if one {
+            ("the slower one", "Keep the slower one in the original")
+        } else {
+            ("the slower ones", "Keep the slower ones in the original")
+        };
+        let mut advice = if can_enable {
             format!(
-                "Ship the faster functions. Keep the slower ones in the original (`rust-anything enable {q} {only_flags}`) or move their callers to Rust too: {}.",
+                "Ship the faster functions. {keep} (`rust-anything enable {q} {only_flags}`) {remedy}: {}.",
                 slower.join(", ")
             )
         } else {
             format!(
-                "Ship the faster functions. Keep calling the original for the slower ones or move their callers to Rust too: {}.",
+                "Ship the faster functions. Keep calling the original for {the} {remedy}: {}.",
                 slower.join(", ")
             )
+        };
+        if !port_slow.is_empty() && port_slow.len() < slower.len() {
+            advice.push_str(&format!(
+                " {} {} slower even without the crossing: speed up the port there, since moving callers would not help.",
+                port_slow.join(", "),
+                if port_slow.len() == 1 { "is" } else { "are" }
+            ));
         }
-    } else if rows.len() == 1 {
-        "Do not ship this unit for speed: calling across costs more than the work this function does. \
-         Port a bigger unit (this function together with its callers), so one call does more work."
-            .to_string()
+        advice
+    } else if !port_slow.is_empty() && port_slow.len() == slower.len() {
+        format!(
+            "Do not ship this unit for speed: {} {} slower in Rust even without the crossing (the port alone, called from Rust). \
+             Speed up the port (`rust-anything bench {q} --explain --counts`); porting a bigger unit would not help.",
+            port_slow.join(", "),
+            if port_slow.len() == 1 { "is" } else { "are" }
+        )
+    } else if !port_slow.is_empty() {
+        let rest: Vec<String> = slower
+            .iter()
+            .filter(|n| !port_slow.contains(n))
+            .cloned()
+            .collect();
+        format!(
+            "Do not ship this unit for speed: the port itself is slower for {} (even without the crossing); speed up its port. \
+             For {}, calling across {} more than the work: port {} together with {} callers, so one call does more work.",
+            port_slow.join(", "),
+            rest.join(", "),
+            if untold { "may cost" } else { "costs" },
+            if rest.len() == 1 { "it" } else { "them" },
+            if rest.len() == 1 { "its" } else { "their" }
+        )
     } else {
-        "Do not ship this unit for speed: calling across costs more than the work these functions do. \
-         Port a bigger unit (these functions together with their callers), so one call does more work."
-            .to_string()
+        let mut advice = if rows.len() == 1 {
+            "Do not ship this unit for speed: calling across costs more than the work this function does. \
+             Port a bigger unit (this function together with its callers), so one call does more work."
+                .to_string()
+        } else {
+            "Do not ship this unit for speed: calling across costs more than the work these functions do. \
+             Port a bigger unit (these functions together with their callers), so one call does more work."
+                .to_string()
+        };
+        if untold {
+            advice = advice.replacen(
+                "calling across costs more than",
+                "calling across may cost more than",
+                1,
+            );
+            advice.push_str(
+                " The port alone was not timed, so a port that is itself slower is not ruled out: `bench` times it where it can write the recorded arguments as Rust values.",
+            );
+        }
+        advice
     };
     Verdict {
         speedup,
@@ -1561,6 +1753,10 @@ pub fn verdict(rows: &[BenchRow], lang: crate::lang::Lang, crate_dir: &std::path
         advice,
         left_out,
     }
+}
+
+pub fn port_is_slow(row: &BenchRow) -> Option<bool> {
+    row.port_ns.map(|port| port * 1.1 > row.original_ns)
 }
 
 /// "Nx faster" at or above parity, "Nx slower" below it.
@@ -1601,13 +1797,13 @@ pub fn bench_rows(
                 original_ns: o,
                 rust_ns: n,
                 speedup: o / n,
-                failing: false,
+                ..Default::default()
             })
         })
         .collect()
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct BenchRow {
     #[serde(rename = "fn")]
     pub name: String,
@@ -1621,6 +1817,26 @@ pub struct BenchRow {
     /// not the port's and `verdict` leaves it out (#341).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_ns: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossing_ns: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_allocations: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_instructions: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub original_calls: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct BaselineRow {
+    #[serde(rename = "fn")]
+    pub name: String,
+    pub cases: usize,
+    pub original_ns: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub original_calls: BTreeMap<String, f64>,
 }
 
 pub struct BenchOptions<'a> {
@@ -1634,6 +1850,10 @@ pub struct BenchOptions<'a> {
 /// Times the recorded cases against the original and the built Rust module, bridge included,
 /// and marks the functions whose recorded cases do not all match.
 pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
+    bench_with(opts, false)
+}
+
+pub fn bench_with(opts: &BenchOptions, counts: bool) -> Result<Vec<BenchRow>> {
     if opts.min_ms == 0 {
         bail!("`--min-ms` must be at least 1");
     }
@@ -1656,7 +1876,8 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
         ..*opts
     };
     let manifest = manifest?;
-    let mut rows = time_functions(opts, &manifest)?;
+    check_recorded(&crate_dir.join(CASES))?;
+    let mut rows = time_functions(opts, &manifest, counts)?;
     let diff = DiffOptions {
         crate_dir: &crate_dir,
         module: None,
@@ -1670,7 +1891,7 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     // `diff_exact` and `settle`, not `diff_full`: a bench is not a change to the port, so it adds
     // nothing to the match trend.
     let outcome = settle(&diff, diff_exact(&diff)?)?;
-    let counts = counts_from_cases_text(&cases, &outcome)?;
+    let counts = counts_from_cases_text(&cases_path, &cases, &outcome)?;
     for row in &mut rows {
         row.failing = failing(&row.name, &outcome, &counts);
     }
@@ -1685,7 +1906,37 @@ fn failing(row: &str, outcome: &DiffOutcome, counts: &BTreeMap<String, (usize, u
             .is_some_and(|&(passed, total)| passed < total)
 }
 
-fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchRow>> {
+pub fn baseline(opts: &BenchOptions, counts: bool) -> Result<Vec<BaselineRow>> {
+    if opts.min_ms == 0 {
+        bail!("`--min-ms` must be at least 1");
+    }
+    let crate_dir = std::path::absolute(opts.crate_dir)?;
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+    let manifest = Manifest::load(&crate_dir)?;
+    if manifest.language != crate::lang::Lang::Ts {
+        bail!(
+            "`bench --baseline` times TS/JS originals only so far; {} originals are timed against their port by `bench`",
+            manifest.language.name()
+        );
+    }
+    check_node_flags(None, opts.resolve_from, opts.node_args, &manifest)?;
+    let resolve_from = opts
+        .resolve_from
+        .map(|dir| {
+            dir.canonical()
+                .with_context(|| format!("resolving {}", dir.display()))
+        })
+        .transpose()?;
+    let opts = &BenchOptions {
+        crate_dir: &crate_dir,
+        resolve_from: resolve_from.as_deref(),
+        ..*opts
+    };
+    let out = run_bench_js(opts, &manifest, None, counts)?;
+    Ok(serde_json::from_str(&out)?)
+}
+
+fn time_functions(opts: &BenchOptions, manifest: &Manifest, counts: bool) -> Result<Vec<BenchRow>> {
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let opts = &BenchOptions {
         crate_dir: &crate_dir,
@@ -1721,6 +1972,28 @@ fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchR
     if manifest.language == crate::lang::Lang::Kotlin {
         return crate::harness_kotlin::bench(opts.crate_dir, manifest, opts.min_ms);
     }
+    if !opts.crate_dir.join(CASES).exists() {
+        bail!(
+            "no {CASES} in {} (run `rust-anything record` first)",
+            opts.crate_dir.display()
+        );
+    }
+    ensure_built(opts.crate_dir, manifest)?;
+    let native = opts.crate_dir.join("index.cjs").canonical()?;
+    Ok(serde_json::from_str(&run_bench_js(
+        opts,
+        manifest,
+        Some(&native),
+        counts,
+    )?)?)
+}
+
+fn run_bench_js(
+    opts: &BenchOptions,
+    manifest: &Manifest,
+    native: Option<&Path>,
+    counts: bool,
+) -> Result<String> {
     let cases = opts.crate_dir.join(CASES);
     if !cases.exists() {
         bail!(
@@ -1728,7 +2001,6 @@ fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchR
             opts.crate_dir.display()
         );
     }
-    ensure_built(opts.crate_dir, manifest)?;
     let modules: BTreeMap<String, String> = manifest
         .exports
         .iter()
@@ -1773,7 +2045,6 @@ fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchR
     let out = work.join("bench.json");
     // A run that ends early must not leave the previous timings to be read as its own.
     let _ = std::fs::remove_file(&out);
-    let native = opts.crate_dir.join("index.cjs").canonical()?;
     let register = work.canonical()?.join("register.mjs");
     let mut cmd = Command::new("node");
     crate::enable::original_only(&mut cmd, manifest);
@@ -1784,17 +2055,21 @@ fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchR
         .args(opts.node_args)
         .arg(&script)
         .arg(&modules_path)
-        .arg(&native)
+        .arg(native.map_or_else(
+            || std::ffi::OsString::from("-"),
+            |n| n.as_os_str().to_owned(),
+        ))
         .arg(&cases)
         .arg(&out)
         .arg(opts.min_ms.to_string())
         .env("RUST_ANYTHING_PATHS", alias_env(manifest))
-        .env("RUST_ANYTHING_WORKSPACE", workspace_env(manifest));
+        .env("RUST_ANYTHING_WORKSPACE", workspace_env(manifest))
+        .env("RUST_ANYTHING_BENCH_COUNTS", if counts { "1" } else { "0" });
     if let Some(dir) = opts.resolve_from {
         cmd.env("RUST_ANYTHING_RESOLVE_FROM", dir);
     }
     run(&mut cmd, "node")?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    Ok(std::fs::read_to_string(&out)?)
 }
 
 pub struct DiffOptions<'a> {
@@ -1846,12 +2121,207 @@ pub(crate) fn pass_error_text(cmd: &mut Command, m: &Manifest) {
 /// The first mismatches a diff reports.
 const SHOWN_MISMATCHES: usize = 20;
 
+/// Mismatches of each distinct difference `last-diff.json` keeps besides the first ones.
+const EXAMPLES_PER_GROUP: usize = 3;
+
 pub fn diff(opts: &DiffOptions) -> Result<DiffOutcome> {
-    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
-    let mut outcome = diff_full(opts)?;
+    let mut outcome = diff_keeping_all(opts, &[])?;
+    shown_only(&mut outcome);
+    Ok(outcome)
+}
+
+/// Keeps the first mismatches only, as `diff` prints them.
+pub fn shown_only(outcome: &mut DiffOutcome) {
     outcome.mismatches.truncate(SHOWN_MISMATCHES);
     for b in &mut outcome.batches {
         b.mismatches.truncate(SHOWN_MISMATCHES);
+    }
+}
+
+/// `diff` with every mismatch kept. With `functions`, only the recorded cases of those functions
+/// and classes are compared (the others are counted in `left_out`), and neither the trend nor
+/// `last-diff.json` is updated, since the verdict covers part of the port.
+pub fn diff_keeping_all(opts: &DiffOptions, functions: &[String]) -> Result<DiffOutcome> {
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
+    if functions.is_empty() {
+        return diff_full(opts);
+    }
+    let manifest = Manifest::load(opts.crate_dir)?;
+    for name in functions {
+        let known = manifest.exports.iter().any(|f| &f.name == name)
+            || manifest.classes.iter().any(|c| &c.name == name);
+        if !known {
+            bail!("{}", unknown_function(&manifest, name));
+        }
+    }
+    let cases_path = opts.crate_dir.join(CASES);
+    let text = std::fs::read_to_string(&cases_path)
+        .with_context(|| format!("reading {}", cases_path.display()))?;
+    let exact = only_functions(diff_exact(opts)?, &text, functions)?;
+    let mut outcome = located(settle(opts, exact)?);
+    outcome.stale_known.retain(|e| case_named(e, functions));
+    anyhow::ensure!(
+        outcome.total > 0,
+        "no recorded cases of {} to compare; record some with `rust-anything record --inputs`",
+        functions.join(", ")
+    );
+    if opts.module.is_none() {
+        outcome.batches = crate::batch_check::run_or_report(
+            opts.crate_dir,
+            opts.float_tolerance,
+            opts.ignore_key_order,
+        )
+        .into_iter()
+        .filter(|b| functions.contains(&b.function))
+        .collect();
+    }
+    Ok(outcome)
+}
+
+/// The distinct difference `id` among a full diff's mismatches, with its first `n` mismatches.
+pub fn group_examples(
+    outcome: &DiffOutcome,
+    id: &str,
+    n: usize,
+) -> Result<(crate::mismatch::Group, Vec<Value>)> {
+    let Some(group) = outcome.groups.iter().find(|g| g.id == id) else {
+        let known: Vec<String> = outcome
+            .groups
+            .iter()
+            .map(|g| format!("{} {}", g.id, g.label()))
+            .collect();
+        if known.is_empty() {
+            bail!("no difference `{id}`: every compared case matches");
+        }
+        bail!(
+            "no difference `{id}` in this diff; the differences are:\n  {}",
+            known.join("\n  ")
+        );
+    };
+    let examples = crate::mismatch::examples(&outcome.mismatches, id, n)
+        .into_iter()
+        .cloned()
+        .collect();
+    Ok((group.clone(), examples))
+}
+
+/// What `diff` says about mismatches where the original hit an engine limit.
+pub fn engine_limits_line(n: usize) -> String {
+    format!(
+        "{n} {} where the original hit an engine limit (stack depth, memory; grouped as \
+         `engine limit`): the port meets the same input without those limits. Decide whether it \
+         should fail the same way (throw the error the original threw) or accept the cases in {}",
+        if n == 1 {
+            "mismatch is a case"
+        } else {
+            "mismatches are cases"
+        },
+        crate::recording::KNOWN_DIFFS
+    )
+}
+
+/// What `diff` says when values differ only by a wire marker (`marker not revived`): the
+/// generated glue, not the port's logic, is the likely cause.
+pub fn marker_line(groups: &[crate::mismatch::Group]) -> Option<String> {
+    let cases: usize = groups
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.kind.as_str(),
+                "marker not revived" | "object read as a marker"
+            )
+        })
+        .map(|g| g.cases)
+        .sum();
+    (cases > 0).then(|| {
+        format!(
+            "{cases} {} by a wire marker (`{{\"$bigint\": ..}}`, `$date`, `$map`, `$set`) that \
+             crossed the bridge as a plain object, or a plain object read as one: the generated \
+             glue is the likely cause, not the port's logic. Check it with the marker's value \
+             returned from a one-line port before changing the port",
+            if cases == 1 {
+                "case differs"
+            } else {
+                "cases differ"
+            }
+        )
+    })
+}
+
+fn case_named(case: &Value, functions: &[String]) -> bool {
+    case["fn"]
+        .as_str()
+        .or_else(|| case["class"].as_str())
+        .is_some_and(|name| functions.iter().any(|f| f == name))
+}
+
+/// A driver's outcome narrowed to the recorded cases of `functions`: the counts are taken again
+/// from the recording, and the cases of every other function are counted as left out.
+fn only_functions(
+    mut outcome: DiffOutcome,
+    cases_text: &str,
+    functions: &[String],
+) -> Result<DiffOutcome> {
+    let mut chosen = Vec::new();
+    let mut others: BTreeMap<String, usize> = BTreeMap::new();
+    for line in cases_text.lines().filter(|l| !l.is_empty()) {
+        let case: Value = parse_deep(line)?;
+        if case_named(&case, functions) {
+            chosen.push(case);
+        } else {
+            let name = case["fn"]
+                .as_str()
+                .or_else(|| case["class"].as_str())
+                .unwrap_or("?");
+            *others.entry(name.to_string()).or_default() += 1;
+        }
+    }
+    outcome.mismatches.retain(|m| case_named(m, functions));
+    outcome.missing.retain(|name| functions.contains(name));
+    let missing_cases = chosen
+        .iter()
+        .filter(|c| {
+            c["fn"]
+                .as_str()
+                .or_else(|| c["class"].as_str())
+                .is_some_and(|n| outcome.missing.iter().any(|m| m == n))
+        })
+        .count();
+    let failing_missing = outcome
+        .mismatches
+        .iter()
+        .filter(|m| m["actual"].get("missing").is_some())
+        .count();
+    outcome.total = chosen.len();
+    outcome.failed = (outcome.mismatches.len() + missing_cases.saturating_sub(failing_missing))
+        .min(outcome.total);
+    outcome.passed = outcome.total - outcome.failed;
+    let count = |seen: usize, test: &dyn Fn(&Value) -> bool| {
+        if seen == 0 {
+            0
+        } else {
+            chosen.iter().filter(|c| test(c)).count()
+        }
+    };
+    outcome.legacy_cases = count(outcome.legacy_cases, &|c| {
+        c.get("post").is_none() && c.get("class").is_none()
+    });
+    outcome.untyped_errors = count(outcome.untyped_errors, &|c| {
+        c.get("error").is_some() && c.get("error_type").is_none()
+    });
+    outcome.not_rerun = count(outcome.not_rerun, &|c| {
+        c["error"].as_str().is_some_and(|e| {
+            e.starts_with("crash:")
+                || e == "returns a pointer outside its arguments"
+                || e == "writes a pointer outside its arguments"
+        })
+    });
+    if !others.is_empty() {
+        let names: Vec<&str> = others.keys().map(String::as_str).collect();
+        outcome.left_out.push(LeftOut {
+            cases: others.values().sum(),
+            why: format!("other functions, not named by --fn ({})", names.join(", ")),
+        });
     }
     Ok(outcome)
 }
@@ -1906,7 +2376,7 @@ pub fn per_function_counts(crate_dir: &Path, outcome: &DiffOutcome) -> Result<Fu
     let cases_path = crate_dir.join(CASES);
     let text = std::fs::read_to_string(&cases_path)
         .with_context(|| format!("reading {}", cases_path.display()))?;
-    counts_from_cases_text(&text, outcome)
+    counts_from_cases_text(&cases_path, &text, outcome)
 }
 
 /// Runs `diff_full` and computes [`per_function_counts`] from the exact `cases.jsonl` snapshot
@@ -1934,17 +2404,18 @@ pub fn diff_full_with_counts(opts: &DiffOptions) -> Result<(DiffOutcome, Functio
         current == snapshot,
         "{CASES} changed while diff was running; rerun `enable`"
     );
-    let counts = counts_from_cases_text(&snapshot, &outcome)?;
+    let counts = counts_from_cases_text(&cases_path, &snapshot, &outcome)?;
     Ok((outcome, counts))
 }
 
 fn counts_from_cases_text(
+    file: &Path,
     text: &str,
     outcome: &DiffOutcome,
 ) -> Result<BTreeMap<String, (usize, usize)>> {
     let mut totals: BTreeMap<String, usize> = BTreeMap::new();
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let case: Value = parse_deep(line)?;
+    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let case: Value = parse_recorded(file, i + 1, line)?;
         if let Some(name) = case["fn"].as_str().or_else(|| case["class"].as_str()) {
             *totals.entry(name.to_string()).or_default() += 1;
         }
@@ -2003,6 +2474,11 @@ fn diff_after(opts: &DiffOptions, exact: DiffOutcome, port: String) -> Result<Di
 fn located(mut outcome: DiffOutcome) -> DiffOutcome {
     crate::mismatch::annotate(&mut outcome);
     outcome.groups = crate::mismatch::group_mismatches(&outcome.mismatches);
+    outcome.engine_limits = outcome
+        .mismatches
+        .iter()
+        .filter(|m| crate::mismatch::hit_engine_limit(&m["expected"]))
+        .count();
     outcome
 }
 
@@ -2113,6 +2589,7 @@ pub(crate) fn diff_exact_within(
             crate::app::cli_path(opts.crate_dir)
         );
     }
+    check_recorded(&opts.crate_dir.join(CASES))?;
     if let Ok(manifest) = Manifest::load(opts.crate_dir)
         && manifest.language == crate::lang::Lang::Python
         && opts.module.is_none()
@@ -2225,7 +2702,7 @@ pub(crate) fn diff_exact_within(
         cmd.env("RUST_ANYTHING_MODE", "new");
     }
     match limit {
-        None => watched(&mut cmd, &work, &cases)?,
+        None => watched(&mut cmd, &work, &cases, "node")?,
         Some(limit) => {
             let _scratch = scratch_cwd(&mut cmd)?;
             let output = crate::process::output(&mut cmd, limit)?;
@@ -2505,6 +2982,10 @@ pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
             json!({ "$bytes": [104, 101, 108, 108, 111] }),
         ],
         RType::Path => PATHS.iter().map(|p| json!({ "$path": p })).collect(),
+        RType::RegExp => REGEXPS
+            .iter()
+            .map(|(source, flags)| json!({ "$regexp": { "source": source, "flags": flags } }))
+            .collect(),
         RType::Bool | RType::Unit => Vec::new(),
     }
 }
@@ -2921,7 +3402,7 @@ fn args_for(
 
 fn built_in_class(s: &Shape, types: &[LocalType], depth: usize) -> bool {
     match s {
-        Shape::Date | Shape::Set(_) | Shape::Map(..) => true,
+        Shape::Date | Shape::RegExp | Shape::Set(_) | Shape::Map(..) => true,
         Shape::Ref(name, args) => {
             depth < 6 && built_in_class(&shape::resolve(name, args, types), types, depth + 1)
         }
@@ -3020,6 +3501,17 @@ const DATES: &[&str] = &[
     "Invalid",
 ];
 
+const REGEXPS: &[(&str, &str)] = &[
+    ("a+", ""),
+    ("\\d{2,3}", "g"),
+    ("^[a-z]+$", "i"),
+    ("(\\w)\\1", ""),
+    ("\\p{L}+", "u"),
+    ("^.$", "ms"),
+    ("(?:)", ""),
+    ("[\\s,]+", "y"),
+];
+
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
 pub(crate) fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
     match s {
@@ -3047,6 +3539,10 @@ pub(crate) fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize
         Shape::Bytes => value(&RType::Bytes, rng),
         Shape::Path => value(&RType::Path, rng),
         Shape::Date => json!({ "$date": DATES[rng.below(DATES.len())] }),
+        Shape::RegExp => {
+            let (source, flags) = REGEXPS[rng.below(REGEXPS.len())];
+            json!({ "$regexp": { "source": source, "flags": flags } })
+        }
         Shape::Null => Value::Null,
         Shape::Undefined => json!({ "$undefined": true }),
         Shape::LitStr(text) => Value::String(text.clone()),
@@ -3180,6 +3676,7 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
         }
         RType::Path => json!({ "$path": PATHS[rng.below(PATHS.len())] }),
         RType::Unit => json!({ "$undefined": true }),
+        RType::RegExp => shaped(&Shape::RegExp, &[], rng, 0),
         RType::Vec(inner) => Value::Array((0..rng.below(4)).map(|_| value(inner, rng)).collect()),
         RType::Opt(inner) => {
             if rng.below(4) == 0 {
@@ -3742,7 +4239,7 @@ pub(crate) fn case_stopped(
 /// Runs the diff driver with a watchdog: a case still running after [`case_timeout`] (a port that
 /// loops on an input, or is far slower on it than the original) stops the run, and the error names
 /// the case instead of leaving `diff` waiting for ever.
-fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
+pub(crate) fn watched(cmd: &mut Command, work: &Path, cases: &Path, what: &str) -> Result<()> {
     let _scratch = scratch_cwd(cmd)?;
     let progress = work.join("diff-progress");
     cmd.env("RUST_ANYTHING_PROGRESS", &progress);
@@ -3772,7 +4269,7 @@ fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
         bail!(
-            "node failed ({}):\n{}",
+            "{what} failed ({}):\n{}",
             output.status,
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         );
@@ -4121,12 +4618,12 @@ const enc = (v, stack = []) => {
   if (v instanceof Map) return { $map: [...v].map(([k, x]) => [enc(k, next), enc(x, next)]) }
   if (v instanceof Set) return { $set: [...v].map(x => enc(x, next)) }
   if (v instanceof Date) return { $date: Number.isNaN(v.getTime()) ? 'Invalid' : v.toISOString() }
-  if (v instanceof RegExp) return { $regexp: String(v) }
+  if (v instanceof RegExp) return { $regexp: { source: v.source, flags: v.flags } }
   if (v instanceof Error) return { $error: v.message }
   const plain = Object.fromEntries(Object.keys(v).map(k => [k, enc(v[k], next)]))
   return looksLikeMarker(plain) ? { $object: plain } : plain
 }
-const MARKERS = ['$undefined', '$num', '$bigint', '$utf16', '$map', '$set', '$date', '$bytes', '$buffer', '$typed', '$object']
+const MARKERS = ['$undefined', '$num', '$bigint', '$utf16', '$map', '$set', '$date', '$regexp', '$bytes', '$buffer', '$typed', '$object']
 const looksLikeMarker = (v) => {
   const keys = Object.keys(v)
   return keys.length === 1 && MARKERS.includes(keys[0])
@@ -4148,6 +4645,12 @@ const dec = (v) => {
   if ('$map' in v) return new Map(v.$map.map(([k, x]) => [dec(k), dec(x)]))
   if ('$set' in v) return new Set(v.$set.map(dec))
   if ('$date' in v) return new Date(v.$date)
+  if ('$regexp' in v) {
+    const r = v.$regexp
+    if (typeof r !== 'string') return new RegExp(r.source, r.flags)
+    const end = r.lastIndexOf('/')
+    return new RegExp(r.slice(1, end), r.slice(end + 1))
+  }
   if ('$bytes' in v) return Uint8Array.from(v.$bytes)
   if ('$typed' in v) return globalThis[v.$typed.kind].from(v.$typed.values.map(dec))
   return Buffer.from(v.$buffer)
@@ -4343,8 +4846,58 @@ import { pathToFileURL } from 'node:url'
 
 const [modulesPath, nativePath, casesPath, outPath, minMs] = process.argv.slice(2)
 const { functions: modules, classes: classModules, asyncFunctions } = JSON.parse(readFileSync(modulesPath, 'utf8'))
-const loaded = await import(pathToFileURL(nativePath).href)
+const baseline = nativePath === '-'
+const loaded = baseline ? {} : await import(pathToFileURL(nativePath).href)
 const native = { ...(loaded.default && typeof loaded.default === 'object' ? loaded.default : {}), ...loaded }
+const counting = process.env.RUST_ANYTHING_BENCH_COUNTS === '1'
+const RealDate = globalThis.Date
+const countCalls = async (fn, argsList, isAsync) => {
+  const counts = {}
+  const bump = kind => { counts[kind] = (counts[kind] ?? 0) + 1 }
+  const undo = []
+  const patch = (owner, key, kind) => {
+    const real = owner[key]
+    if (typeof real !== 'function') return
+    owner[key] = function (...args) { bump(kind); return real.apply(this, args) }
+    undo.push(() => { owner[key] = real })
+  }
+  const construct = (owner, key, kind) => {
+    const real = owner[key]
+    if (typeof real !== 'function') return
+    owner[key] = new Proxy(real, {
+      construct(target, args, newTarget) { bump(kind); return Reflect.construct(target, args, newTarget) },
+      apply(target, self, args) { bump(kind); return Reflect.apply(target, self, args) },
+    })
+    undo.push(() => { owner[key] = real })
+  }
+  patch(RegExp.prototype, 'exec', 'regex')
+  construct(globalThis, 'Date', 'Date')
+  patch(RealDate, 'parse', 'Date')
+  patch(JSON, 'parse', 'JSON')
+  patch(JSON, 'stringify', 'JSON')
+  for (const key of Object.getOwnPropertyNames(Intl)) {
+    if (key[0] >= 'A' && key[0] <= 'Z') construct(Intl, key, 'Intl')
+  }
+  patch(String.prototype, 'localeCompare', 'locale')
+  patch(String.prototype, 'toLocaleUpperCase', 'locale')
+  patch(String.prototype, 'toLocaleLowerCase', 'locale')
+  patch(String.prototype, 'normalize', 'locale')
+  patch(Number.prototype, 'toLocaleString', 'locale')
+  patch(RealDate.prototype, 'toLocaleString', 'locale')
+  patch(RealDate.prototype, 'toLocaleDateString', 'locale')
+  patch(RealDate.prototype, 'toLocaleTimeString', 'locale')
+  patch(Array.prototype, 'toLocaleString', 'locale')
+  try {
+    for (const args of argsList) {
+      try { isAsync ? await fn(...args) : fn(...args) } catch {}
+    }
+  } finally {
+    for (const restore of undo.reverse()) restore()
+  }
+  const perCall = {}
+  for (const [kind, n] of Object.entries(counts)) perCall[kind] = n / argsList.length
+  return perCall
+}
 const cases = readFileSync(casesPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
 const byFn = new Map()
 const scenarios = new Map()
@@ -4385,11 +4938,17 @@ const rows = []
 for (const [name, argsList] of byFn) {
   const original = (await import(pathToFileURL(modules[name]).href))[name]
   const rust = native[name]
-  if (typeof original !== 'function' || typeof rust !== 'function') continue
-  const timer = asyncFunctions.includes(name) ? timeAsync : time
+  if (typeof original !== 'function' || (!baseline && typeof rust !== 'function')) continue
+  const isAsync = asyncFunctions.includes(name)
+  const timer = isAsync ? timeAsync : time
   const originalNs = await timer(original, argsList)
+  const calls = counting ? { original_calls: await countCalls(original, argsList, isAsync) } : {}
+  if (baseline) {
+    rows.push({ fn: name, cases: argsList.length, original_ns: originalNs, ...calls })
+    continue
+  }
   const rustNs = await timer(rust, argsList)
-  rows.push({ fn: name, cases: argsList.length, original_ns: originalNs, rust_ns: rustNs, speedup: originalNs / rustNs })
+  rows.push({ fn: name, cases: argsList.length, original_ns: originalNs, rust_ns: rustNs, speedup: originalNs / rustNs, ...calls })
 }
 // Classes: time whole scenarios (construct, then every call).
 const play = (Class, list) => () => {
@@ -4405,7 +4964,7 @@ const play = (Class, list) => () => {
 for (const [name, list] of scenarios) {
   const original = (await import(pathToFileURL(classModules[name]).href))[name]
   const rust = native[name]
-  if (typeof original !== 'function' || typeof rust !== 'function') continue
+  if (typeof original !== 'function' || (!baseline && typeof rust !== 'function')) continue
   const timeAll = (fn) => {
     fn()
     let passes = 0
@@ -4414,6 +4973,10 @@ for (const [name, list] of scenarios) {
     return (performance.now() - start) * 1e6 / (passes * list.length)
   }
   const originalNs = timeAll(play(original, list))
+  if (baseline) {
+    rows.push({ fn: `class ${name}`, cases: list.length, original_ns: originalNs })
+    continue
+  }
   const rustNs = timeAll(play(rust, list))
   rows.push({ fn: `class ${name}`, cases: list.length, original_ns: originalNs, rust_ns: rustNs, speedup: originalNs / rustNs })
 }
@@ -5296,6 +5859,45 @@ assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
     }
 
     #[test]
+    fn a_broken_recording_line_is_named_by_file_line_and_function() {
+        let file = Path::new("rust/unit/cases.jsonl");
+        let broken =
+            r#"{"fn":"transform","args":["x"],"error":"Invalid regular expression: /\ud83d(/"}"#;
+        let e = parse_recorded(file, 12, broken).unwrap_err().to_string();
+        assert!(e.starts_with("rust/unit/cases.jsonl:12:"), "{e}");
+        assert!(e.contains("(a case of function `transform`)"), "{e}");
+        assert!(
+            e.contains("$utf16"),
+            "a lone surrogate says how to write it: {e}"
+        );
+        assert!(!e.contains("at line 1"), "{e}");
+        let class = parse_recorded(file, 3, r#"{"class":"Ca\"che","ctor":[1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(class.contains("(a case of class `Ca\"che`)"), "{class}");
+        let nameless = parse_recorded(file, 1, "{oops").unwrap_err().to_string();
+        assert!(
+            nameless.contains("a case whose function could not be read"),
+            "{nameless}"
+        );
+        assert!(parse_recorded(file, 1, r#"{"fn":"f","args":[]}"#).is_ok());
+
+        let dir = crate::app::temp_dir("broken-recording").unwrap();
+        let cases = dir.join(CASES);
+        std::fs::write(
+            &cases,
+            "{\"fn\":\"f\",\"args\":[],\"ok\":1}\n\n{\"fn\":\"g\",\"args\":[1,\n",
+        )
+        .unwrap();
+        let checked = check_recorded(&cases).unwrap_err().to_string();
+        let missing = check_recorded(&dir.join("nothing.jsonl"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(checked.contains("cases.jsonl:3:"), "{checked}");
+        assert!(checked.contains("function `g`"), "{checked}");
+        assert!(missing.is_ok());
+    }
+
+    #[test]
     fn generates_deterministic_distinct_inputs() {
         let a = generate(&f(&[("q", "string"), ("t", "string")]), 50, &[]);
         let b = generate(&f(&[("q", "string"), ("t", "string")]), 50, &[]);
@@ -5815,8 +6417,62 @@ mod verdict_tests {
             original_ns: speedup,
             rust_ns: 1.0,
             speedup,
-            failing: false,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_port_slower_on_its_own_is_not_blamed_on_the_crossing() {
+        let cd = std::path::Path::new("rust/unit-rs");
+        let timed = |name: &str, original: f64, port: f64| BenchRow {
+            original_ns: original,
+            rust_ns: port + 300.0,
+            speedup: original / (port + 300.0),
+            port_ns: Some(port),
+            crossing_ns: Some(300.0),
+            ..row(name, original / (port + 300.0))
+        };
+        let slow = verdict(
+            &[timed("transform", 2100.0, 4400.0)],
+            crate::lang::Lang::Ts,
+            cd,
+        );
+        assert!(!slow.advice.contains("calling across"), "{}", slow.advice);
+        assert!(
+            slow.advice
+                .contains("transform is slower in Rust even without the crossing"),
+            "{}",
+            slow.advice
+        );
+        let crossing = verdict(&[timed("double", 50.0, 10.0)], crate::lang::Lang::Ts, cd);
+        assert!(
+            crossing
+                .advice
+                .starts_with("Do not ship this unit for speed: calling across costs more"),
+            "{}",
+            crossing.advice
+        );
+        let mixed = verdict(
+            &[
+                timed("transform", 2100.0, 4400.0),
+                timed("double", 50.0, 10.0),
+                row("parse", 100.0),
+            ],
+            crate::lang::Lang::Ts,
+            cd,
+        );
+        assert!(
+            mixed.advice.ends_with("or move their callers to Rust too: transform, double. transform is slower even without the crossing: speed up the port there, since moving callers would not help."),
+            "{}",
+            mixed.advice
+        );
+        let untold = verdict(&[row("double", 0.5)], crate::lang::Lang::Ts, cd);
+        assert!(
+            untold.advice.contains("calling across may cost more")
+                && untold.advice.contains("The port alone was not timed"),
+            "{}",
+            untold.advice
+        );
     }
 
     #[test]
@@ -6043,4 +6699,61 @@ pub(crate) fn parse_deep(text: &str) -> serde_json::Result<Value> {
     let value = Value::deserialize(&mut de)?;
     de.end()?;
     Ok(value)
+}
+
+pub(crate) fn parse_recorded(file: &Path, number: usize, line: &str) -> Result<Value> {
+    parse_deep(line).map_err(|e| recorded_parse_error(file, number, line, &e))
+}
+
+pub(crate) fn check_recorded(file: &Path) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Ok(());
+    };
+    for (i, line) in text.lines().enumerate() {
+        if !line.trim().is_empty() {
+            parse_recorded(file, i + 1, line)?;
+        }
+    }
+    Ok(())
+}
+
+fn recorded_parse_error(
+    file: &Path,
+    number: usize,
+    line: &str,
+    e: &serde_json::Error,
+) -> anyhow::Error {
+    let text = e.to_string();
+    let what = text
+        .rsplit_once(" at line ")
+        .map_or(text.as_str(), |(what, _)| what);
+    let owner = recorded_owner(line).map_or_else(
+        || "a case whose function could not be read".to_string(),
+        |(key, name)| {
+            let kind = if key == "class" { "class" } else { "function" };
+            format!("a case of {kind} `{name}`")
+        },
+    );
+    let surrogate = if what.contains("surrogate") || what.contains("hex escape") {
+        "; a string with a lone surrogate is written {\"$utf16\": [code units]}"
+    } else {
+        ""
+    };
+    anyhow::anyhow!(
+        "{}:{number}:{} ({owner}) is not valid JSON: {what}{surrogate}. Record again rather than \
+         editing the recording",
+        file.display(),
+        e.column()
+    )
+}
+
+fn recorded_owner(line: &str) -> Option<(&'static str, String)> {
+    static OWNER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let owner = OWNER
+        .get_or_init(|| regex::Regex::new(r#""(fn|class)"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap());
+    let found = owner.captures(line)?;
+    let key = if &found[1] == "class" { "class" } else { "fn" };
+    let name = serde_json::from_str::<String>(&format!("\"{}\"", &found[2]))
+        .unwrap_or_else(|_| found[2].to_string());
+    Some((key, name))
 }

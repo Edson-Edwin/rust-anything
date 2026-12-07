@@ -662,7 +662,7 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
 
 /// Runs `fuzz --generator`'s command for one round and reads its output as `record --inputs`
 /// reads a file. Its output goes to a file, not a pipe: a pipe keeps only the last MiB.
-fn from_generator(
+pub(crate) fn from_generator(
     command: &str,
     record_opts: &RecordOptions,
     manifest: &Manifest,
@@ -888,6 +888,7 @@ fn conforms(v: &Value, shape: &Shape, types: &[LocalType], depth: usize) -> bool
         Shape::LitNum(n) => v.as_f64() == Some(*n),
         Shape::LitBool(b) => v.as_bool() == Some(*b),
         Shape::Date => marker(v) == Some("date"),
+        Shape::RegExp => marker(v) == Some("regexp"),
         Shape::Array(item) => v
             .as_array()
             .is_some_and(|a| a.iter().all(|x| conforms(x, item, types, next))),
@@ -1024,6 +1025,7 @@ fn plain(ty: &RType) -> bool {
 fn perturb_args(
     args: &[Value],
     params: &[crate::ts::exports::Param],
+    fixed: &[&str],
     pick: &mut Pick,
 ) -> Option<Vec<Value>> {
     let start = pick.below(args.len());
@@ -1031,9 +1033,9 @@ fn perturb_args(
         let i = (start + k) % args.len();
         // A type with a string literal in it (`"fast" | "safe"`, a template literal) is a
         // smaller set than `string`: changing a character would leave it.
-        let p = params
-            .get(i)
-            .filter(|p| !p.rest && !p.ts_type.contains(['\'', '"', '`']))?;
+        let p = params.get(i).filter(|p| {
+            !p.rest && !p.ts_type.contains(['\'', '"', '`']) && !fixed.contains(&p.name.as_str())
+        })?;
         let changed = perturb_value(&args[i], &crate::bridge::param_type(p), pick)?;
         let mut out = args.to_vec();
         out[i] = changed;
@@ -1070,6 +1072,12 @@ fn perturbed_cases(
             continue;
         }
         let module = manifest.root.join(&f.file).to_string_lossy().into_owned();
+        let fixed: Vec<&str> = f
+            .params
+            .iter()
+            .filter(|p| manifest.domain.values(&f.name, &p.name).is_some())
+            .map(|p| p.name.as_str())
+            .collect();
         let mut made = 0;
         for _ in 0..per_function.saturating_mul(8) {
             if made == per_function {
@@ -1080,7 +1088,7 @@ fn perturbed_cases(
                 continue;
             };
             let mut kwargs = non_empty_kwargs(base).cloned();
-            let perturbed = perturb_args(args, &f.params, &mut pick).or_else(|| {
+            let perturbed = perturb_args(args, &f.params, &fixed, &mut pick).or_else(|| {
                 let kwargs = kwargs.as_mut()?.as_object_mut()?;
                 let params: Vec<_> = f
                     .params
@@ -1089,7 +1097,7 @@ fn perturbed_cases(
                     .cloned()
                     .collect();
                 let values: Vec<_> = params.iter().map(|p| kwargs[&p.name].clone()).collect();
-                let changed = perturb_args(&values, &params, &mut pick)?;
+                let changed = perturb_args(&values, &params, &fixed, &mut pick)?;
                 for (p, value) in params.iter().zip(changed) {
                     kwargs.insert(p.name.clone(), value);
                 }
@@ -1744,10 +1752,13 @@ mod tests {
         for literal in ["'fast' | 'safe'", "\"a\" | \"b\"", "`id-${number}`"] {
             let params = [param(literal)];
             for _ in 0..20 {
-                assert_eq!(perturb_args(&[json!("fast")], &params, &mut pick), None);
+                assert_eq!(
+                    perturb_args(&[json!("fast")], &params, &[], &mut pick),
+                    None
+                );
             }
         }
-        assert!(perturb_args(&[json!("fast")], &[param("string")], &mut pick).is_some());
+        assert!(perturb_args(&[json!("fast")], &[param("string")], &[], &mut pick).is_some());
     }
 
     #[test]
@@ -1757,7 +1768,7 @@ mod tests {
         let mut pick = Pick(3);
         let mut touched = HashSet::new();
         for _ in 0..100 {
-            let out = perturb_args(&args, &params, &mut pick).unwrap();
+            let out = perturb_args(&args, &params, &[], &mut pick).unwrap();
             assert_eq!(out.len(), 3);
             let differing: Vec<usize> = (0..3).filter(|&i| out[i] != args[i]).collect();
             assert_eq!(differing.len(), 1, "{out:?}");
@@ -1770,7 +1781,7 @@ mod tests {
         );
         // Only an argument that cannot change: no perturbation.
         assert_eq!(
-            perturb_args(&[json!({ "k": 1 })], &[param("Opts")], &mut pick),
+            perturb_args(&[json!({ "k": 1 })], &[param("Opts")], &[], &mut pick),
             None
         );
     }
@@ -1782,7 +1793,7 @@ mod tests {
         let run = |seed| {
             let mut pick = Pick(seed);
             (0..10)
-                .map(|_| perturb_args(&args, &params, &mut pick))
+                .map(|_| perturb_args(&args, &params, &[], &mut pick))
                 .collect::<Vec<_>>()
         };
         assert_eq!(run(9), run(9));

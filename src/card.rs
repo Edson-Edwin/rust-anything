@@ -687,7 +687,7 @@ mod tests {
                 original_ns: 9_120_000.0,
                 rust_ns: 290_000.0,
                 speedup: 31.4,
-                failing: false,
+                ..Default::default()
             }],
             fallback_cases: 0,
             enabled: Some(true),

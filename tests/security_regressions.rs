@@ -77,6 +77,7 @@ fn powershell_wrapper_avoids_args_variable_collision_and_sanitizes_unit() {
         messages: false,
         allocator: Default::default(),
         end_state: None,
+        domain: Default::default(),
     };
     let ps = rust_anything::codegen_powershell::wrapper(&m);
     assert!(!ps.contains("\nWrite-Host bad"), "{ps}");
@@ -273,6 +274,7 @@ fn generated_go_java_python_templates_include_safety_guards() {
         messages: false,
         allocator: Default::default(),
         end_state: None,
+        domain: Default::default(),
     };
     let c_lib = rust_anything::codegen_c::lib_rs(&m_c, "");
     assert!(

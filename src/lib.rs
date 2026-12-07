@@ -14,9 +14,11 @@ pub mod app;
 pub mod app_shadow;
 pub mod audit;
 pub mod batch_check;
+pub mod bench;
 pub mod bridge;
 pub mod cache;
 pub mod card;
+pub mod cases;
 pub mod codegen;
 pub mod codegen_batch;
 pub mod codegen_batch_native;
@@ -60,6 +62,8 @@ pub mod harness_swift;
 pub mod http;
 #[cfg(test)]
 mod js_number;
+#[cfg(test)]
+mod js_sort;
 mod path_params {
     use std::collections::HashMap;
     include!("path_params.rs");
@@ -72,12 +76,14 @@ pub mod mcp_prompts;
 pub mod mime;
 pub mod mismatch;
 pub(crate) mod nested;
+pub mod node_engines;
 pub mod obligations;
 pub mod package;
 pub mod pin;
 pub mod port_map;
 pub mod process;
 pub mod profile;
+pub mod profile_hotpath;
 pub mod recording;
 pub mod report;
 pub mod risks;

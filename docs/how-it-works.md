@@ -31,14 +31,17 @@ analyze --whole-app ──> app record ──> app front-door ──> per unit: 
 | --- | --- | --- |
 | All in one | `rust-anything go --agent claude -- python3 app.py` | The hot-path loop end to end: profile, pick the outermost portable function (batched where `profile` says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the run makes, hand `src/port.rs` to the agent (`claude`, `codex`, or any command reading a prompt on stdin; without `--agent` it writes `TASK.md` and stops), then build, diff, gate and bench, and `enable` only when all pass and the port is not slower as its callers call it (otherwise it says where the speed is: the batch class to call from the loop, or the caller to port with it). Run it again after porting by hand: finished steps are kept |
 | 0. Profile | `rust-anything profile <repo> -- node bench.mjs` | Runs a real workload under the language's profiler (node, cProfile, `go test` pprof, JFR, a Ruby tracer): hot functions by inclusive time, their callers, and which loops to batch; flags code that is already compiled (numba, Cython, JAX), where Rust gains little, and time spent waiting (child processes, and in Python sleeps, sockets, locks, queues and thread joins), which porting does not shorten; it says how long the run was and warns when it is short, and a function under 5% of the run, or any function of a run under 100 ms, is not advised as "port it" |
-| 1. Plan | `rust-anything analyze <repo>` | Units, port order, risks with `file:line`, bridge per unit, dependency-to-crate fit, best first ports; `--whole-app` adds entry points and shape, every dependency (imported or declared) with its crate, pieces (units that import each other move together) and numbered decisions with a recommended answer |
+| 1. Plan | `rust-anything analyze <repo>` | Units, port order, risks with `file:line`, bridge per unit, dependency-to-crate fit, best first ports with why each was picked, the public API; the published code by default, `--package`, `--include`, `--exclude` to choose; `--whole-app` adds entry points and shape, every dependency (imported or declared) with its crate, pieces (units that import each other move together) and numbered decisions with a recommended answer |
 | 2. Bridge | `rust-anything bridge <repo> <unit>` | Crate with the bindings (`lib.rs`, plus the wrapper the source language loads) and stubs to port (`port.rs`); `--batch fn:param` adds a class that keeps many `param` values in Rust; `--as-json T` bridges a type parameter the app only fills with data as JSON values |
-| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS with napi, Python) sets `TZ=UTC` for the original and the port and fixes the clock and random numbers during record and diff (`Date.now()`, `new Date()`, `Math.random` in JS; `time.time()`, `time.time_ns()`, `datetime.now()`/`today()`, `datetime.utcnow()`, `date.today()` and `random` in Python), and `src/port/pinned.rs` gives the port the same ones (`pinned::now_ms()`, `pinned::now_secs()`, `pinned::random()` for `random.random()`, and `pinned::randbelow()`/`getrandbits()` for `randint`, `randrange`, `choice` and `shuffle`). For TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also keeps what each call did besides returning: the arguments after it (`args_after`, only when they changed) and what it wrote to standard output (`stdout`), marked `"post": true` ([What a call is compared on](#what-a-call-is-compared-on)); a TS/JS or Python class is explored: every method is called in every state the class reaches, and each transition is recorded followed by the calls that tell the state it reaches from every other state (`--explore-states`, `--explore-depth`; [Every state of a class](#every-state-of-a-class)) |
+| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS with napi, Python) sets `TZ=UTC` for the original and the port and fixes the clock and random numbers during record and diff (`Date.now()`, `new Date()`, `Math.random` in JS; `time.time()`, `time.time_ns()`, `datetime.now()`/`today()`, `datetime.utcnow()`, `date.today()` and `random` in Python), and `src/port/pinned.rs` gives the port the same ones (`pinned::now_ms()`, `pinned::now_secs()`, `pinned::random()` for `random.random()`, and `pinned::randbelow()`/`getrandbits()` for `randint`, `randrange`, `choice` and `shuffle`). For TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also keeps what each call did besides returning: the arguments after it (`args_after`, only when they changed) and what it wrote to standard output (`stdout`), marked `"post": true` ([What a call is compared on](#what-a-call-is-compared-on)); a TS/JS or Python class is explored: every method is called in every state the class reaches, and each transition is recorded followed by the calls that tell the state it reaches from every other state (`--explore-states`, `--explore-depth`; [Every state of a class](#every-state-of-a-class)). It prints, per function, its cases, how many threw and its three most frequent errors, and warns about a function that threw on more than a third of its cases. `recorded-from.json` keeps the command line and the folder it ran from (`invocation`), the runtime (for TS/JS also V8, ICU, Unicode, tz and CLDR versions and the `Intl` locale), the time zone and the locale variables; `record --again <crate>` runs that command again |
+| 3. Cases | `rust-anything cases <crate>` | What the recording holds: per function, its cases, how many threw and the errors thrown most; `--stats` adds the kinds of each argument and of the items of array arguments, the kinds of the results, the error classes and where each codec marker (`$utf16`, `$num`, ...) appears |
 | 3. Explore | `rust-anything explore <crate>` | Lists every state a TS/JS or Python class of the unit reaches, each by its shortest call sequence with its fields, the transitions and new states each method has, the states where every call throws and the pairs of states no call tells apart; `--dot` writes the state graph for Graphviz to a new file, `--json` all of it. Changes nothing: `record` records the same exploration |
 | 3. Build | `rust-anything build <crate>` | Builds the Rust side: `.node`, wasm package, Python extension or shared library |
 | 3. Diff | `rust-anything diff <crate>` | Replays the recorded cases against Rust, called the way the original's callers call it; lists mismatches, each with where it first differs (`return`, `throw` or `call N`, the JSON path such as `$.items[2].name`, the kind of difference, and for text the character with a little context), and the distinct differences with how many cases each covers under a short stable id, so 40 failing cases from one bug read as one line; a thrown error matches on its class, and on its message too for a unit recorded with `record --messages`; for TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also compares the arguments after the call and what it printed (the difference is located at `arguments after the call` or `stdout`); `--redact` prints all of it as shapes only (types, lengths and unsalted FNV-64 hashes, no values or arguments). That is not anonymisation: a hash of a short or guessable value (a small list, an id, a password) can be found by trying candidates, so read it before pasting it anywhere public |
 | 3. Fuzz | `rust-anything fuzz <crate>` | Fresh inputs from a new seed (`--seed`, `--cases`, `--time`) through the original and Rust, including recorded JSON and base64 JSON string arguments with random inner values; reports what the recording missed, and `--keep` adds those cases to it; each class's states are explored again with values drawn from the round's seed (`--explore-states`, `--explore-depth`); `--generator <command>` takes each round's inputs from your own program instead ([Fuzz with your own inputs](#fuzz-with-your-own-inputs)) |
 | 3. Bench | `rust-anything bench <crate>` | Times the recorded cases on the original and on Rust, bridge included |
+| 3. Profile the port | `rust-anything profile --hotpath <crate>` | Replays the recorded cases through the port in Rust, without the bridge, with [hotpath](https://hotpath.rs) measuring every function of `port.rs` and `port/`: calls, average, p95 and inclusive total time, and the bytes each function allocates itself. It builds an instrumented copy in `target/hotpath` and leaves the crate as it is. Async functions, and functions whose parameter types cannot be built from the recorded JSON (no serde `Deserialize`), are listed as not replayed; cases whose arguments do not decode, name no replayed function, or panic are counted apart |
+| 3. Bench | `rust-anything bench <crate>` | Times the recorded cases on the original and on Rust, bridge included; notes a recording made under another runtime |
 | 4. Shadow | `rust-anything shadow <crate>` | Drop-in that runs both, returns the original's result, reports mismatches; `RUST_ANYTHING_MODE=old\|shadow\|new` in TS, Python, Go and Ruby, `-Drust-anything.mode=old\|shadow\|new` in Java and Kotlin, and no switch at all in C, whose shadow always returns the original's result. Not for PHP, C#, PowerShell and Swift: `shadow` refuses them and says what to do instead |
 | 5. Gate | `rust-anything gate <crate>` | fmt, clippy `-D warnings`, tests, `unsafe` audit, nothing unported, a recorded failing case for every error path of the original, no `unwrap`/`expect`/`panic!` where the original returns an error (unless marked `// INFALLIBLE: <why>`), build, API, behavior (no `known-diffs.jsonl` entry that no longer differs), held-out inputs (fresh ones from a new seed and recorded arguments with one change each, `--held-out-cases N`, `0` turns it off; see [What gate refuses to count](#what-gate-refuses-to-count)), a recording that is neither stale (the original or a file it imports changed since `record`) nor altered (a recorded case edited or removed; cases `fuzz --keep` appended are fine), nor missing its `recorded-from.json` (that fails closed), nor smaller than at the last passing gate, nor short of inputs `record` could not record, `accepted diffs` (known differences added since the last pass, or more than a tenth of the cases), `runtime` (the port runs, loads or links something outside itself), `spawns` (the port's own Rust starts another program), size (no more than 3x the original's lines plus 50, or the `max` a [size decision](#a-larger-port-by-decision) allows the unit), and the [cheat guard](#what-gate-refuses-to-count). It also reports coverage (how many of the original's lines the recorded cases ran, for TS/JS and Python), and only warns, without failing, about a missing or out-of-date `Cargo.lock` and about advisories from `cargo deny` or `cargo audit` when one is installed. It notes, without failing, a recording made under another runtime or in another time zone than the run's (`TZ`, or the machine's zone where `TZ` is unset), and a TS/JS unit that reads local time, whose recorded cases all ran in one zone |
 | Selftest | `rust-anything selftest` | Checks the checking: plants wrong ports and tampers with a recording of a tiny built-in original in a scratch folder, and requires `diff` or `gate` to refuse each one and to pass a correct port; prints each planted bug and whether it was caught ([Does the checking work?](#does-the-checking-work)) |
@@ -319,7 +322,7 @@ and keeps `owners.json` and `owners.lock`, so a build running at the time keeps 
 
 - Exports that cannot cross a bridge stay in the source language, with the reason, and the shadow
   module re-exports the original. For TS:
-  functions that take or return functions, generators and iterators, RegExp, `instanceof` checks,
+  functions that take or return functions, generators and iterators, `instanceof` checks,
   generics (`--as-json T` bridges one the app only fills with data), and values whose types (followed through imports, re-exports and `extends`) hold
   functions. `--keep "name: reason"` keeps more, e.g. code that depends on `Intl` data.
 - TS types map to Rust types, with type aliases resolved through imports and parameter types
@@ -341,8 +344,28 @@ installed, and TS that needs transforming (enums, parameter properties) is retri
 
 - Packages (`package.json`) and source files; skips `node_modules`, build output, fixtures,
   playgrounds, tool configs. Vue/Svelte/Astro `<script>` blocks are parsed for imports.
-- **Units**: a folder of source files, or a file at a package's source root.
-- **Waves**: a unit's imports come in earlier waves; import cycles are ported together.
+- **Scope**: the plan covers the published code. In a TS/JS repository with a package not marked
+  `"private": true`, private packages are left out, and so are files of a published package that
+  its entry files do not import (entries come from `package.json` `exports`, `main`, `module`,
+  `types`, `bin`, tsconfig `paths` naming the package, or `index`; a package that imports by a
+  computed name is planned whole). Tool configs (`jest.preset.js`, `webpack.common.js`) and, in
+  every language, `demo`, `docs`, `example` and `sample` folders at the top of a package are left
+  out too. The plan says what it left out and why (`scope` in `--json`). `--package <name>`
+  plans the named packages and `--include <glob>` the files a gitignore-style pattern matches,
+  instead of that default (`--include '**'` plans everything); `--exclude <glob>` leaves files out
+  on top of either. If the default would leave out every file, everything is planned.
+  `--whole-app` plans everything unless `--package` or `--include` says otherwise.
+- **Units**: a folder of source files, or a file at a package's source root. Units whose code
+  imports each other (not only types) are one unit, named after the first id; `merged` lists the
+  others, and `bridge` takes any of them.
+- **Waves**: a unit's imports come in earlier waves. A cycle left after merging goes through
+  type-only imports, and its note says either unit can be ported first.
+- **Public API** (`seam` in `--json`, TS/JS): the functions and classes each planned package
+  exports from its entry files, following `export *`, `export { a } from` and imported names
+  exported again, each with whether it can cross the bridge as declared and why not. A unit's
+  `seam` counts the ones it defines that can.
+- **Node version**: `engines.node` in `package.json`, `.nvmrc`, `.node-version`, `mise.toml` and
+  `.tool-versions` are compared with the `node` on `PATH`, and a mismatch is a warning.
 - **Bridge**: napi-rs when the unit or anything it imports needs Node; wasm-bindgen for portable
   code; keep in JS for UI and editor code.
 - **Readiness** (how safe) starts at 100 and subtracts, then clamps to 0–100:
@@ -369,10 +392,17 @@ installed, and TS that needs transforming (enums, parameter properties) is retri
   | Size | `lines / 4` below 80, 20 from 80 up to (not including) 600, 10 at 600 and above |
 
 - **Start here** takes `ready` units with at least 20 lines and at least one bridgeable export,
-  ordered by priority, then readiness (both highest first), wave (earliest first), density (highest
+  ordered first by whether the unit defines public API that can cross the bridge, then by
+  priority, then readiness (both highest first), wave (earliest first), density (highest
   first) and id, and keeps the first ten. When fewer than three qualify it picks again from `ready`
   and `caution` units. When that is still empty (no unit of 20 lines has a bridgeable export) it
   drops the size floor. So one unit crossing 20 lines can change the list.
+- **Why these picks** (`next` in `--json`): for each start-here unit, why it was picked and what
+  the scores could not settle (a tie or a gap of 2 priority points or less with the next pick,
+  imports it could not follow, dependencies with no known crate, exports that stay in the
+  original, parse errors), with the `file:line` to read; then public API that cannot cross the
+  bridge, and packages planned whole or files left out because no entry imports them. The
+  output is the same for the same files, whatever order the file system lists them in.
 
 Every risk below appears in plans as `title xN` with the lines that raised it; this table says how
 bad it usually is and gives one example. The severities are the ones `analyze` scores with.
@@ -426,7 +456,8 @@ original for each answer, delete the tests that fail, or edit `cases.jsonl` unti
 checks for each of these.
 
 - **`literals`**: string literals of 8 or more characters and numbers with 5 or more significant
-  digits in the port's own files (not the bindings, not its `#[cfg(test)]` code) that equal a
+  digits in the port's own files and its path dependencies' (not the bindings, not its
+  `#[cfg(test)]` code) that equal a
   recorded argument or result, while the original's source never spells them out. One or two are
   named and pass; three or more fail, and so does any mention of `cases.jsonl`,
   `known-diffs.jsonl` or `recorded-from.json`. Powers of two and ten and the float limits are
@@ -443,8 +474,8 @@ checks for each of these.
   original's source starts processes too (`child_process`, `subprocess`, `os/exec`,
   `ProcessBuilder`, ...), so it cannot excuse a port of a pure function. `runtime` refuses
   `Command::new` and `std::process::Command` whether marked or not, so the mark only matters for
-  what `spawns` alone looks for. The check reads the port's Rust; a crate the port depends on can
-  still start one, so read its `Cargo.toml`.
+  what `spawns` alone looks for. The check reads the port's Rust and its path dependencies'; a
+  crate from a registry or git can still start one, so read its `Cargo.toml`.
 - **`tests`**: the crate's `#[test]` functions, assertions and `#[ignore]`s (in `src/` and
   `tests/`) are saved to `.rust-anything/tests.json` each time `gate` passes. Fewer tests or
   assertions, or more ignored, fail the next run; when the change is intended, delete that file.
@@ -457,11 +488,19 @@ checks for each of these.
 - **`runtime`**: the port may not start a process (`Command::new`), load a library or embed the
   original at run time, include files from outside the crate or the recording files, or use a
   `build.rs`: it would answer the recorded cases by running the original. The scan reads every
-  `.rs` file of the crate, hidden folders and `lib.rs` included, and the `src/` of each path
-  dependency. A path dependency's `include_str!` and `#[path]` are found from the file that names
-  them, as rustc does, and may reach anywhere in that dependency's own crate, unless that crate
-  holds the bridged crate or the original unit; it may never include the recording or a file in
-  the original's language.
+  `.rs` file of the crate, hidden folders and `lib.rs` included, and each path dependency, with
+  the path dependencies of those, as part of the port (`[dependencies]`; a dev-dependency is not
+  linked into the port that runs): every `.rs` file of it but `tests/`,
+  `benches/` and `examples/`, its `Cargo.toml` and `build.rs` by the same rules. The detail lists
+  each one with the files it read; more than 20 fail, since the rest would not be read. A path
+  dependency's `include_str!` and `#[path]` are found from the file that names them, as rustc
+  does, and may reach anywhere in that dependency's own crate, unless that crate holds the bridged
+  crate or the original unit; it may never include the recording or a file in the original's
+  language. A path dependency that is itself a rust-anything crate whose last `gate` passed on the
+  code it has now (its `.rust-anything/last-gate.json`) is named as gated, with when its gate
+  passed and on how many cases; it is still read like the port, so a table of this port's results
+  fails there too, but `size` leaves it out. Edit it and it is counted again until its own gate
+  passes.
 - **`accepted diffs`**: `known-diffs.jsonl` entries added since the last passing gate, or
   covering more than a tenth of the recorded cases, fail until you read them and pass
   `--accept-known-diffs <N>`.
@@ -532,7 +571,12 @@ error is compared as its `Type: message` text.
 ### A larger port by decision
 
 `gate`'s `size` check fails a port longer than 3x the original's lines plus 50: past that, a port
-usually re-implements what a crate provides. Some originals lean on a library no crate
+usually re-implements what a crate provides. Its line says what it counted on each side: the lines
+and files of Rust (the port's `src/` without the bindings, and its path dependencies but gated
+rust-anything crates, named), and the lines and files of the original. For a TS/JS unit those are
+the files the recorded cases ran, which `record` takes from V8 coverage and saves as `ran` in
+`recorded-from.json`; for a recording without them, and for the other languages, they are the unit
+and what the import walk finds it imports. Some originals lean on a library no crate
 reproduces: a Python unit that calls `BeautifulSoup(html, "html.parser")` has to rebuild
 `html.parser` and bs4's tree builder to give the same tree on malformed HTML, and TASK.md allows
 no new dependency. For such a unit a person can allow more, with a reason a reviewer reads. Write
@@ -711,12 +755,20 @@ know. Change the design after the port matches, not during it.
 
 The original keeps changing after a port starts. `record` saves a fingerprint of the unit's
 files; when they change, `diff` reports a stale recording (and exits non-zero) and `gate` fails,
-so an upstream change cannot pass silently.
+so an upstream change cannot pass silently. The files are the unit and what the import walk finds
+it imports and, for TS/JS, every file of the repository V8 coverage shows the recorded cases ran
+(`ran` in `recorded-from.json`), so a file loaded in a way the walk does not follow (a
+`package.json` subpath import, a computed `import()`) is covered too; `record` warns and names
+such files.
 
 `rust-anything map` shows the whole port at once: every unit of the original, the crate that
 ports it, the functions in Rust and kept in the original, the cases and the last `diff`, the
 whole app's glue (Rust only, or still handing cases to the original), the units not ported yet,
-and every port whose original changed since it was recorded. `map --write` saves it as
+and every port whose original changed since it was recorded. It opens with a progress table
+(ported, recorded, matching, gate passed, switched on) and the next step to take, gives each port
+one status word in its table, and ends with a section per port: its source and crate files as
+links, the recording's size, the last diff and gate, and the speedup of the last `report`.
+`map --write` saves it as
 `rust/PORT_MAP.md`; committed, it shows each upstream change as a diff. `map --check` exits 1
 while any recording is stale, for CI: when an original changed since it was recorded, or when a
 recording cannot be trusted (fingerprint missing, cases edited, removed or dropped).

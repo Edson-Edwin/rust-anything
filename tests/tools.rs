@@ -15,6 +15,8 @@ fn cli_only(tool: &str, option: &str) -> bool {
     matches!(option, "json" | "json_events")
         || (tool == "analyze" && option == "out")
         || (tool == "map" && matches!(option, "write" | "check"))
+        || (tool == "record" && option == "again")
+        || (tool == "profile" && option == "hotpath")
         // The MCP server only reads: writing the registry is the person's decision.
         || (tool == "obligations" && matches!(option, "write" | "check"))
         || (tool == "obligations_check"

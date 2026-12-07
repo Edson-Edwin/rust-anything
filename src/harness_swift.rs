@@ -848,6 +848,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let crate_dir = root.join("rust/geo-rs");
         std::fs::create_dir_all(&crate_dir).unwrap();
@@ -899,6 +900,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         }
     }
 

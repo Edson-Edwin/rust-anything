@@ -32,6 +32,7 @@ fn shape_ty(s: &Shape, types: &[LocalType], depth: usize) -> Ty {
         | Shape::Bytes
         | Shape::Path
         | Shape::Date
+        | Shape::RegExp
         | Shape::Map(..)
         | Shape::Tuple(_) => Ty::Dyn,
         Shape::Array(item) | Shape::Set(item) => Ty::List {
@@ -301,7 +302,7 @@ const wUnits = s => {
   for (let i = 0; i < s.length; i++) { iv.setUint16(at, s.charCodeAt(i), true); at += 2 }
 }
 const wStr = s => { wU8(4); wUnits(s) }
-// A bigint, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path sends
+// A bigint, RegExp, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path sends
 // for it (tag 8), so the rest of the call stays binary.
 const wJson = v => { wU8(8); wUnits(JSON.stringify(enc(v))); return true }
 // A Date goes as its time value (tag 9), and Rust gives the port the marker `enc` makes of it,
@@ -325,7 +326,7 @@ const wDyn = v => {
         return true
       }
       if (v instanceof Date && v.getTime === DATE_TIME && v.toISOString === DATE_ISO) { wU8(9); wF64(v.getTime()); return true }
-      if (v instanceof Date || v instanceof Map || v instanceof Set || v instanceof Uint8Array) return wJson(v)
+      if (v instanceof Date || v instanceof RegExp || v instanceof Map || v instanceof Set || v instanceof Uint8Array) return wJson(v)
       if (Object.getPrototypeOf(v) !== Object.prototype && Object.getPrototypeOf(v) !== null) return false
       {
         const keys = Object.keys(v)
@@ -893,6 +894,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(&crate::codegen::port_rs(&m));
         let lib = napi_rs(&m, &api);
@@ -962,6 +964,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(&crate::codegen::port_rs(&m));
         let js = index_cjs(&m, &api);
@@ -1025,6 +1028,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let api = crate::codegen::parse_port(
             "/// Port of `twice`\npub fn twice(n: f64) -> f64 {\n    n * 2.0\n}\n",

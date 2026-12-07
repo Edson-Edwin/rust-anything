@@ -113,6 +113,9 @@ fn render(out: &mut String, r: &Report, title: &str) -> std::fmt::Result {
     for warning in &r.warnings {
         writeln!(out, "> **Warning:** {warning}\n")?;
     }
+    if let Some(line) = scope_line(r) {
+        writeln!(out, "> {line}\n")?;
+    }
     writeln!(
         out,
         "| Ready | Caution | Blocked | Keep in source language |"
@@ -212,6 +215,8 @@ fn render(out: &mut String, r: &Report, title: &str) -> std::fmt::Result {
             }
         }
     }
+    public_api(out, r)?;
+    next_steps(out, r)?;
 
     if !r.units.is_empty() {
         writeln!(out, "## Order by package\n")?;
@@ -241,7 +246,12 @@ fn render(out: &mut String, r: &Report, title: &str) -> std::fmt::Result {
             writeln!(out, "| ---: | --- | --- | ---: | ---: | --- | --- |")?;
             let mut units: Vec<&UnitReport> =
                 r.units.iter().filter(|u| u.package == p.name).collect();
-            units.sort_by(|a, b| a.wave.cmp(&b.wave).then(b.readiness.cmp(&a.readiness)));
+            units.sort_by(|a, b| {
+                a.wave
+                    .cmp(&b.wave)
+                    .then(b.readiness.cmp(&a.readiness))
+                    .then(a.id.cmp(&b.id))
+            });
             for u in units {
                 writeln!(
                     out,
@@ -313,6 +323,146 @@ fn render(out: &mut String, r: &Report, title: &str) -> std::fmt::Result {
         )?;
     }
     Ok(())
+}
+
+fn listed(items: &[String], max: usize) -> String {
+    let mut text = items
+        .iter()
+        .take(max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > max {
+        let _ = write!(text, " and {} more", items.len() - max);
+    }
+    text
+}
+
+fn scope_line(r: &Report) -> Option<String> {
+    use crate::analyze::Reason;
+    let scope = r.scope.as_ref()?;
+    let planned = match scope.mode {
+        "published" => "the published code (packages not marked private, from their entry files)",
+        "options" => "what `--package` and `--include` chose",
+        _ => "everything",
+    };
+    let mut parts = Vec::new();
+    for (reason, label) in [
+        (Reason::Unpublished, "unpublished packages"),
+        (
+            Reason::NotReached,
+            "files their package's entries do not import",
+        ),
+        (Reason::Demo, "demo, docs and example code"),
+        (Reason::Tooling, "tool configs"),
+        (Reason::OtherPackage, "other packages"),
+        (Reason::NotIncluded, "files `--include` does not match"),
+        (Reason::Excluded, "files `--exclude` matches"),
+    ] {
+        let groups: Vec<String> = scope
+            .left_out
+            .iter()
+            .filter(|l| l.reason == reason)
+            .map(|l| match (l.what.is_empty(), reason) {
+                (_, Reason::Tooling) | (true, _) => format!(
+                    "{} ({})",
+                    count(l.files, "file"),
+                    l.samples
+                        .iter()
+                        .map(|s| format!("`{s}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                (false, _) => format!("`{}` ({})", l.what, count(l.files, "file")),
+            })
+            .collect();
+        if !groups.is_empty() {
+            parts.push(format!("{label}: {}", listed(&groups, 6)));
+        }
+    }
+    if parts.is_empty() && scope.notes.is_empty() {
+        return None;
+    }
+    let mut line = format!("Planned: {planned}.");
+    if !parts.is_empty() {
+        let _ = write!(line, " Left out: {}.", parts.join("; "));
+    }
+    for note in &scope.notes {
+        let _ = write!(line, " {note}");
+    }
+    line.push_str(" `--package`, `--include` and `--exclude` choose what is planned.");
+    Some(line)
+}
+
+fn public_api(out: &mut String, r: &Report) -> std::fmt::Result {
+    if r.seam.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "## Public API\n")?;
+    writeln!(
+        out,
+        "What each package exports from its entry files. Units that define one that can cross the bridge come first under Start here.\n"
+    )?;
+    let mut packages: Vec<&str> = r.seam.iter().map(|i| i.package.as_str()).collect();
+    packages.dedup();
+    for package in packages {
+        let items: Vec<_> = r.seam.iter().filter(|i| i.package == package).collect();
+        let crossing: Vec<String> = items
+            .iter()
+            .filter(|i| i.bridgeable)
+            .map(|i| format!("`{}`", i.name))
+            .collect();
+        let kept: Vec<String> = items
+            .iter()
+            .filter(|i| !i.bridgeable)
+            .map(|i| {
+                format!(
+                    "`{}` ({})",
+                    i.name,
+                    i.reason.as_deref().unwrap_or("its signature")
+                )
+            })
+            .collect();
+        let mut line = format!("- `{package}`: {}", count(items.len(), "public export"));
+        if !crossing.is_empty() {
+            let _ = write!(
+                line,
+                "; {} can cross the bridge as declared: {}",
+                crossing.len(),
+                listed(&crossing, 8)
+            );
+        }
+        if !kept.is_empty() {
+            let _ = write!(line, "; {} cannot: {}", kept.len(), listed(&kept, 3));
+        }
+        writeln!(out, "{line}.")?;
+    }
+    writeln!(out)
+}
+
+fn next_steps(out: &mut String, r: &Report) -> std::fmt::Result {
+    if r.next.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "## Why these picks, and what is left to decide\n")?;
+    for n in &r.next {
+        writeln!(out, "- `{}`: {}", n.about, n.why)?;
+        for u in &n.undecided {
+            writeln!(out, "  - {u}")?;
+        }
+        if !n.look_at.is_empty() {
+            writeln!(
+                out,
+                "  - Look at {}.",
+                n.look_at
+                    .iter()
+                    .map(|l| format!("`{l}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
+    }
+    writeln!(out)
 }
 
 pub(crate) fn count(n: usize, word: &str) -> String {

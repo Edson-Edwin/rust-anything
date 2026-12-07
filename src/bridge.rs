@@ -81,7 +81,7 @@ impl Kind {
     }
 }
 
-/// The global allocator of a crate with batches (`bridge --allocator`).
+/// The global allocator of a crate (`bridge --allocator`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum Allocator {
     /// mimalloc, built from C with `cc`. Wasm crates keep Rust's default allocator.
@@ -186,7 +186,7 @@ pub struct Manifest {
     /// Functions run over many items kept in Rust (`--batch function:param`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batches: Vec<crate::codegen_batch::Batch>,
-    /// The global allocator when the crate has batches (`bridge --allocator`).
+    /// The global allocator of the crate (`bridge --allocator`).
     #[serde(default, skip_serializing_if = "Allocator::is_default")]
     pub allocator: Allocator,
     /// Floats match within this relative tolerance (`record --float-tolerance`).
@@ -201,6 +201,79 @@ pub struct Manifest {
     /// What the bindings are for once the port is done (`bridge --end-state`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_state: Option<EndState>,
+    #[serde(default, skip_serializing_if = "Domain::is_empty")]
+    pub domain: Domain,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Domain {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+    >,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<String>,
+}
+
+impl Domain {
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.generator.is_none()
+    }
+
+    pub fn values(&self, function: &str, param: &str) -> Option<&[serde_json::Value]> {
+        self.params
+            .get(function)?
+            .get(param)
+            .map(Vec::as_slice)
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn describe(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .params
+            .iter()
+            .flat_map(|(f, params)| {
+                params.iter().map(move |(p, values)| {
+                    format!(
+                        "{f}.{p}: {} value{}",
+                        values.len(),
+                        if values.len() == 1 { "" } else { "s" }
+                    )
+                })
+            })
+            .collect();
+        if let Some(command) = &self.generator {
+            parts.push(format!("generator `{command}`"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    pub fn check(&self, m: &Manifest) -> Result<()> {
+        for (function, params) in &self.params {
+            let Some(f) = m.exports.iter().find(|f| &f.name == function) else {
+                bail!(
+                    "the domain in {MANIFEST} names `{function}`, which is not a bridged function \
+                     of this crate"
+                );
+            };
+            for (param, values) in params {
+                if !f.params.iter().any(|p| &p.name == param) {
+                    bail!(
+                        "the domain in {MANIFEST} names `{function}.{param}`, but `{function}` has \
+                         no parameter `{param}`"
+                    );
+                }
+                if values.is_empty() {
+                    bail!(
+                        "the domain in {MANIFEST} gives `{function}.{param}` no values: list the \
+                         values it takes, or remove it"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -474,8 +547,9 @@ pub fn class_reason(class: &ExportedClass, types: &[LocalType], ts: bool) -> Opt
 
 /// Why an export cannot cross a JS/Rust bridge unchanged, if it cannot.
 ///
-/// Functions, iterators, RegExp objects and objects with function members are JS values a
-/// Rust function can neither take nor return; porting them would change the public API.
+/// Functions, iterators and objects with function members are JS values a Rust function can
+/// neither take nor return; porting them would change the public API. A TS/JS `RegExp` crosses
+/// as its source and flags (`crate::js::RegExp`).
 pub fn js_only_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String> {
     signature_reason(f, local_types).or_else(|| unobserved_reason(f))
 }
@@ -570,7 +644,7 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
             }
             let is_typeof_operand = std::mem::take(&mut after_typeof);
             match word.as_str() {
-                "RegExp" => return Some("takes or returns a RegExp".into()),
+                "RegExp" if !ts => return Some("takes or returns a RegExp".into()),
                 "Generator" | "Iterator" | "IterableIterator" | "AsyncGenerator"
                 | "AsyncIterable" => {
                     return Some(format!("uses `{word}`, a lazy iterator"));
@@ -830,6 +904,7 @@ const DATA_TYPES: &[&str] = &[
     "ReadonlyMap",
     "ReadonlySet",
     "Date",
+    "RegExp",
     "Uint8Array",
     "Uint8ClampedArray",
     "Int8Array",
@@ -1141,7 +1216,7 @@ pub struct Options<'a> {
     /// Type parameters the app only fills with data: bridged as JSON values instead of keeping
     /// the export in TS.
     pub as_json: Vec<String>,
-    /// The global allocator for crates with batches.
+    /// The global allocator of the crate.
     pub allocator: Allocator,
 }
 
@@ -1173,6 +1248,7 @@ pub enum RType {
     Unit,
     Vec(Box<RType>),
     Opt(Box<RType>),
+    RegExp,
     /// Anything structured: crosses the bridge as JSON.
     Json,
 }
@@ -1235,6 +1311,7 @@ impl RType {
             "pybytes" => Self::Bytes,
             "pypath" => Self::Path,
             "void" | "undefined" => Self::Unit,
+            "RegExp" => Self::RegExp,
             _ if is_string_literal(ts) => Self::Str,
             _ => Self::Json,
         }
@@ -1255,6 +1332,7 @@ impl RType {
             Self::Unit => "()".into(),
             Self::Vec(t) => format!("Vec<{}>", t.rust()),
             Self::Opt(t) => format!("Option<{}>", t.rust()),
+            Self::RegExp => "crate::js::RegExp".into(),
             Self::Json => "serde_json::Value".into(),
         }
     }
@@ -1844,10 +1922,12 @@ fn format_wrapper(crate_dir: &Path) {
 
 /// `lib.rs` of a JS crate: the bindings, and the binary wire when functions use it.
 fn js_lib_rs(m: &Manifest, api: &codegen::PortApi, modules: &codegen::Modules) -> Result<String> {
+    let once = codegen::compile_once(m, api);
+    let api = &codegen::without_compile_once(m, api);
     let lib = if m.kind == Kind::Pyo3 {
         crate::codegen_py::lib_rs(m, api, modules).map_err(anyhow::Error::msg)?
     } else {
-        codegen::lib_rs(m, api, modules)
+        codegen::lib_rs(m, api, modules) + &codegen::compile_once_rs(api, &once)
     };
     let mut lib = with_allocator(m, lib);
     if m.kind != Kind::Pyo3 && !m.batches.is_empty() {
@@ -1910,11 +1990,73 @@ pub fn add_batches_as(crate_dir: &Path, specs: &[String], flag: &str) -> Result<
     if let Some(written) = manifest.root_written.clone() {
         manifest.root = written;
     }
+    let kept = Manifest::load(crate_dir)?.batches;
     write_atomic(&path, &(serde_json::to_string_pretty(&manifest)? + "\n"))?;
     // A batch the port cannot serve leaves the crate as it was.
-    refresh(crate_dir).inspect_err(|_| {
+    refresh_crate(crate_dir)
+        .inspect_err(|_| {
+            let _ = write_atomic(&path, &before);
+        })
+        .map_err(|e| with_drop_hint(e, crate_dir, &kept, "--no-batch"))
+}
+
+pub fn drop_batches(crate_dir: &Path, specs: &[String]) -> Result<Refreshed> {
+    drop_batches_as(crate_dir, specs, "--no-batch")
+}
+
+pub fn drop_batches_as(crate_dir: &Path, specs: &[String], flag: &str) -> Result<Refreshed> {
+    let path = crate_dir.join(MANIFEST);
+    let before = std::fs::read_to_string(&path).with_context(|| format!("{}", path.display()))?;
+    let mut manifest = Manifest::load(crate_dir)?;
+    for spec in specs {
+        let names = |b: &crate::codegen_batch::Batch| match spec.split_once(':') {
+            Some((function, param)) => b.function == function.trim() && b.param == param.trim(),
+            None => b.function == spec.trim(),
+        };
+        if !manifest.batches.iter().any(names) {
+            let listed: Vec<String> = manifest
+                .batches
+                .iter()
+                .map(|b| format!("{}:{}", b.function, b.param))
+                .collect();
+            bail!(
+                "`{flag}` `{spec}` names no batch of this crate (batches: {})",
+                if listed.is_empty() {
+                    "none".to_string()
+                } else {
+                    listed.join(", ")
+                }
+            );
+        }
+        manifest.batches.retain(|b| !names(b));
+    }
+    if let Some(written) = manifest.root_written.clone() {
+        manifest.root = written;
+    }
+    write_atomic(&path, &(serde_json::to_string_pretty(&manifest)? + "\n"))?;
+    refresh_crate(crate_dir).inspect_err(|_| {
         let _ = write_atomic(&path, &before);
     })
+}
+
+fn with_drop_hint(
+    e: anyhow::Error,
+    crate_dir: &Path,
+    batches: &[crate::codegen_batch::Batch],
+    flag: &str,
+) -> anyhow::Error {
+    let text = format!("{e:#}");
+    match batches
+        .iter()
+        .find(|b| text.contains(&format!("batch `{}:{}`", b.function, b.param)))
+    {
+        Some(b) => anyhow::anyhow!(
+            "{text}. To drop this batch and keep the rest: rust-anything refresh {} {flag} {}",
+            crate::app::cli_path(crate_dir),
+            b.function
+        ),
+        None => e,
+    }
 }
 
 /// Cargo.toml with the dependencies and library types today's bindings need, for crates
@@ -1944,12 +2086,18 @@ fn with_template_deps(cargo: &str, template: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
-/// The global allocator of a crate, if it sets one: crates with batches allocate from all cores
-/// at once (the system allocator serializes them: 1.6x on 4 cores instead of 3.2x). mimalloc
-/// leaves wasm alone, which runs on one thread; rusty_alloc also replaces Rust's wasm allocator.
-/// Only Rust code uses this heap; every buffer that crosses the bridge is copied or freed by Rust.
-fn global_allocator(m: &Manifest) -> Option<Allocator> {
-    if m.batches.is_empty() {
+/// The global allocator of a crate, if it sets one: every crate of a language whose bridge takes
+/// batches, with or without them. mimalloc leaves wasm alone, which runs on one thread; rusty_alloc
+/// also replaces Rust's wasm allocator. Only Rust code uses this heap; every buffer that crosses
+/// the bridge is copied or freed by Rust.
+pub(crate) fn global_allocator(m: &Manifest) -> Option<Allocator> {
+    use crate::lang::Lang;
+    if m.kind == Kind::CAbi
+        || matches!(
+            m.language,
+            Lang::C | Lang::Php | Lang::Csharp | Lang::Powershell | Lang::Swift
+        )
+    {
         return None;
     }
     match m.allocator {
@@ -1963,11 +2111,15 @@ fn with_allocator(m: &Manifest, lib: String) -> String {
     let line = match global_allocator(m) {
         None => return lib,
         Some(Allocator::Mimalloc) => {
-            "/// Batches allocate on all cores at once; mimalloc keeps that from serializing.\n\
+            "/// mimalloc: faster than the system allocator per call, and batches on all cores do not\n\
+             /// serialize on it.\n\
+             #[cfg(feature = \"global-allocator\")]\n\
              #[global_allocator]\nstatic GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;\n"
         }
         Some(Allocator::RustyAlloc) => {
-            "/// Batches allocate on all cores at once; rusty_alloc keeps that from serializing.\n\
+            "/// rusty_alloc: faster than the system allocator per call, and batches on all cores do\n\
+             /// not serialize on it.\n\
+             #[cfg(feature = \"global-allocator\")]\n\
              #[global_allocator]\n\
              static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;\n"
         }
@@ -2003,10 +2155,7 @@ fn with_rayon(m: &Manifest, cargo: String) -> Result<String> {
         table.insert("features", toml_edit::Value::Array(features));
         *napi = toml_edit::value(table);
     }
-    if !crate::codegen_batch::needs_rayon(m) {
-        return Ok(doc.to_string());
-    }
-    if deps.get("rayon").is_none() {
+    if crate::codegen_batch::needs_rayon(m) && deps.get("rayon").is_none() {
         deps["rayon"] = toml_edit::value("1");
     }
     match global_allocator(m) {
@@ -2016,7 +2165,53 @@ fn with_rayon(m: &Manifest, cargo: String) -> Result<String> {
         }
         _ => {}
     }
+    if global_allocator(m).is_some() {
+        let features = doc["features"].or_insert(toml_edit::table());
+        if features.get(ALLOCATOR_FEATURE).is_none() {
+            features[ALLOCATOR_FEATURE] = toml_edit::value(toml_edit::Array::new());
+        }
+        let default = features["default"].or_insert(toml_edit::value(toml_edit::Array::new()));
+        if let Some(default) = default.as_array_mut()
+            && !default
+                .iter()
+                .any(|f| f.as_str() == Some(ALLOCATOR_FEATURE))
+        {
+            default.push(ALLOCATOR_FEATURE);
+        }
+    }
     Ok(doc.to_string())
+}
+
+pub const ALLOCATOR_FEATURE: &str = "global-allocator";
+
+pub(crate) fn allocator_in(lib: &str) -> Option<&'static str> {
+    if lib.contains("static GLOBAL: mimalloc::MiMalloc") {
+        Some("mimalloc")
+    } else if lib.contains("static GLOBAL: rusty_alloc_api::RustyAlloc") {
+        Some("rusty_alloc")
+    } else if lib.contains("#[global_allocator]") {
+        Some("a global allocator of its own")
+    } else {
+        None
+    }
+}
+
+fn allocator_change(before: Option<&str>, after: Option<&str>) -> Option<String> {
+    if before == after {
+        return None;
+    }
+    Some(match (before, after) {
+        (None, Some(now)) => format!(
+            "The crate now uses {now} as its global allocator (every crate gets one, not only crates with batches); rebuild and run `bench` to see the difference."
+        ),
+        (Some(was), Some(now)) => format!(
+            "The crate's global allocator changed from {was} to {now}; rebuild and run `bench` to see the difference."
+        ),
+        (Some(was), None) => format!(
+            "The crate no longer sets a global allocator ({was} before), so it uses the system's; rebuild and run `bench` to see the difference."
+        ),
+        (None, None) => return None,
+    })
 }
 
 /// The mimalloc feature a library loaded at run time needs. mimalloc's C code takes the
@@ -2093,11 +2288,128 @@ fn loader_file(m: &Manifest, api: &codegen::PortApi) -> (String, String) {
         ),
         _ => (
             "index.cjs".into(),
-            codegen::index_cjs(m, api)
-                + &crate::codegen_tswire::index_cjs(m, api)
-                + &crate::codegen_batch::index_cjs(m, api)
-                + &codegen::guard_cjs(api, &crate::codegen_tswire::wired(m, api)),
+            codegen::index_cjs(m, &codegen::without_compile_once(m, api))
+                + &crate::codegen_tswire::index_cjs(m, &codegen::without_compile_once(m, api))
+                + &crate::codegen_batch::index_cjs(m, &codegen::without_compile_once(m, api))
+                + &codegen::compile_once_cjs(&codegen::compile_once(m, api))
+                + &codegen::guard_cjs(
+                    api,
+                    &crate::codegen_tswire::wired(m, &codegen::without_compile_once(m, api)),
+                )
+                + &adapter_guard(m).map_or_else(String::new, |file| {
+                    codegen::adapter_guard_cjs(api, &guard_require(m, &file))
+                }),
         ),
+    }
+}
+
+pub fn kind_advice(kind: Kind, planned: Bridge, crate_name: &str) -> Option<String> {
+    match (kind, planned) {
+        (Kind::Napi, Bridge::WasmBindgen) => Some(format!(
+            "Kind: napi, to port and measure in Node (record, diff, bench and gate run it there). \
+             The plan ships this unit as wasm-bindgen, which runs in browsers too: once gate passes, \
+             bridge it again with `--kind wasm --name {crate_name}-wasm`, copy src/port.rs into \
+             that crate and run `refresh`; one port.rs serves both"
+        )),
+        (Kind::Wasm, _) => Some(format!(
+            "Kind: wasm, to ship (browsers and Node). To measure the port in Node without the \
+             wasm boundary, bridge it again with `--kind napi --name {crate_name}-napi`, copy \
+             src/port.rs into that crate and run `refresh`; one port.rs serves both"
+        )),
+        _ => None,
+    }
+}
+
+pub fn regexp_costs(root: &Path, exports: &[ExportedFn]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut texts: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for f in exports {
+        let advice = |what: &str, param: &str| {
+            format!(
+                "`{}` ({}:{}): {what}: the port must reproduce V8's RegExp parser, its errors and \
+                 its matching for every pattern a caller can pass. Narrow what `record`, `fuzz` and \
+                 `gate` draw with `\"domain\": {{ \"params\": {{ \"{}\": {{ \"{param}\": [...] }} }} }}` \
+                 in {MANIFEST}, or accept that cost",
+                f.name, f.file, f.line, f.name
+            )
+        };
+        for p in &f.params {
+            if without_literals(&p.ts_type)
+                .split(|c: char| !ident(c))
+                .any(|w| w == "RegExp")
+            {
+                out.push(advice(&format!("`{}` is a RegExp", p.name), &p.name));
+            }
+        }
+        let text = texts
+            .entry(f.file.as_str())
+            .or_insert_with(|| std::fs::read_to_string(root.join(&f.file)).unwrap_or_default());
+        let next = exports
+            .iter()
+            .filter(|g| g.file == f.file && g.line > f.line)
+            .map(|g| g.line)
+            .min();
+        for (n, line) in text.lines().enumerate() {
+            let n = u32::try_from(n + 1).unwrap_or(u32::MAX);
+            if n < f.line || next.is_some_and(|next| n >= next) {
+                continue;
+            }
+            for (at, _) in line.match_indices("RegExp(") {
+                if line[..at].chars().next_back().is_some_and(ident) {
+                    continue;
+                }
+                let arg = line[at + "RegExp(".len()..]
+                    .split([',', ')'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let root_name: String = arg.chars().take_while(|c| ident(*c)).collect();
+                if let Some(p) = f.params.iter().find(|p| p.name == root_name) {
+                    out.push(advice(&format!("`{arg}` reaches `new RegExp`"), &p.name));
+                }
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+const GUARD_EXTENSIONS: [&str; 6] = ["js", "cjs", "mjs", "ts", "mts", "cts"];
+
+pub fn adapter_guard(m: &Manifest) -> Option<String> {
+    if m.language != crate::lang::Lang::Ts {
+        return None;
+    }
+    let mut files: Vec<&str> = Vec::new();
+    for f in &m.exports {
+        if !files.contains(&f.file.as_str()) {
+            files.push(&f.file);
+        }
+    }
+    files.into_iter().find_map(|file| {
+        let (dir, name) = file.rsplit_once('/').map_or(("", file), |(d, n)| (d, n));
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        GUARD_EXTENSIONS.iter().find_map(|ext| {
+            let candidate = if dir.is_empty() {
+                format!("{stem}.guard.{ext}")
+            } else {
+                format!("{dir}/{stem}.guard.{ext}")
+            };
+            m.root.join(&candidate).is_file().then_some(candidate)
+        })
+    })
+}
+
+fn guard_require(m: &Manifest, file: &str) -> String {
+    let text = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    match &m.root_written {
+        Some(root) => format!(
+            "require('node:path').join(__dirname, {}, {})",
+            text(&root.to_string_lossy().replace('\\', "/")),
+            text(file)
+        ),
+        None => text(&m.root.join(file).to_string_lossy()),
     }
 }
 
@@ -2131,9 +2443,11 @@ pub fn match_export_names(m: &Manifest, api: &mut codegen::PortApi) {
 
 /// The Rust names of the port functions that match no export of the original.
 fn not_exports(m: &Manifest, api: &codegen::PortApi) -> Vec<String> {
+    let once = codegen::compile_once(m, api);
     api.functions
         .iter()
         .filter(|f| !m.exports.iter().any(|e| e.name == f.js_name))
+        .filter(|f| !once.iter().any(|o| o.compile.rust_name == f.rust_name))
         .map(|f| f.rust_name.clone())
         .collect()
 }
@@ -2146,11 +2460,25 @@ pub struct Refreshed {
     /// Bound functions that match no export of the original, by Rust name: a `pub` helper in
     /// `port.rs` that is now part of the bridged API.
     pub not_exports: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Regenerates the binding layer (`lib.rs`, `index.cjs`, `js.rs`) from the signatures in
 /// `port.rs`, and adds the dependencies they need to Cargo.toml. Never touches `port.rs`.
 pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
+    let batches = Manifest::load(crate_dir)?.batches;
+    let lib = |dir: &Path| std::fs::read_to_string(dir.join("src/lib.rs")).unwrap_or_default();
+    let before = allocator_in(&lib(crate_dir));
+    let mut refreshed = refresh_crate(crate_dir)
+        .map_err(|e| with_drop_hint(e, crate_dir, &batches, "--no-batch"))?;
+    refreshed.allocator = allocator_change(before, allocator_in(&lib(crate_dir)));
+    Ok(refreshed)
+}
+
+fn refresh_crate(crate_dir: &Path) -> Result<Refreshed> {
     let manifest = Manifest::load(crate_dir)?;
     if manifest.kind == Kind::CAbi {
         let port = std::fs::read_to_string(crate_dir.join("src/port.rs"))
@@ -2168,6 +2496,8 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
             functions: manifest.exports.iter().map(|f| f.name.clone()).collect(),
             files: files.into_iter().map(|(p, _)| p).collect(),
             not_exports: Vec::new(),
+            allocator: None,
+            notes: Vec::new(),
         });
     }
     if manifest.kind == Kind::Ffi {
@@ -2192,6 +2522,8 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
             functions: api.functions.iter().map(|f| f.js_name.clone()).collect(),
             files: files.into_iter().map(|(p, _)| p).collect(),
             not_exports: not_exports(&manifest, &api),
+            allocator: None,
+            notes: Vec::new(),
         });
     }
     let port =
@@ -2212,7 +2544,8 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
     if modules.js {
         files.push(("src/js.rs".into(), codegen::JS_RS.to_string()));
     }
-    if crate::codegen_tswire::uses_wire(&manifest, &fns) {
+    if crate::codegen_tswire::uses_wire(&manifest, &codegen::without_compile_once(&manifest, &fns))
+    {
         files.push(("src/wire.rs".into(), crate::wire::wire_rs(true)));
     }
     let extension = manifest.kind == Kind::Pyo3
@@ -2241,6 +2574,8 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
             .collect(),
         files: files.into_iter().map(|(p, _)| p).collect(),
         not_exports: not_exports(&manifest, &fns),
+        allocator: None,
+        notes: Vec::new(),
     })
 }
 
@@ -2342,10 +2677,11 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
         .unwrap_or_else(|| crate::lang::Lang::detect(&root));
     let report = analyze::analyze_lang(&root, lang)?;
     let wanted = opts.unit.trim_start_matches("./");
-    let whole = report
-        .units
-        .iter()
-        .find(|u| u.id == wanted || u.id.trim_end_matches('/') == wanted.trim_end_matches('/'));
+    let whole = report.units.iter().find(|u| {
+        std::iter::once(&u.id)
+            .chain(&u.merged)
+            .any(|id| id == wanted || id.trim_end_matches('/') == wanted.trim_end_matches('/'))
+    });
     let single = || {
         report
             .units
@@ -2670,7 +3006,7 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
     // UTF-16 helpers matter for JS strings only; Python indexes code points, like `chars()`.
     let utf16 =
         lang == crate::lang::Lang::Ts && unit.risks.iter().any(|r| r.risk == Risk::StringOffsets);
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         schema: SCHEMA.into(),
         root: root.clone(),
         root_written: None,
@@ -2687,6 +3023,7 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
         ignore_key_order: false,
         messages: false,
         end_state: None,
+        domain: Default::default(),
     };
     // A crate inside its repository names the root relatively, so the committed manifest is
     // the same in every clone and holds no path of this machine.
@@ -2700,7 +3037,8 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
         &canonical_dir,
         &root.canonical().unwrap_or_else(|_| root.clone()),
     ) {
-        on_disk.root = relative;
+        on_disk.root = relative.clone();
+        manifest.root_written = Some(relative);
     }
     if kind == Kind::CAbi {
         return bridge_c(&manifest, &on_disk, &crate_dir, &js_only)
@@ -2748,7 +3086,8 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
     if modules.js {
         files.push(("src/js.rs".into(), codegen::JS_RS.into()));
     }
-    if crate::codegen_tswire::uses_wire(&manifest, &fns) {
+    if crate::codegen_tswire::uses_wire(&manifest, &codegen::without_compile_once(&manifest, &fns))
+    {
         files.push(("src/wire.rs".into(), crate::wire::wire_rs(true)));
     }
     if manifest.kind == Kind::Pyo3 && fns.needs_json() {
@@ -2774,6 +3113,16 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
             j.name,
             lang.name(),
             j.reason
+        ));
+    }
+    if lang == crate::lang::Lang::Ts {
+        notes.extend(kind_advice(kind, unit.bridge, &crate_name));
+        notes.extend(regexp_costs(&root, &exports));
+    }
+    if let Some(guard) = adapter_guard(&manifest) {
+        notes.push(format!(
+            "{guard} runs in JS before each call reaches Rust (index.cjs calls its function of the \
+             same name), so the port need not repeat its checks or their messages"
         ));
     }
     if lang == crate::lang::Lang::Ts && exports.iter().any(codegen::is_async) {
@@ -4176,7 +4525,6 @@ mod tests {
             js_only,
             [
                 "keyMatcher",
-                "globToRegExp",
                 "createLineIndex",
                 "walk",
                 "sortTree",
@@ -4235,7 +4583,6 @@ mod tests {
                 "takeWrappedAlias",
                 "echoBoxPayload",
                 "blockTypeofKey",
-                "condRegExp",
                 "isSym"
             ]
         );

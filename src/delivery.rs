@@ -323,6 +323,7 @@ fn unit_row(unit: &Value, i: usize) -> Value {
         "parse_errors",
         "direct_tests",
         "fan_in",
+        "seam",
     ] {
         if let Some(value) = unit.get(key) {
             row.insert(key.into(), value.clone());

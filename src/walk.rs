@@ -179,7 +179,7 @@ where
     F: Fn(&DirEntry) -> bool + Send + Sync + 'static,
 {
     let mut walk = WalkBuilder::new(root);
-    walk.parents(false);
+    walk.parents(false).sort_by_file_name(std::ffi::OsStr::cmp);
     let rules_off = RULES_OFF.with(Cell::get);
     if rules_off {
         walk.git_ignore(false)
@@ -244,6 +244,61 @@ pub fn ignored_files(root: &Path, extensions: &[&str]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_yields_entries_in_name_order_whatever_the_file_system_order() {
+        let dir = std::env::temp_dir().join(format!("ra-walk-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("m")).unwrap();
+        let names = [
+            "zeta",
+            "alpha",
+            "mid",
+            "beta",
+            "omega",
+            "gamma",
+            "delta",
+            "pom.xml",
+            "build.gradle",
+            "A.csproj",
+            "Z.csproj",
+            "kappa",
+            "iota",
+            "theta",
+            "eta",
+            "nu",
+        ];
+        for name in names {
+            std::fs::write(dir.join(name), "").unwrap();
+            std::fs::write(dir.join("m").join(name), "").unwrap();
+        }
+        let walked: Vec<String> = builder(&dir)
+            .build()
+            .flatten()
+            .filter(|e| e.depth() > 0)
+            .map(|e| {
+                e.path()
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sorted = names.to_vec();
+        sorted.push("m");
+        sorted.sort_unstable();
+        let mut expected = Vec::new();
+        for name in sorted {
+            expected.push(name.to_string());
+            if name == "m" {
+                let mut inner = names.to_vec();
+                inner.sort_unstable();
+                expected.extend(inner.iter().map(|n| format!("m/{n}")));
+            }
+        }
+        assert_eq!(walked, expected);
+    }
 
     #[test]
     fn a_workload_root_that_is_a_file_is_refused_by_name() {

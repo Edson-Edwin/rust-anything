@@ -2,6 +2,189 @@
 
 ## Unreleased
 
+- New crate `crates/js-compat`: the JS semantics a TS port needs, gathered from the Maskito port
+  with their tests. `jsre`, a regex engine that matches V8 (0 differences on 657,180 generated
+  cases), and `regexp`, a cached `RegExp` object over it; `string` (UTF-16 `String.prototype`,
+  `GetSubstitution`); `number` (`String(n)`, `Number(s)`, `BigInt(s)`); `date` and `tz` (`Date`
+  math in the local time zone as V8 sees it through ICU, with ICU's zone data); `error` (JS error
+  kinds); and `json`, the `src/js.rs` that `bridge` writes, kept the same by a test. A port adds it
+  as a path or git dependency by hand; `bridge` does not add it. Its CI job compares it with
+  Node 24 on about 29,000 generated cases (#1883, #1884).
+- `map` reads as a report in a plain GitHub render (#1877). It opens with a progress table
+  (units ported, ports recorded, matching the original, gate passed and switched on, each as a
+  count and a bar) and the most urgent next step with its command. The Ports table gives every
+  port one status word (not recorded, original changed, recording not trusted, recorded, differs,
+  matching, gate failed, gate passed) and its next step. A section per port then lists its source
+  files and crate files as links, the recording's case count and size, the last diff and gate with
+  their dates, the speedup of its last `report` and whether it is switched on. Unit and crate names
+  link to their files, relative to `rust/PORT_MAP.md` in a written map and to the repository on
+  stdout. `map --json` adds `files`, `recording_bytes`, `can_enable` and `last_bench` to each port.
+- `gate` reads a port's path dependencies, and theirs, like the port: `literals` and `spawns` now
+  read them too (before, a table of recorded results in a path dependency passed `literals`), and
+  `runtime` follows path dependencies of path dependencies, applies the `Cargo.toml` and `build.rs`
+  rules to each, and lists each one with the files it read. A path dependency that is itself a
+  rust-anything crate whose last gate passed on the code it has now is named as gated and left out
+  of `size`, so a verified helper crate no longer has to be copied into the port (#1883, #1884).
+- `gate`'s `size` line says what it counted: the lines and files of Rust (with those in path
+  dependencies) and of the original. For TS/JS, `record` saves the files V8 coverage shows the
+  recorded cases ran (`ran` in `recorded-from.json`); the fingerprint covers them with the files
+  the import walk finds, so a change to a file loaded through a `package.json` subpath import or a
+  computed `import()` makes the recording stale, `size` counts them, and `record` warns about each
+  file the walk missed. A recording without them is counted from the walk as before (#1883,
+  #1884).
+- `diff --fn <name>` compares only the recorded cases of that function or class (repeatable or
+  comma-separated) and says how many it left out: "0/2 cases match (2 of 28 recorded cases
+  compared; 26 left out: other functions, not named by --fn (deep, twice))". It leaves the trend and
+  `last-diff.json` alone. `diff --group <id> --show N` prints the mismatches of one distinct
+  difference, by the id the grouped output shows, and `last-diff.json` keeps up to three mismatches
+  of every difference besides the first 20, each with its `group`, instead of the first 20 only.
+  The MCP `diff` tool takes `fn`, `group` and `show` and returns `verdict_line` (#1883, #1884).
+- `record` names the cases where the original hit an engine limit (V8's `Maximum call stack size
+  exceeded` or `Invalid string length`, Python's `RecursionError` and `MemoryError`, Ruby's
+  `SystemStackError`, Java's `StackOverflowError` and `OutOfMemoryError`, and the like), and `diff`
+  groups mismatches on them as `engine limit (stack overflow)` with a line of their own; they still
+  fail until the port matches or a person accepts them. `gate`'s behavior line counts them (#1884).
+- A wire marker passed on as a plain object (`{"$bigint": "0"}` arriving as an object, not `0n`) is
+  now `marker not revived` in `diff`, not `return $.$bigint (missing key)`, and `diff` says the
+  generated glue is the likely cause; a plain object read as a marker is `object read as a
+  marker` (#1883).
+- A batch check names each group of recorded cases it left out with why ("80 of 3349 recorded cases
+  compared; 3267 left out: results not readable as `Vec<u16>`"), in `diff` and `gate`. Cases whose
+  values panicked while the check built them were dropped without a word; they are now counted as
+  left out, and count toward the tenth that fails the check (#1884).
+- `diff` stops a Python port that loops on one recorded case after `RUST_ANYTHING_CASE_TIMEOUT` and
+  names the case, as it already did for TS/JS; before, it waited for ever (#1884).
+- `profile --hotpath <crate>` times every function of a port with hotpath-rs: it copies the crate
+  to `target/hotpath` with `#[hotpath::measure]` on each function of `port.rs` (the crate
+  itself is not changed), replays `cases.jsonl` through the copy in Rust, and prints calls,
+  average, p95 and inclusive total per function, with the bytes each one allocates. `--json` gives
+  the same report. Functions it cannot call from the recording (async ones, and parameter types
+  without serde `Deserialize`) are named, and cases it leaves out are counted (#1300).
+- New `rust-anything explain <topic>` answers from the docs in a few KB, so an agent does not read
+  rust-anything's source or the whole of `docs/STATUS.md`: `inputs` (what each declared type draws
+  in `record`, `fuzz` and `gate`'s held-out step), `messages` (what `record --messages` costs),
+  `values` (the recording's `$undefined`, `$num`, `$utf16` and other markers), `types <lang>`,
+  `status <lang>` (one language's rows and the status of each command that applies to it, 5 to 9
+  KB of the 60 KB file) and `dev`. The page behind the first three is new: `docs/inputs.md`
+  (#1883, #1884).
+- New `rust-anything brief <crate>`: one screen about a bridged unit, to read instead of its source:
+  each export with the original's and the port's signature, the unit's files and how many others
+  it imports, what stayed in the original and why, batches, how errors are compared, the cases and
+  throws per function with their error classes, whether the recording is stale, the last diff and
+  the `todo!()` left in `port.rs` (#1884).
+- `docs/STATUS.md` starts with a short summary and says how to read one language only
+  (#1883, #1884).
+- The TypeScript guide said tsconfig path aliases and extensionless imports need a bundle; `record`
+  resolves both, and workspace packages, by itself. It now says so, and names what still needs a
+  bundle (JSX, decorators, asset imports, `paths` only in a package's tsconfig, bare `baseUrl`
+  imports) (#1883).
+- The skill tells an agent to narrow a parameter's declared type when the real domain is smaller,
+  to use `fuzz --generator`, to read `brief` and `explain` before source, and to have a change a port
+  makes to rust-anything reviewed independently (on maskito such a review found seven real bugs).
+  `docs/install.md` and the skill give the setup-script line that lets the MCP server start in a
+  cloud session (#1883, #1884).
+- CONTRIBUTING.md has a fast loop for working on rust-anything itself: a debug build, one area's
+  suites with `scripts/test-area.sh <area>`, and the environments where tests fail for reasons of
+  the machine (root, `JAVA_TOOL_OPTIONS`, a POSIX locale, load) (#1883, #1884).
+- `record` saves how it was run in `recorded-from.json`: the command line as typed and the folder it
+  ran from (`invocation`, relative to the crate), the locale variables (`locale`: `LC_ALL`,
+  `LC_CTYPE`, `LC_MESSAGES`, `LANG`), and for TS/JS, next to the Node version, V8, ICU, Unicode, tz
+  data, CLDR and the locale `Intl` resolved. `record --again <crate>` runs the saved command again
+  from the saved folder, and refuses other flags beside it, a recording that saved none, and a
+  command that no longer records that crate. `diff` and `gate` also note a recording made under
+  the same Node with other ICU, Unicode, tz or CLDR data, and `bench` now notes a recording made
+  under another runtime too (#1883, #1884).
+- `record` prints, per function, its cases, how many threw and its three most frequent errors, and
+  warns about each function that threw on more than a third of its recorded cases (at least 5),
+  naming its most frequent error. The warning for a whole recording that mostly threw stays for
+  when no single function is named. `rust-anything cases <crate>` prints the same summary for the
+  recording as it is, and `--stats` adds per function the kinds of each argument, the kinds of the
+  items of array arguments, the kinds of the results, the error classes and where each codec
+  marker (`$utf16`, `$num`, `$bigint`, ...) appears in arguments and results; `--json` for both
+  (#1883, #1884).
+- A recorded line that is not valid JSON is named by its file, line and column and by the function
+  or class it is a case of, read before the broken part, with how to write a lone surrogate.
+  `diff` and `bench` check the recording before starting a driver, so a broken line no longer
+  fails inside Node, Python or another runtime with no line named (#1883, #1884).
+- `doctor` says when `rust-anything` is not on PATH (an MCP config that starts it by name cannot
+  start the server) or when the one on PATH is another binary; warns when the first `node` on PATH
+  does not match what the current folder or a folder above asks for in `engines.node`, `.nvmrc`,
+  `.node-version` or `mise.toml` (npm's range syntax); and lists the environment traits that make
+  rust-anything's own tests fail or skip: running as root, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or
+  `JDK_JAVA_OPTIONS` set, and on Linux a `C` or `POSIX` locale. These checks are optional and
+  have the new status `warn` (#1883, #1884).
+- `bench` says what machine it timed on: the load average against the core count, with a warning
+  when the machine is busy (load at or above half the cores), and for TS/JS the Node version
+  against the project's `engines.node`, with a warning when it does not satisfy it. With `--json`
+  the warnings go to stderr; the MCP `bench` tool returns them as `machine` (#1883, #1884).
+- `bench` times the port alone, called from Rust without the crossing, and prints it and the
+  crossing's cost between the original and the time through the bridge (`port_ns` and
+  `crossing_ns` in JSON). Its verdict no longer says "calling across costs more than the work" for
+  a port that is slower on its own: it says to speed up the port, and a bigger unit only where the
+  crossing is the cost. `bench --explain` says per function which of the three dominates and what
+  to do (#1883, #1884).
+- `bench --counts` adds the port's heap allocations per call and, for TS/JS, the original's calls
+  per call into regex, `Date`, JSON, `Intl` and locale functions. `bench --instructions` counts the
+  port's instructions per call with valgrind's callgrind on Linux, and says why it cannot elsewhere
+  (#1884).
+- `bench --baseline` times a TS/JS original alone, before there is a port: nothing is built
+  (#1884).
+- Every crate of TS/JS, Python, Ruby, Go, Java and Kotlin gets the global allocator (mimalloc by
+  default), not only crates with batches; a port that lost its batch lost mimalloc with it.
+  `refresh` says when the allocator in `lib.rs` changes. A `global-allocator` feature, on by
+  default, sets it; `bench --counts` turns it off, and the front door links units without it, as
+  it already links PyO3 units without their Python module (#1883).
+- A JS `RegExp` crosses the bridge as data: recordings, the JSON wire and the binary wire carry
+  `{"$regexp": {"source": ..., "flags": ...}}` both ways, and a TS/JS port gets the plain struct
+  `crate::js::RegExp { source, flags }`. `bridge` no longer refuses a TS function that takes or
+  returns one (#1883).
+- An adapter can ship a guard: a `<stem>.guard.js` (or `.cjs`, `.mjs`, `.ts`, `.mts`, `.cts`) next
+  to the export's file, exporting a check per function. The generated `index.cjs` runs it before
+  each call reaches Rust, so a caller still gets the original's validation errors (#1883).
+- `refresh <crate> --no-batch fn` (or `fn:param`, repeatable; MCP `refresh` `no_batch`) drops a
+  batch class and keeps the rest. A batch the port can no longer serve now fails with the command
+  that drops it (#1883).
+- napi crates get compile-once handles: when a port has `pub fn compile_<param>(x) -> T` and a
+  function takes `<param>: &T`, the generated `index.cjs` compiles each options object once and
+  reuses the Rust handle for every later call with the same object (#1884).
+- `rust-anything.json` can declare a domain: `"domain": { "params": { "fn": { "param": [values]
+  } }, "generator": "cmd" }`. `record` draws those params from the listed values (or takes the
+  generator's cases, as `fuzz --generator` does), `fuzz` keeps them within it, and `gate`'s
+  held-out check perturbs only the other params and says so. `bridge` prints a cost line when a
+  TS/JS param reaches `new RegExp`, pointing at the domain (#1884).
+- `bridge` advises on the kind: a napi crate whose plan was wasm (or the other way) gets the
+  command for the other kind, and what each is for (#1884).
+- The generated `js::sort` follows V8's TimSort step for step: a comparator that contradicts
+  itself no longer panics with 64 or more items and gives V8's order, and a `NaN` comparison
+  counts as 0 at every size (`[7, 4, 3]` with a comparator giving `NaN` for multiples of 3 now
+  sorts to `[4, 7, 3]`, as in Node).
+- `analyze` plans the published code by default (#1884). In a TS/JS monorepo with a package not
+  marked `"private": true`, private packages are left out, and so are files a published package's
+  entry files do not import (entries from `package.json` `exports`, `main`, `module`, `types`,
+  `bin`, or tsconfig `paths` naming the package). Tool configs such as `jest.preset.js`, and
+  `demo`, `docs`, `example` and `sample` folders at the top of a package, are left out in every
+  language. One line of the plan (and `scope` in `--json`) says what was left out and why.
+  `--package <name>`, `--include <glob>` and `--exclude <glob>` (and the MCP tool's `package`,
+  `include` and `exclude`) choose instead. On maskito the plan no longer starts with demo and
+  Cypress code: 106 units become 30.
+- `analyze` lists each package's public API (`seam` in `--json`, a "Public API" section in the
+  plan): what its entry files export, through `export *` and `export { a } from`, and whether each
+  function or class can cross the bridge as declared. Units that define public API that can cross
+  come first under start here. Units whose code imports each other are now one unit, named after
+  the first and listing the others in `merged`; `bridge` takes any of their ids, and `--whole-app`
+  still shows them as one tangled piece (#1884).
+- `analyze` says why it picked each start-here unit and what its scores could not settle (`next`
+  in `--json`, "Why these picks, and what is left to decide" in the plan): ties and near ties with
+  the next pick and what broke them, imports it could not follow, dependencies with no known crate,
+  exports that stay in the original, parse errors, public API that cannot cross the bridge, and the
+  `file:line` to read for each (#1876).
+- `analyze` output no longer depends on the order the file system lists files in: every walk is
+  sorted by name, so a Java folder with both `pom.xml` and `build.gradle`, or a C# folder with two
+  `.csproj` files, names its package the same way on every machine. Lists that could tie now break
+  ties by name (#1876).
+- `analyze` reads the Node version a TS/JS project asks for (`engines.node`, `.nvmrc`,
+  `.node-version`, `mise.toml`, `.tool-versions`) and warns when the `node` on `PATH` does not
+  satisfy it, before a recording is made under the wrong one (#1883).
 - `map` shows the last gate outcome for every port in its Markdown report and marks
   results from an earlier port version (#1893 by @jakezwang).
 - `spec check` and the MCP `spec_check` tool report the path when `spec/SPEC.md`

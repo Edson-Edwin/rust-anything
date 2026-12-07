@@ -18,6 +18,14 @@ Run it when a step fails because a runtime, the agent setup or the MCP server is
 
 `record`, `diff` and `bench` run the original in its own runtime: Node 22.6+ for TS (it runs `.ts` sources directly, adding `--experimental-strip-types` on 22.6 to 22.17), Python 3.9+ for Python and C (ctypes), Go 1.22+, Ruby 3+, JDK 17+ (`javac` and `java`), `kotlinc` for Kotlin, PHP 8+ with the FFI extension, the .NET SDK (`dotnet`) for C#, PowerShell 7.4+ (`pwsh`), and Swift 5.9+ (`swiftc`, from Xcode or a Swift toolchain). `profile` passes `--cpu-prof` to a `node` command as arguments when that Node refuses it in `NODE_OPTIONS` (22.14 does); through a wrapper such as `npx` or `npm run` it needs a Node that allows it there (24 does). C also needs a C compiler. wasm bridges also need `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version <the crate's wasm-bindgen version> --locked`; `build` names the exact version.
 
+## Optional checks
+
+These never make `doctor` exit 1; a problem shows as `warn`, `missing` or `unknown` with a fix.
+
+- `mcp on PATH`: whether `rust-anything` is on PATH, and whether it is the binary that runs `doctor`. An MCP config that starts `rust-anything mcp` by name, as the Claude Code plugin's does, cannot start the server without it. In a cloud environment, a setup script can run `cargo install rust-anything`.
+- `node for this project`: whether the first `node` on PATH, the one `record`, `diff`, `gate` and `bench` start, matches what the current folder or a folder above asks for in `engines.node` (`package.json`), `.nvmrc`, `.node-version` or `mise.toml`.
+- `test environment`: what makes rust-anything's own tests fail or skip: running as root, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` set, and on Linux a `C` or `POSIX` locale.
+
 ## For contributors
 
 `cargo run -- doctor` lists which runtimes you have, their versions, and the command that installs or updates each one. See [Contributing](/docs/project/contributing).

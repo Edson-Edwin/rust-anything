@@ -974,6 +974,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let shadow = shadow_c(&m);
         let free = shadow.find("free(copy_buf)").unwrap();
@@ -1056,6 +1057,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let shadow = shadow_c(&m);
         assert!(shadow.contains("int differ_ = 0;"), "{shadow}");
@@ -1146,6 +1148,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let port = port_rs(&m);
         assert!(port.contains("pub fn r#mod("), "{port}");

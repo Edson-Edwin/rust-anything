@@ -630,7 +630,7 @@ __WRAPS__}
 "#;
 
 /// What the capture hook changes in the `enc` of `CODEC_JS`: a value `dec` cannot give back
-/// throws, so the call is left out. That is a function, symbol, cycle, RegExp or Error, an
+/// throws, so the call is left out. That is a function, symbol, cycle or Error, an
 /// object `dec` would rebuild as a plain one although it is not (a `URL`, an `ArrayBuffer`, a
 /// boxed string, anything with `toJSON`, or a RegExp, Error, Map, Set or Date from another
 /// realm), and a typed array keeps its built-in kind (a subclass is not a global `dec` can find).
@@ -640,7 +640,6 @@ const JS_CAPTURE_ENC: &[(&str, &str)] = &[
     ("return { $function: v.name }", NOT_DATA),
     ("return { $symbol: String(v.description) }", NOT_DATA),
     ("return { $cycle: true }", NOT_DATA),
-    ("return { $regexp: String(v) }", NOT_DATA),
     ("return { $error: v.message }", NOT_DATA),
     (
         "if (Array.isArray(v)) return v.map(x => enc(x, next))",
@@ -887,6 +886,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         (root.join("lib.ts"), manifest)
     }
@@ -1066,7 +1066,7 @@ mod tests {
         }
         assert!(JS_CAPTURE.starts_with(CAPTURE_HEAD) && JS_CAPTURE.ends_with(CAPTURE_TAIL));
         let capture = js_codec();
-        for marker in ["$function", "$symbol", "$cycle", "$regexp", "$error"] {
+        for marker in ["$function", "$symbol", "$cycle", "$error"] {
             assert!(!capture.contains(marker), "{marker} is written:\n{capture}");
         }
         // Every top-level name is prefixed, and nothing after `enc` came along.
@@ -1198,6 +1198,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let crate_dir = root.join("port");
         save_manifest(&crate_dir, &m);
@@ -1266,6 +1267,7 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+            domain: Default::default(),
         };
         let crate_dir = root.join("port");
         save_manifest(&crate_dir, &m);
@@ -1355,6 +1357,7 @@ mod tests {
                 ignore_key_order: false,
                 messages: false,
                 end_state: None,
+                domain: Default::default(),
             };
             let crate_dir = root.join("port");
             save_manifest(&crate_dir, &m);

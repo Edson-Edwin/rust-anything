@@ -1389,20 +1389,19 @@ fn bridgeable_exports_are_counted_as_bridge_judges_them() {
     );
     let report = analyze(&root).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
-    for (id, why) in [
-        (
-            "src/bus.ts",
-            "`bridge` keeps a class with a callback method in JS",
-        ),
-        (
-            "src/pat.ts",
-            "`bridge` resolves `Pat` to RegExp and keeps `test` in JS",
-        ),
-    ] {
-        let u = unit(&report, id);
-        assert_eq!((u.exports, u.bridgeable), (1, 0), "{why}: {u:?}");
-        assert_eq!(u.status, Status::Caution, "{u:?}");
-    }
+    let bus = unit(&report, "src/bus.ts");
+    assert_eq!(
+        (bus.exports, bus.bridgeable),
+        (1, 0),
+        "`bridge` keeps a class with a callback method in JS: {bus:?}"
+    );
+    assert_eq!(bus.status, Status::Caution, "{bus:?}");
+    let pat = unit(&report, "src/pat.ts");
+    assert_eq!(
+        (pat.exports, pat.bridgeable),
+        (1, 1),
+        "`bridge` resolves `Pat` to RegExp and bridges `test`: {pat:?}"
+    );
     let plug = unit(&report, "src/plug.js");
     assert_eq!(
         (plug.exports, plug.bridgeable),
@@ -1411,7 +1410,7 @@ fn bridgeable_exports_are_counted_as_bridge_judges_them() {
     );
     assert_eq!(plug.status, Status::Caution, "{plug:?}");
     assert!(
-        report.start_here == ["src/sum.js"],
+        report.start_here == ["src/pat.ts", "src/sum.js"],
         "{:?}",
         report.start_here
     );
@@ -2109,4 +2108,353 @@ fn a_whole_app_with_nothing_in_it_says_so_in_one_sentence() {
         filled.contains("| Entry point | Kind | Found from |"),
         "{filled}"
     );
+}
+
+fn write_tree(root: &Path, files: &[(&str, &str)]) {
+    let _ = std::fs::remove_dir_all(root);
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+const MONOREPO: &[(&str, &str)] = &[
+    (
+        "package.json",
+        r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+    ),
+    ("jest.preset.js", "module.exports = { preset: 'ts-jest' }\n"),
+    (
+        "scripts/release.ts",
+        "export function bump(v: string): string { return v + '.1' }\n",
+    ),
+    (
+        "packages/lib/package.json",
+        r#"{"name":"@x/lib","main":"dist/index.js","types":"dist/index.d.ts"}"#,
+    ),
+    (
+        "packages/lib/src/index.ts",
+        "export * from './text'\nexport { total } from './math'\nexport { onChange } from './events'\n",
+    ),
+    (
+        "packages/lib/src/text/index.ts",
+        "import { total } from '../math'\n\
+         export function slugify(s: string): string {\n  let out = ''\n  for (const c of s) { out += c === ' ' ? '-' : c.toLowerCase() }\n  return out + total([1])\n}\n",
+    ),
+    (
+        "packages/lib/src/math/index.ts",
+        "import { slugify } from '../text'\n\
+         export function total(xs: number[]): number {\n  let t = 0\n  for (const x of xs) { t += x }\n  return t\n}\n\
+         export function label(xs: number[]): string { return slugify(String(total(xs))) }\n",
+    ),
+    (
+        "packages/lib/src/events/index.ts",
+        "export function onChange(cb: (v: string) => void): void { cb('x') }\n",
+    ),
+    (
+        "packages/lib/src/unused/old.ts",
+        "export function old(n: number): number {\n  let s = 0\n  for (let i = 0; i < n; i++) { s += i }\n  return s\n}\n",
+    ),
+    (
+        "packages/lib/docs/snippet.ts",
+        "export function snippet(): string { return 'x' }\n",
+    ),
+    (
+        "packages/lib/test/text.test.ts",
+        "import { slugify } from '../src/text'\ntest('s', () => slugify('a'))\n",
+    ),
+    (
+        "packages/demo/package.json",
+        r#"{"name":"@x/demo","private":true,"dependencies":{"@x/lib":"*"}}"#,
+    ),
+    (
+        "packages/demo/src/app.ts",
+        "import { slugify } from '@x/lib'\nexport function run(s: string): string {\n  let r = ''\n  for (const c of s) { r += slugify(c) }\n  return r\n}\n",
+    ),
+];
+
+fn scoped(root: &Path, scope: rust_anything::analyze::Scope) -> anyhow::Result<Report> {
+    rust_anything::analyze::analyze_scoped(root, None, &scope)
+}
+
+fn ids(report: &Report) -> Vec<&str> {
+    report.units.iter().map(|u| u.id.as_str()).collect()
+}
+
+#[test]
+fn the_plan_covers_the_published_code_and_says_what_it_left_out() {
+    use rust_anything::analyze::{Reason, Scope};
+    let root = std::env::temp_dir().join(format!("ra-scope-{}", std::process::id()));
+    write_tree(&root, MONOREPO);
+    let published = scoped(&root, Scope::default()).unwrap();
+    let everything = analyze(&root).unwrap();
+    let demo = scoped(
+        &root,
+        Scope::for_plan(vec!["@x/demo".into()], Vec::new(), Vec::new(), false),
+    )
+    .unwrap();
+    let included = scoped(
+        &root,
+        Scope::for_plan(
+            Vec::new(),
+            vec!["packages/lib/src/unused".into()],
+            Vec::new(),
+            false,
+        ),
+    )
+    .unwrap();
+    let excluded = scoped(
+        &root,
+        Scope::for_plan(Vec::new(), Vec::new(), vec!["events".into()], false),
+    )
+    .unwrap();
+    let missing = scoped(
+        &root,
+        Scope::for_plan(vec!["@x/nope".into()], Vec::new(), Vec::new(), false),
+    )
+    .map(|_| ())
+    .unwrap_err()
+    .to_string();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(
+        ids(&published),
+        [
+            "packages/lib/src/events/",
+            "packages/lib/src/index.ts",
+            "packages/lib/src/math/",
+        ]
+    );
+    let merged = unit(&published, "packages/lib/src/math/");
+    assert_eq!(merged.merged, ["packages/lib/src/text/"]);
+    assert_eq!(merged.files.len(), 2);
+    let scope = published.scope.as_ref().unwrap();
+    assert_eq!(scope.mode, "published");
+    let left: Vec<(Reason, &str, usize)> = scope
+        .left_out
+        .iter()
+        .map(|l| (l.reason, l.what.as_str(), l.files))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (Reason::Unpublished, "@x/demo", 1),
+            (Reason::Unpublished, "mono", 1),
+            (Reason::NotReached, "@x/lib", 2),
+            (Reason::Tooling, "", 1),
+        ]
+    );
+    assert_eq!(scope.packages[0].entries, ["packages/lib/src/index.ts"]);
+    assert_eq!(scope.packages[0].entries_from, ["package.json"]);
+    assert_eq!(published.summary.test_files, 1);
+
+    assert!(ids(&everything).contains(&"packages/demo/src/app.ts"));
+    assert!(ids(&everything).contains(&"jest.preset.js"));
+    assert!(everything.scope.is_none());
+
+    assert_eq!(ids(&demo), ["packages/demo/src/app.ts"]);
+    assert_eq!(demo.scope.as_ref().unwrap().mode, "options");
+    assert_eq!(ids(&included), ["packages/lib/src/unused/"]);
+    assert!(!ids(&excluded).contains(&"packages/lib/src/events/"));
+    assert!(
+        missing.contains("no package `@x/nope`; the packages here are `@x/demo`, `@x/lib`, `mono`"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn the_public_api_is_found_through_reexports_and_ranks_its_units_first() {
+    use rust_anything::analyze::Scope;
+    let root = std::env::temp_dir().join(format!("ra-seam-{}", std::process::id()));
+    write_tree(&root, MONOREPO);
+    let report = scoped(&root, Scope::default()).unwrap();
+    let plan = rust_anything::report::markdown(&report, "mono");
+    let outcome = rust_anything::bridge::bridge(&rust_anything::bridge::Options {
+        root: &root,
+        unit: "packages/lib/src/text/",
+        kind: None,
+        out: Some(root.join("rust/text-rs")),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let seam: Vec<(&str, bool, &str)> = report
+        .seam
+        .iter()
+        .map(|s| (s.name.as_str(), s.bridgeable, s.at.as_str()))
+        .collect();
+    assert_eq!(
+        seam,
+        [
+            ("onChange", false, "packages/lib/src/events/index.ts:1"),
+            ("slugify", true, "packages/lib/src/text/index.ts:2"),
+            ("total", true, "packages/lib/src/math/index.ts:2"),
+        ]
+    );
+    assert_eq!(unit(&report, "packages/lib/src/math/").seam, 2);
+    assert_eq!(
+        report.start_here.first().map(String::as_str),
+        Some("packages/lib/src/math/")
+    );
+    assert!(plan.contains("## Public API"), "{plan}");
+    assert!(
+        plan.contains("- `@x/lib`: 3 public exports; 2 can cross the bridge as declared: `slugify`, `total`; 1 cannot: `onChange`"),
+        "{plan}"
+    );
+    assert!(plan.contains("> Planned: the published code"), "{plan}");
+    assert!(
+        plan.contains("unpublished packages: `@x/demo` (1 file), `mono` (1 file)"),
+        "{plan}"
+    );
+    let outcome = outcome.unwrap();
+    let mut exports = outcome.exports.clone();
+    exports.sort();
+    assert_eq!(exports, ["label", "slugify", "total"]);
+}
+
+#[test]
+fn the_plan_says_why_each_pick_was_chosen_and_what_it_could_not_decide() {
+    use rust_anything::analyze::Scope;
+    let root = std::env::temp_dir().join(format!("ra-next-{}", std::process::id()));
+    let body = "export function sum(xs: number[]): number {\n  let t = 0\n  for (const x of xs) { t += x }\n  for (const x of xs) { t += x }\n  return t\n}\n".repeat(4)
+        .replace("sum(", "s1(")
+        .replacen("s1(", "s2(", 1)
+        .replacen("s1(", "s3(", 1)
+        .replacen("s1(", "s4(", 1);
+    let mut files: Vec<(&str, &str)> = vec![
+        ("package.json", r#"{"name":"twins"}"#),
+        ("src/a/a.ts", body.as_str()),
+        ("src/b/b.ts", body.as_str()),
+    ];
+    let odd = format!(
+        "import {{ x }} from '~missing/x'\nexport function c(s: string): string {{\n  let r = ''\n{}  return r + x\n}}\nexport function d(cb: () => void): void {{ cb() }}\n",
+        "  for (const ch of s) { r += ch }\n".repeat(16)
+    );
+    files.push(("src/c/c.ts", odd.as_str()));
+    write_tree(&root, &files);
+    let report = scoped(&root, Scope::default()).unwrap();
+    let plan = rust_anything::report::markdown(&report, "twins");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let first = report.next.iter().find(|n| n.about == "src/a/").unwrap();
+    assert!(first.why.starts_with("Pick "), "{}", first.why);
+    assert!(first.why.contains(" of 3: priority"), "{}", first.why);
+    assert!(
+        first.undecided.iter().any(|u| u
+            .starts_with("Ties with `src/b/` on priority; it comes first by name order alone.")),
+        "{:?}",
+        first.undecided
+    );
+    let odd = report.next.iter().find(|n| n.about == "src/c/").unwrap();
+    assert!(
+        odd.undecided
+            .iter()
+            .any(|u| u.contains("`~missing/x` in `src/c/c.ts`")),
+        "{:?}",
+        odd.undecided
+    );
+    assert!(
+        odd.undecided
+            .iter()
+            .any(|u| u.starts_with("1 of 2 exports cannot cross the bridge as declared")),
+        "{:?}",
+        odd.undecided
+    );
+    assert_eq!(odd.look_at, ["src/c/c.ts"]);
+    assert!(
+        plan.contains("## Why these picks, and what is left to decide"),
+        "{plan}"
+    );
+    assert!(plan.contains("- `src/a/`: Pick "), "{plan}");
+}
+
+#[test]
+fn analyze_gives_byte_identical_output_whatever_order_the_files_were_written_in() {
+    use rust_anything::analyze::Scope;
+    let base = std::env::temp_dir().join(format!("ra-determinism-{}", std::process::id()));
+    let forward = base.join("forward");
+    let backward = base.join("backward");
+    write_tree(&forward, MONOREPO);
+    let reversed: Vec<(&str, &str)> = MONOREPO.iter().rev().copied().collect();
+    write_tree(&backward, &reversed);
+    let run = |root: &Path| {
+        let mut out = String::new();
+        for scope in [Scope::default(), Scope::everything()] {
+            let report = scoped(root, scope).unwrap();
+            out.push_str(&serde_json::to_string_pretty(&report).unwrap());
+            out.push_str(&rust_anything::report::markdown(&report, "mono"));
+        }
+        let w = rust_anything::whole_app::whole_app(root, &analyze(root).unwrap());
+        out.push_str(&serde_json::to_string_pretty(&w).unwrap());
+        out.replace(&root.display().to_string(), "<root>")
+    };
+    let first = run(&forward);
+    let again = run(&forward);
+    let other = run(&backward);
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(first, other);
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_warns_when_the_node_on_path_is_not_the_one_the_project_asks_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("ra-engines-cli-{}", std::process::id()));
+    let bin = base.join("bin");
+    let repo = base.join("repo");
+    write_tree(
+        &repo,
+        &[
+            (
+                "package.json",
+                r#"{"name":"pinned","engines":{"node":">= 24.16.0"}}"#,
+            ),
+            (
+                "src/a.ts",
+                "export function f(n: number): number { return n + 1 }\n",
+            ),
+        ],
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    let node = bin.join("node");
+    std::fs::write(&node, "#!/bin/sh\necho v22.23.5\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |range: &str| {
+        std::fs::write(
+            repo.join("package.json"),
+            format!(r#"{{"name":"pinned","engines":{{"node":"{range}"}}}}"#),
+        )
+        .unwrap();
+        let out = common::cli()
+            .arg("analyze")
+            .arg(&repo)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let old = run(">= 24.16.0");
+    let fine = run("^20 || >=22");
+    std::fs::remove_dir_all(&base).unwrap();
+    assert!(
+        old.contains(
+            "> **Warning:** this machine runs Node v22.23.5 and package.json `engines.node` asks \
+             for `>= 24.16.0`"
+        ),
+        "{old}"
+    );
+    assert!(!fine.contains("engines.node"), "{fine}");
 }

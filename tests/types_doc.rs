@@ -37,9 +37,14 @@ type Port = Result<String, Option<String>>;
 /// A dialect type as `bridge` takes it: refused for the reasons every language shares, else the
 /// Rust type `port.rs` declares.
 fn bridged(dialect: Result<String, String>) -> Port {
+    bridged_from(dialect, "")
+}
+
+fn bridged_from(dialect: Result<String, String>, file: &str) -> Port {
     let dialect = dialect.map_err(Some)?;
     let f = ExportedFn {
         returns: dialect.clone(),
+        file: file.to_string(),
         ..Default::default()
     };
     match js_only_reason(&f, &[]) {
@@ -50,7 +55,7 @@ fn bridged(dialect: Result<String, String>) -> Port {
 
 fn port(language: &str, source: &str) -> Port {
     match language {
-        "TypeScript" => bridged(Ok(source.to_string())),
+        "TypeScript" => bridged_from(Ok(source.to_string()), "a.ts"),
         "JavaScript" => {
             let jsdoc = source
                 .strip_prefix('{')
@@ -67,7 +72,7 @@ fn port(language: &str, source: &str) -> Port {
             }
             let (ts_type, optional) =
                 jsdoc::to_ts(jsdoc).unwrap_or_else(|| ("unknown".to_string(), false));
-            bridged(Ok(ts_type.clone())).map(|_| {
+            bridged_from(Ok(ts_type.clone()), "a.js").map(|_| {
                 param_type(&Param {
                     ts_type,
                     optional,
