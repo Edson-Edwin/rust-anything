@@ -2247,7 +2247,7 @@ pub(crate) fn diff_exact_within(
 /// recording's fingerprint covers these too (TS/JS imports, Python imports, Ruby `require_relative`).
 pub(crate) fn imported_closure(m: &Manifest, files: Vec<PathBuf>) -> Vec<PathBuf> {
     match m.language {
-        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, files),
+        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, &unit_aliases(m), files),
         crate::lang::Lang::Python => python_closure(&m.root, files),
         crate::lang::Lang::Ruby => ruby_closure(&m.root, files),
         _ => files,
@@ -3955,8 +3955,11 @@ fn workspace_env(manifest: &Manifest) -> String {
     serde_json::to_string(&packages).unwrap_or_else(|_| "{}".into())
 }
 
-/// The tsconfig `paths` of the unit's files, as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
-fn alias_env(manifest: &Manifest) -> String {
+/// The tsconfig `paths` `record`'s resolve hook applies to every import of the unit, wherever the
+/// importing file is: those of the tsconfig nearest each export's file, the first one's entry
+/// winning for a pattern, as root-relative targets. The import walk (`gate::with_local_imports`)
+/// takes the same set.
+pub(crate) fn unit_aliases(manifest: &Manifest) -> crate::ts::tsconfig::PathAliases {
     let mut entries: Vec<(String, Vec<String>)> = Vec::new();
     let files = manifest
         .exports
@@ -3969,14 +3972,26 @@ fn alias_env(manifest: &Manifest) -> String {
             crate::ts::tsconfig::PathAliases::nearest(&manifest.root, dir).entries
         {
             if entries.iter().all(|(p, _)| *p != pattern) {
-                let absolute = targets
-                    .iter()
-                    .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
-                    .collect();
-                entries.push((pattern, absolute));
+                entries.push((pattern, targets));
             }
         }
     }
+    crate::ts::tsconfig::PathAliases { entries }
+}
+
+/// [`unit_aliases`] as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
+fn alias_env(manifest: &Manifest) -> String {
+    let entries: Vec<(String, Vec<String>)> = unit_aliases(manifest)
+        .entries
+        .into_iter()
+        .map(|(pattern, targets)| {
+            let absolute = targets
+                .iter()
+                .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
+                .collect();
+            (pattern, absolute)
+        })
+        .collect();
     serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
 }
 
@@ -4006,7 +4021,7 @@ const REGISTER_JS: &str =
 
 /// Node resolve hook: bundler-style relative imports, and npm packages from
 /// `RUST_ANYTHING_RESOLVE_FROM` when the source tree has none installed.
-const RESOLVE_JS: &str = r#"
+pub(crate) const RESOLVE_JS: &str = r#"
 import { existsSync, statSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 

@@ -625,10 +625,12 @@ pub fn node_coverage(dir: &Path, m: &Manifest) -> Option<Value> {
     // `canonical`, not `canonicalize`: on Windows the latter gives `\\?\C:\...`, which no
     // `file:///C:/...` URL in the report would match.
     let root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
-    let mut files: Vec<std::path::PathBuf> = crate::gate::with_local_imports(&m.root, unit)
-        .into_iter()
-        .filter_map(|p| p.canonical().ok())
-        .collect();
+    let aliases = crate::harness::unit_aliases(m);
+    let mut files: Vec<std::path::PathBuf> =
+        crate::gate::with_local_imports(&m.root, &aliases, unit)
+            .into_iter()
+            .filter_map(|p| p.canonical().ok())
+            .collect();
     files.sort();
     files.dedup();
     let reports: Vec<Value> = std::fs::read_dir(dir)

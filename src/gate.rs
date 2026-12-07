@@ -193,13 +193,15 @@ fn files_under(path: &Path, extensions: &[&str]) -> Vec<std::path::PathBuf> {
 /// for all of them, and a recording describes all of them. Each file is listed once, by its real
 /// path: an import spelled `../q/b` from two folders, or a cycle between sibling folders, names
 /// one file however many ways it is reached. Specifiers resolve as `record`'s resolve hook
-/// resolves them: relative ones from the importing file, then tsconfig `paths` (from the tsconfig
-/// nearest the importing file), then the repository's own workspace packages by name. Type-only
-/// imports, files under `node_modules` and files outside `root` are left out.
-pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+/// resolves them ([`resolve_import`]), with the one set of tsconfig `paths` it applies to every
+/// import (`harness::unit_aliases`). Type-only imports, files under `node_modules` and files
+/// outside `root` are left out.
+pub(crate) fn with_local_imports(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    files: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let root = root.canonical().unwrap_or_else(|_| root.to_path_buf());
-    let mut aliases: std::collections::HashMap<String, crate::ts::tsconfig::PathAliases> =
-        std::collections::HashMap::new();
     // Read only when a specifier is neither relative nor an alias: most units never need it.
     let workspace: std::cell::OnceCell<Vec<(String, PathBuf)>> = std::cell::OnceCell::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -215,33 +217,13 @@ pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBu
             continue;
         };
         for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
-            let spec = import.specifier.as_str();
-            if import.type_only || spec.starts_with('/') {
+            if import.type_only {
                 continue;
             }
             let Some(dir) = file.parent() else {
                 continue;
             };
-            let found = if spec.starts_with('.') {
-                import_file(&dir.join(spec))
-            } else {
-                let rel = dir
-                    .strip_prefix(&root)
-                    .map(|d| d.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                aliases
-                    .entry(rel.clone())
-                    .or_insert_with(|| crate::ts::tsconfig::PathAliases::nearest(&root, &rel))
-                    .candidates(spec)
-                    .iter()
-                    .find_map(|base| import_file(&root.join(base)))
-                    .or_else(|| {
-                        let packages = workspace.get_or_init(|| workspace_sources(&root));
-                        workspace_targets(packages, spec)
-                            .iter()
-                            .find_map(|base| import_file(base))
-                    })
-            };
+            let found = resolve_import(&root, aliases, &workspace, dir, &import.specifier);
             let Some(found) = found.and_then(|p| p.canonical().ok()) else {
                 continue;
             };
@@ -256,32 +238,76 @@ pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBu
     seen.into_iter().collect()
 }
 
-/// The file an import's base path names, with the extensions and index files bundlers try, and
-/// a `.js` specifier read as the `.ts` file it is compiled from.
-fn import_file(base: &Path) -> Option<PathBuf> {
-    const TRIES: &[&str] = &[
-        "",
-        ".ts",
-        ".tsx",
-        ".mts",
-        ".cts",
-        ".js",
-        ".mjs",
-        ".cjs",
-        "/index.ts",
-        "/index.tsx",
-        "/index.js",
-        "/index.mjs",
-    ];
-    let js_to_ts = matches!(
-        base.extension().and_then(|e| e.to_str()),
-        Some("js" | "mjs" | "cjs")
-    );
-    TRIES
+/// The file `record`'s resolve hook loads for `spec`, imported from a file in `dir` (`resolve` in
+/// `harness::RESOLVE_JS`): tsconfig `paths` first, for every specifier, then the repository's
+/// workspace packages by name, then, for a relative or absolute specifier, the file it names (as
+/// Node resolves it) or the first of its [`source_candidates`]. What it finds outside the
+/// repository or under `node_modules` is left out by the caller.
+fn resolve_import(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    workspace: &std::cell::OnceCell<Vec<(String, PathBuf)>>,
+    dir: &Path,
+    spec: &str,
+) -> Option<PathBuf> {
+    let first = |base: &Path| source_candidates(base).into_iter().find(|p| p.is_file());
+    if let Some(found) = aliases
+        .candidates(spec)
         .iter()
-        .map(|t| PathBuf::from(format!("{}{t}", base.display())))
-        .chain(js_to_ts.then(|| base.with_extension("ts")))
-        .find(|p| p.is_file())
+        .find_map(|base| first(&root.join(base)))
+    {
+        return Some(found);
+    }
+    let path = if spec.starts_with('.') {
+        dir.join(spec)
+    } else if spec.starts_with('/') {
+        PathBuf::from(spec)
+    } else {
+        let packages = workspace.get_or_init(|| workspace_sources(root));
+        return workspace_targets(packages, spec)
+            .iter()
+            .find_map(|base| first(base));
+    };
+    if path.is_file() {
+        Some(path)
+    } else {
+        first(&path)
+    }
+}
+
+/// What `record`'s resolve hook appends to a path that names no file (`suffixes` in
+/// `harness::RESOLVE_JS`), after trying the path itself, with a `.js` ending taken off first.
+const SOURCE_SUFFIXES: [&str; 8] = [
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".js",
+    ".mjs",
+    "/index.ts",
+    "/index.mts",
+    "/index.js",
+];
+
+/// The endings `record`'s resolve hook tries in place of `.mjs`, `.cjs` and `.jsx`, after the path
+/// itself.
+const SOURCE_REPLACEMENTS: [(&str, &str); 3] = [("mjs", "mts"), ("cjs", "cts"), ("jsx", "tsx")];
+
+/// The files `record`'s resolve hook tries for a path, in its order (`sourceCandidates`).
+fn source_candidates(path: &Path) -> Vec<PathBuf> {
+    let text = path.to_string_lossy();
+    for (from, to) in SOURCE_REPLACEMENTS {
+        if let Some(stem) = text.strip_suffix(&format!(".{from}")) {
+            return vec![path.to_path_buf(), PathBuf::from(format!("{stem}.{to}"))];
+        }
+    }
+    let stem = text.strip_suffix(".js").unwrap_or(&text);
+    std::iter::once(PathBuf::from(stem))
+        .chain(
+            SOURCE_SUFFIXES
+                .iter()
+                .map(|suffix| PathBuf::from(format!("{stem}{suffix}"))),
+        )
+        .collect()
 }
 
 /// The repository's own packages by name, each with the folder its source starts in (`src/`
@@ -322,7 +348,11 @@ fn source_files(manifest: &Manifest) -> Vec<PathBuf> {
         manifest.language.extensions(),
     );
     if manifest.language == crate::lang::Lang::Ts {
-        files = with_local_imports(&manifest.root, files);
+        files = with_local_imports(
+            &manifest.root,
+            &crate::harness::unit_aliases(manifest),
+            files,
+        );
     }
     if manifest.language == crate::lang::Lang::C {
         let ported: Vec<&str> = manifest.exports.iter().map(|f| f.name.as_str()).collect();
@@ -4004,7 +4034,9 @@ mod tests {
     fn walked(dir: &Path, unit: &str) -> Vec<String> {
         use crate::walk::Canonical;
         let root = dir.canonical().unwrap();
-        super::with_local_imports(dir, vec![dir.join(unit)])
+        let unit_dir = unit.rsplit_once('/').map_or("", |(d, _)| d);
+        let aliases = crate::ts::tsconfig::PathAliases::nearest(dir, unit_dir);
+        super::with_local_imports(dir, &aliases, vec![dir.join(unit)])
             .iter()
             .map(|p| {
                 p.strip_prefix(&root)
@@ -4092,6 +4124,173 @@ mod tests {
                 "projects/core/src/mask.ts",
             ]
         );
+    }
+
+    /// Review of the Maskito port: the walk tried other files than `record`'s resolve hook, so a
+    /// file the recording loaded (`./Comp.js` for `Comp.tsx`, `./x.mjs` for `x.mts`) was not in the
+    /// fingerprint, and editing it never made the recording stale.
+    #[test]
+    fn the_import_walk_tries_the_files_record_tries() {
+        let dir = crate::app::temp_dir("gate-walk-candidates").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@x/*": ["src/alias/*"]}}}"#,
+        );
+        for (file, export) in [
+            ("src/a.mts", "a"),
+            ("src/m.mts", "m"),
+            ("src/m.ts", "m"),
+            ("src/c.cts", "c"),
+            ("src/v.tsx", "v"),
+            ("src/dir/index.mts", "d"),
+            ("src/e.js", "e"),
+            ("src/e.ts", "e"),
+            ("src/alias/x.js", "x"),
+            ("src/alias/x.ts", "x"),
+        ] {
+            write(file, &format!("export const {export} = 1\n"));
+        }
+        write(
+            "src/lib.ts",
+            "import { a } from './a.js'\n\
+             import { m } from './m.mjs'\n\
+             import { c } from './c.cjs'\n\
+             import { v } from './v.jsx'\n\
+             import { d } from './dir'\n\
+             import { e } from './e.js'\n\
+             import { x } from '@x/x.js'\n\
+             export const f = () => a + m + c + v + d + e + x\n",
+        );
+        let files = walked(&dir, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // `./e.js` is a file, which Node loads as it is; an alias target goes through the
+        // candidates at once, where `x.ts` comes before `x.js`; `./m.mjs` is never `m.ts`.
+        assert_eq!(
+            files,
+            [
+                "src/a.mts",
+                "src/alias/x.ts",
+                "src/c.cts",
+                "src/dir/index.mts",
+                "src/e.js",
+                "src/lib.ts",
+                "src/m.mts",
+                "src/v.tsx",
+            ]
+        );
+    }
+
+    /// The candidates are the resolve hook's, read from its own text: a change to one list that
+    /// is not made to the other fails here.
+    #[test]
+    fn the_walk_candidates_are_the_resolve_hooks() {
+        let js = crate::harness::RESOLVE_JS;
+        let suffixes: Vec<String> = super::SOURCE_SUFFIXES
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect();
+        let line = format!("const suffixes = [{}]", suffixes.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        let froms: Vec<&str> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, _)| *from)
+            .collect();
+        let pattern = format!("path.match(/\\.({})$/)", froms.join("|"));
+        assert!(js.contains(&pattern), "{pattern}\n{js}");
+        let map: Vec<String> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, to)| format!("{from}: '{to}'"))
+            .collect();
+        let line = format!("{{ {} }}[exact[1]]", map.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        assert!(
+            js.contains("const stem = path.replace(/\\.js$/, '')"),
+            "{js}"
+        );
+        assert!(
+            js.contains("return [stem, ...suffixes.map(suffix => stem + suffix)]"),
+            "{js}"
+        );
+    }
+
+    /// The recorder applies the unit's tsconfig `paths` to every import, wherever the importing
+    /// file is; the walk took them from the tsconfig nearest each file, so a library folder with
+    /// a tsconfig of its own resolved its imports elsewhere.
+    #[test]
+    fn the_import_walk_applies_the_units_paths_to_every_import() {
+        let dir = crate::app::temp_dir("gate-walk-unit-paths").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "adapter/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["libs/*"]}}}"#,
+        );
+        write(
+            "libs/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["elsewhere/*"]}}}"#,
+        );
+        write(
+            "adapter/main.ts",
+            "import { a } from '@lib/a'\nexport const f = () => a\n",
+        );
+        write(
+            "libs/a.ts",
+            "import { b } from '@lib/b'\nexport const a = b\n",
+        );
+        write("libs/b.ts", "export const b = 1\n");
+        write("elsewhere/b.ts", "export const b = 2\n");
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["adapter/main.ts", "libs/a.ts", "libs/b.ts"]);
+    }
+
+    /// What the walk finds outside the repository (by `../`, by an absolute path or through a
+    /// link) or under `node_modules` is neither listed nor read for further imports, while an
+    /// absolute import inside the repository is followed, as `record` follows it.
+    #[test]
+    fn the_import_walk_leaves_out_node_modules_and_what_is_outside_the_repository() {
+        let dir = crate::app::temp_dir("gate-walk-outside").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = dir.join("repo");
+        write(
+            "outside.ts",
+            "import { o2 } from './outside2'\nexport const o = o2\n",
+        );
+        write("outside2.ts", "export const o2 = 1\n");
+        write("far.ts", "export const far = 1\n");
+        write("repo/node_modules/dep/index.ts", "export const n = 1\n");
+        write("repo/src/abs.ts", "export const abs = 1\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.ts"), repo.join("src/link.ts")).unwrap();
+        let absolute = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        write(
+            "repo/src/lib.ts",
+            &format!(
+                "import {{ o }} from '../../outside'\n\
+                 import {{ n }} from '../node_modules/dep/index.ts'\n\
+                 import {{ abs }} from '{}'\n\
+                 import {{ far }} from '{}'\n\
+                 import {{ k }} from './link'\n\
+                 export const f = () => o + n + abs + far\n",
+                absolute(&repo.join("src/abs.ts")),
+                absolute(&dir.join("far.ts")),
+            ),
+        );
+        let files = walked(&repo, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["src/abs.ts", "src/lib.ts"]);
     }
 
     #[test]

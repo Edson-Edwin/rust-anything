@@ -67,8 +67,10 @@
   literal, or moved below a `{` by rustfmt, exempted nothing and the check failed as if there were
   no mark.
 - `gate`'s `size`, the recording's fingerprint and coverage walk a TS/JS unit's imports the way
-  `record` resolves them: through tsconfig `paths` (from the tsconfig nearest each file) and the
-  repository's workspace packages by name, and list each file once by its real path. Before, they
+  `record` resolves them: through the tsconfig `paths` it applies to every import (those nearest the
+  unit's files), the repository's workspace packages by name, and the files its resolve hook tries
+  (`./x.js` for `x.mts` or `x.tsx`, `./x.mjs` for `x.mts`, `./dir` for `dir/index.mts`, an absolute
+  path inside the repository), and list each file once by its real path. Before, they
   followed relative imports only and kept each as spelled: two folders that import each other gave
   809 entries for three files, so `size` counted their lines hundreds of times, and an adapter that
   imports its library through `paths` (maskito's `@maskito/kit`) counted 462 lines against the
