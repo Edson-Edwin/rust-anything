@@ -201,6 +201,70 @@ fn the_cli_starts_an_app_once_and_check_fails_until_done() {
 }
 
 #[test]
+fn the_cli_check_names_a_spec_md_it_cannot_read_instead_of_calling_the_app_done() {
+    let root = temp("unreadable");
+    let app = root.join("greet");
+    spec::new_app(&app, None).unwrap();
+    write(&app.join("src/main.rs"), GREETER);
+    spec::approve(&app, &[]).unwrap();
+    let check = |json: bool| {
+        let mut cmd = common::cli();
+        cmd.args(["spec", "check"]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.arg(&app).output().unwrap()
+    };
+    let done = check(false);
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+
+    let spec_md = app.join(spec::SPEC);
+    let text = std::fs::read_to_string(&spec_md).unwrap();
+    let asked = format!("{text}\n- [ ] Should it greet in French?\n");
+    write(&spec_md, &asked);
+    let open = check(false);
+    assert_eq!(open.status.code(), Some(1), "{open:?}");
+    let stdout = String::from_utf8_lossy(&open.stdout);
+    assert!(stdout.contains("Should it greet in French?"), "{stdout}");
+
+    std::fs::remove_file(&spec_md).unwrap();
+    let missing = check(false);
+    assert_eq!(
+        missing.status.code(),
+        Some(0),
+        "no SPEC.md, no open question"
+    );
+
+    let latin1 = [asked.as_bytes(), b"Made at the Caf\xe9.\n".as_slice()].concat();
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(asked.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    for bytes in [latin1, utf16] {
+        std::fs::write(&spec_md, &bytes).unwrap();
+        let refused = check(false);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("SPEC.md is not UTF-8"), "{stderr}");
+        assert!(stderr.contains("save it as UTF-8"), "{stderr}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+    }
+    let refused = check(true);
+    let json: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let message = json["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("SPEC.md is not UTF-8"), "{json}");
+    assert!(json.get("done").is_none(), "{json}");
+
+    std::fs::remove_file(&spec_md).unwrap();
+    std::fs::create_dir(&spec_md).unwrap();
+    let unreadable = check(false);
+    assert_eq!(unreadable.status.code(), Some(2), "{unreadable:?}");
+    let stderr = String::from_utf8_lossy(&unreadable.stderr);
+    assert!(stderr.contains("cannot read"), "{stderr}");
+    assert!(stderr.contains("SPEC.md"), "{stderr}");
+}
+
+#[test]
 fn new_quotes_a_folder_with_a_space_in_its_next_step() {
     let root = temp("space");
     let app = root.join("my tool");

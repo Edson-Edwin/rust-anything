@@ -355,6 +355,26 @@ pub struct CheckOutcome {
 
 pub fn open_questions(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join(SPEC)).unwrap_or_default();
+    questions_in(&text)
+}
+
+/// The open questions `spec check` counts: none when `SPEC.md` is missing, and an error naming it
+/// when it cannot be read, as `known-diffs.jsonl` is read.
+fn read_open_questions(dir: &Path) -> Result<Vec<String>> {
+    let path = dir.join(SPEC);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+            path.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    Ok(questions_in(&text))
+}
+
+fn questions_in(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| {
             // Markdown writes an unchecked task item with `-`, `*` or `+` (#1764).
@@ -533,7 +553,7 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
             approved.total,
         )
     });
-    let open = open_questions(&dir);
+    let open = read_open_questions(&dir)?;
     let names_of = |standing: Standing| -> Vec<&str> {
         cases
             .iter()

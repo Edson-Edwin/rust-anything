@@ -3696,6 +3696,12 @@ mod tests {
                 Some("rust-anything app record rust/slug -- <command that runs the original>"),
             ),
             (
+                "no recorded cases in app/rust/app-cases: run `rust-anything app record app -- <command>` first",
+                "no_recording",
+                false,
+                Some("rust-anything app record rust/slug -- <command that runs the original>"),
+            ),
+            (
                 "no rust-anything.json in app/rust/app-cases: run `rust-anything app record app -- <command>` first, or pass --build",
                 "no_recording",
                 false,
