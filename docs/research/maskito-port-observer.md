@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 2026-12-07), plus a message the porting session sent the observer at 01:59 (marked as reported where the transcript has not yet been read). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `c1370e74` (02:00:16, 2026-12-07), plus two messages the porting session sent the observer (01:59 and 02:21 UTC). Items known only from those messages are marked "reported". This is the final version; events after 02:00 (final regex engine vendored, quiet-machine bench, commit) were not observed. Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -119,7 +119,12 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
 | 01:46:20–01:46:36 | `762acdaa`, `d6d27010` | Probe with two folders importing each other through `../`: `809 files; longest 4094` (confirms the duplicate-path count in F20). |
 | 01:46:15–01:46:28 | `69a60101`, `64b617f8` | jsre vs Node on maskito's hot regex calls: e.g. `exec /^[\,\б\ю\.]/ on ""` 5.8 ns vs 15.1 ns; `exec /^([\−\-...])?(.*)/` 48.7 ns vs 46.1 ns. |
 | 01:48:41–01:54:11 | `1dbf0b4f`…`ae0b1614` | Writes the new import walk in `src/gate.rs` (one entry per canonical path, tsconfig aliases and workspace packages) and starts its tests. |
+| 01:54:50–01:55:06 | `e4482210`, `0f6fe08c` | Plants three mutants of the new walk; "Each planted mutant fails the test meant to catch it" (`the_import_walk_lists_each_file_once_by_its_real_path`, `the_import_walk_follows_tsconfig_paths_and_workspace_packages`, `a_recording_of_the_old_import_walk_does_not_stand_for_files_it_never_covered`). |
+| 01:57:43 | `518c8d46` | `gate`: `pass size 9829 lines of Rust for 5857 lines of TypeScript/JavaScript (1.7x)`; `FAIL recording projects/rust-adapter/src/maskito.ts imports 175 files through tsconfig paths or workspace packa[ges]...` (the old recording never covered them). |
+| 01:58:09–01:58:11 | `5ea54176`, `a213e001` | Re-record 1.9 s: "the fingerprint now covers 176 files, and the 16,256 cases are byte-identical to before". |
+| 01:58:31 | `c2efb2cd` | `gate` re-run passes every check (`comparison: exact`, 3 `recorded-literal` escape hatches noted). Adds CHANGELOG, pitfall and STATUS entries. |
 | (reported 01:59) | message | Porting session reports: walk fixed to list files once by canonical path and to resolve tsconfig `paths` and workspace packages; `recorded-from.json` gains `closure: 2`; re-record (1.9 s, byte-identical `cases.jsonl`); `gate` passes every check: behavior 16256/16256, batch 80/80, held-out 526 fresh + 450 perturbed; size 9829 Rust / 5857 TS (1.7x). Not yet verified in the transcript. |
+| (reported 02:21) | message | F4 answered (record from the `.ts` works; four recordings, bundle/`.ts` x Node 22/24, byte-identical); F21 acted on (write-failure tests skip as root; Java CLI tests fail because the container sets `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS` and a POSIX locale; one upstream test inconsistency fixed); F22 acted on (`gate` names marks on lines with no code); F20 follow-up (workspace packages only when no alias resolves). Remaining: final regex engine, quiet-machine bench with Node 24, commit. |
 
 ## 2. Friction log
 
@@ -195,7 +200,12 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
   known whether the hook would have worked for maskito (its tsconfig extends `@taiga-ui/tsconfig`).
   A bundle also means a later edit to maskito's source is not seen by the recording's fingerprint
   unless the bundle is rebuilt.
-- **Category**: unclear docs (tentative).
+- **Category**: unclear docs.
+- **Resolution (reported 02:21)**: the porting agent recorded four ways (esbuild bundle and `.ts`, each
+  under Node 22.23.5 and Node 24.22.3); all four `cases.jsonl` were byte-identical (16,256 cases), so
+  `record` straight from the `.ts` works for maskito through the tsconfig `paths` hook, and the bundle
+  was never needed. This also answers part of F1 for this unit: the recording does not differ between
+  the two Node versions.
 - **Proposal**: in `skills/rust-anything/languages/typescript.md`, say in the `record` section that
   tsconfig `paths` aliases are resolved by the driver and when a bundle is still needed; if `--module`
   points at a bundle, have `record` say that the fingerprint covers the unit's `.ts`, not the bundle, and
@@ -521,7 +531,7 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
   entries for 3 files ("each `../` spelling a new file until PATH_MAX"), i.e. `size` could be passed by
   counting one file hundreds of times. `docs/pitfalls.md` already had "Coverage listed one file three
   times" fixed in the coverage report only.
-- **Resolution (reported)**: the walk lists each file once by canonical path and resolves tsconfig
+- **Resolution (verified 01:55–01:58, `0f6fe08c`, `518c8d46`, `5ea54176`, `c2efb2cd`)**: the walk lists each file once by canonical path and resolves tsconfig
   `paths` and workspace packages as `record`'s resolve hook does; `recorded-from.json` gains
   `closure: 2`, and an older recording is checked with the old walk and asked to re-record naming the
   files it never covered; "tests go red on three planted mutants". On maskito: 9829 Rust / 5857 TS
@@ -550,6 +560,14 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
   look permission-based (the session runs as root, `id -u` was checked at 01:14:03).
   The run did catch two real regressions from the agent's change (Go/Java `wire.rs`, CLI help snapshot).
 - **Category**: environment + slow step.
+- **Resolution (reported 02:21)**: the three tests that need a write to fail now probe whether a
+  read-only file or folder refuses writes and skip with a message when it does not (root). The two Java
+  CLI tests fail because the container sets `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` (the JVM prints
+  "Picked up ..." on stderr, which the replay compares) and the locale is POSIX; with both unset and
+  `LANG=C.UTF-8` they pass, now written in `docs/STATUS.md` ("Where the tests run"). One more
+  pre-existing failure (`tests/missing_crate.rs`
+  `app_wire_and_lift_name_a_folder_with_no_front_door_once`) was an upstream inconsistency with a unit
+  test changed in a review; the test was given a recording so it checks the message where it applies.
 - **Proposals**: tests that rely on a write failing skip (with a message) when running as root;
   a `scripts/test-affected.sh` or documented subset (`--test native --test loop --test app` for codegen
   changes); a known-failures list for the cloud image in `docs/STATUS.md`, so an agent does not have to
@@ -564,6 +582,10 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
 - **Category**: unclear error message.
 - **Proposal**: when a flagged line has a `recorded-literal:` comment on the line above, say so ("the
   mark must be on the same line"), in `src/gate.rs` where literals are reported.
+- **Resolution (reported 02:21)**: `gate`'s literals line now names each `// recorded-literal:` comment
+  on a line with no code ("2 `// recorded-literal:` comments sit on lines with no code and exempt
+  nothing, as a marker exempts only the line it is on: src/port.rs:1, src/port.rs:5"), with a test that
+  goes red without it.
 
 ### F18 (update)
 - 01:39:43 (`cefa8fe2`): the vendored engine needed `#[allow(dead_code, clippy::enum_variant_names)]`
@@ -616,23 +638,82 @@ Coverage so far: events from the first (22:48:27) up to `ae0b1614` (01:54:11, 20
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
-## 4. Top improvements (running ranking)
-1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
-   (F7), usable as a dependency, which needs F18.
-2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6).
-3. Merge the five rust-anything changes made on the porting branch, each with a test that fails
-   without it: lone surrogates in recorded errors (F3), markers on the binary wire (F15), batches with
-   `Vec<u16>` and marker parameters (F11/F17), `diff` watchdog (F12), import walk for size and
-   fingerprint (F20).
-4. One import walker for `record`, `gate` size, the fingerprint and `analyze`, and a size line that
-   shows what it counted (F20). A miscount nearly became a waiver request to the user.
-5. Let the cheat guard scan path dependencies instead of refusing them (F18).
-6. `bench`: Node version check, load check, port-only timing, instruction-count mode (F16, F1).
-7. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
-   per-group mismatch examples / `diff --group` (F8, F10, F14).
-8. Save the record command (+ Node version, TZ) and `record --again`; a session-state note an agent can
-   reread after compaction (F13, F1, F5).
-9. Keep adapter validation in the JS glue (F9).
-10. Test-suite hygiene for agents: root-safe tests, an affected-subset script, a known-failures list (F21).
-11. `refresh --no-batch`, allocator not tied to batches (F11, F17); faster dev loop (F19); clearer
-    `recorded-literal` placement message (F22); tsconfig aliases in the TS guide (F4); MCP server (F2).
+## 4. Final summary
+
+### The port in numbers (observed unless marked)
+- maskito `@maskito/core` + `@maskito/kit` 5.6.1 behind a 589-line plain-data adapter, bridged as one
+  napi unit with 12 exports; port ~9,800 lines of Rust (of which ~5,500 the port proper, the rest a
+  vendored V8-compatible regex engine written by a sub-agent).
+- Recording: 16,256 cases (2,630 generated + 13,626 curated from maskito's documented masks),
+  1.9 s to record, 0.6 s to diff. `diff`: 16,256/16,256 exact, regex error messages included.
+  `gate`: every check passes, including the held-out step (reported: 526 fresh + 450 perturbed inputs)
+  and the batch (80/80).
+- Speed: provisional only (the agent's own bench at 01:36 ran on Node 22 at load 14 on 4 cores):
+  number `transform` 120.0 µs → 14.8 µs (8.1x), date `transform` 9.4 → 7.5 µs (1.25x); small parse
+  calls were slower than JS at the first `bench` (00:25). A quiet-machine bench with Node 24 was still
+  to come at the time of the last observed event.
+- Time: about 3 h 15 min from the task (22:48) to a passing `gate` (01:58), with ~8 context
+  compactions of the main agent.
+
+### What the port changed in rust-anything (on the porting branch, each with a test that fails without it)
+1. TS recorder and shadow: lone surrogates in thrown messages become U+FFFD instead of breaking every
+   reader of the recording (F3).
+2. Binary wire: `$bigint`/`$date`/`$map`/`$set`/bytes markers cross both ways (F15); the shared
+   template stayed correct for Go/Java after the full suite caught a regression.
+3. Batches: `Vec<u16>` results, JSON-marked structured parameters, lone-surrogate items refused instead
+   of silently replaced (F11/F17).
+4. `diff`: per-case watchdog that stops a looping port and names the case (F12).
+5. `gate` size, the fingerprint and coverage: one import walk that follows tsconfig `paths` and
+   workspace packages and counts each file once (F20); `recorded-literal` placement message (F22);
+   root-safe tests and documented container quirks (F21).
+
+### Final top 10 (impact x frequency across real ports, observed cost in brackets)
+1. **A shared JS-semantics runtime crate for TS ports** (F7). UTF-16 strings with `String.prototype`,
+   `GetSubstitution`, Number/BigInt printing and parsing, `Date` math, JS error kinds. [~1,500 lines
+   written by hand before the first maskito function, and later the profile's hot spots.] Every TS
+   port of string-heavy code needs a subset; Prettier, Fuse.js and vercel/ms each rebuilt parts.
+   Needs item 5 to be usable as a dependency.
+2. **First-class `RegExp`: cross the bridge as data, and a V8-compatible engine** (F6). [A sub-agent
+   spent ~2.5 hours re-implementing V8's regex parser, compiler and matcher from V8 sources.] `jsre`
+   and its oracle (random, dense, maskito-derived, full-BMP case folding; 0 differences on 200,000+
+   cases) are a ready candidate. Any library that builds regexes from user data hits this.
+3. **Merge the five tool fixes above** with their tests. Three were generated-glue bugs that any TS
+   unit with emoji, BigInt/Date results or UTF-16 batches would hit; the other two were checks that
+   measured the wrong thing (a hang with no output; a size count and fingerprint that missed 175
+   files).
+4. **One import walker for every question about "the original's files"** (F20, with F4): `record`'s
+   resolve hook, `gate` size, the fingerprint, coverage and `analyze`. A miscount almost became a
+   waiver request to the user; a check's failure line should show what it counted.
+5. **Let the cheat guard scan path dependencies instead of refusing them** (F18). [Vendoring plus
+   `#[allow(dead_code, ...)]` to pass clippy.] Blocks items 1 and 2 as shared crates.
+6. **Input shaping and insight into the recording** (F8, F10, F14). One generator configured for
+   `record`, `fuzz` and held-out; a post-record summary (throw share, top errors per function);
+   `cases --stats`; examples per difference group and `diff --group`. [Hand-written Python over
+   `cases.jsonl` four times; a custom replay script because `last-diff.json` keeps 20 mismatches.]
+7. **`bench` that cannot mislead** (F16, F1). Check the load average and the Node version against
+   the project's `engines.node`, name both in the output, add a port-only column and an
+   instruction-count mode. [The first advice blamed the crossing when the port itself was slow; the
+   agent's own numbers were taken on the wrong Node at load 14.]
+8. **Remember how a recording was made** (F13, F1, F5): save the `record` command, Node version, TZ
+   and locale in `recorded-from.json`, add `record --again`. [The agent twice grepped its own session
+   log after a compaction to recover flags.]
+9. **Keep adapter validation in the JS glue** (F9). [The agent ported its own adapter's 600 lines of
+   input checks and messages.] A documented adapter shape with a guard section the glue runs before
+   calling Rust would shrink the port to the library.
+10. **An agent-friendly dev loop for rust-anything itself** (F19, F21, F5): debug-build loop or
+    templates read from disk, a test subset per area, root-safe tests and a known-environment list,
+    and short docs in place of reading `src/harness.rs`/`src/fuzz.rs` (46 KB `docs/STATUS.md` read at
+    the start). [~10 min of release rebuilds, ~20 min full test runs, ~8 compactions.]
+
+Also worth doing, smaller: `refresh --no-batch` and an error that says how to drop a batch (F11);
+mimalloc not tied to batches (F17); say in the TS guide that tsconfig aliases are resolved (F4);
+make the MCP server available in cloud sessions (F2).
+
+### What worked well, in one paragraph
+`analyze` (0.09 s on 298 files) and `bridge` (a clean 12-export scaffold in a second) needed no
+correction; `record` and `diff` were fast enough (1.9 s and 0.6 s for 16,256 cases) that the agent
+iterated freely; `diff`'s grouped output named every remaining difference precisely, from the first
+run at 2,537/2,630 to 16,256/16,256; `bench` refused to count functions whose cases did not match;
+and the repository's own discipline (pitfalls, red-without-fix tests, decisions checked before
+changing a pinned test, base-commit worktrees to separate regressions from the environment) carried
+over to an agent working under time pressure.
