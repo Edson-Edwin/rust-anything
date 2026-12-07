@@ -13,11 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `26808b65` (00:51:03 on 2026-12-07).
-**At 00:43:40 the port matched 16,256/16,256 recorded cases** ("comparison: exact"), 1 h 55 min
-after the task began, once the subagent's V8-exact regex engine (`jsre`) was vendored into the
-crate. Since then the agent has been working on speed (callgrind instruction counts, caches) and
-has extended rust-anything's batch codegen to return UTF-16. `gate` has not run.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `d0916cce` (01:25:16 on 2026-12-07).
+The port has matched 16,256/16,256 recorded cases since 00:43:40. From 00:51 the agent has been
+changing rust-anything itself for what the port surfaced (UTF-16 batch results, a `diff` watchdog,
+pitfall and STATUS entries) and speeding up the port and the regex engine. `gate` has not run;
+clippy findings in the port were being cleaned at 01:10 "so `gate` can pass".
 
 ## 1. Step ledger
 
@@ -103,6 +103,15 @@ has extended rust-anything's batch codegen to return UTF-16. `gate` has not run.
 | 00:45:49–00:46:44 | `1061181a`, `30f804d3` | Per-thread cache of compiled pattern sets keyed by the params: `parseNumber` 160.7M → 114.4M (−29%); still 16256/16256 | 3 | 0:55 | I8 |
 | 00:46:11 | `8a5573fd` | **Seventh compaction** | – | – | I18 |
 | 00:47:39–00:51:01 | `f79745b0`…`edee749e` | Extend rust-anything's batch generator to `Vec<u16>` results (joined `Utf16String`), restore the `transform:value` batch, check 50 items and a lone-surrogate result against per-item calls; mimalloc comes back with the batch | ≈10 | 3:22 | fixes I19 by hand |
+| 00:51:12–00:56:04 | `aed4f089`…`5c25ab5c` | Tests for the batch change: an existing test pinned the old behaviour ("a lone-surrogate item silently became U+FFFD"), checked against DECISIONS first; three integration tests and a generator unit test, each checked red; batch docs and `--batch` help text updated | ≈20 | 4:52 | **yes** (what I19 asked for, done by the agent) |
+| 00:55:34 | `bb043b18` | **Eighth compaction** | – | – | I18 |
+| 00:56:29–01:08:15 | `70b99a88`…`3ebe83b1` | Add a per-case watchdog to `diff` in rust-anything ("a looping port currently hangs it with no hint of which case") and a test that plants a port looping on one input: `diff_stops_a_port_that_loops_on_one_case_and_names_it`, red then green | ≈25 | 11:46 | **yes** (I26, done by the agent) |
+| 00:59:20–01:03:40 | `788447fa`…`38d8a13f` | (subagent) per-pattern cost table on the real maskito workload: compile 165 instructions per call, exec ≈9,600 instructions for `/^[\,\б\ю\.]/` on an empty string; compile down to 76 after caching, exec unchanged | ≈6 | – | I32 |
+| 01:08:15–01:11:15 | `3ebe83b1`…`f9af91eb` | Pitfall entries for what maskito surfaced; clean clippy findings in the port "so `gate` can pass"; `diff`: "16256/16256 cases match" in 0.585 s | ≈12 | 3:00 | **yes** |
+| 01:12:13–01:13:59 | `7f2d22b0`, `43c48b95` | Full rust-anything test suite in the background while updating `docs/STATUS.md`: "1822 passed; 2 failed" (`enable::tests::a_failed_write_puts_back_the_files_already_written`, `app::tests::a_failed_put_back_names_where_each_recording_is`) | 3 | 1:46 | to be seen (struggle side) |
+| 01:14:34 | `2bf18245` | **Ninth compaction** (the regex subagent's) | – | – | I18 |
+| 01:15:06–01:15:08 | `c9e846c3`, `3ba82370` | Node CPU profile of one `parseDate` call through the generated glue: "7228 ns … 52.6 wireCall index.cjs:166, 17.1 enc index.cjs:13, 8.3 wDyn, 3.4 wJson, 2.9 rDyn, 2.5 revive": the JS side of the crossing, with its JSON codec, is a large share of the call | 2 | 0:02 | I8, I29 |
+| 01:15:24–01:25:16 | `1ebf17fb`…`d0916cce` | (subagent) speeds up `jsre`: a `search_simple` fast path, a hand-written `hot.py` over `callgrind --dump-instr=yes` to read per-instruction costs of `jsre::vm::search_vm`; the main agent reads maskito's `generate-mask-expression.ts` again | ≈25 | ≈10 | I32 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -236,6 +245,9 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   validates and rebuilds them per call too: "15% to validating params" in the `parseDate` profile,
   and the regexes the options build are rebuilt each time. A compile-once handle removes exactly
   this per-call work on both sides.
+- **Also observed (01:15:08, `3ba82370`)**: a Node CPU profile of one `parseDate` call through the
+  glue: "7228 ns … 52.6 wireCall, 17.1 enc, 8.3 wDyn, 3.4 wJson, 2.9 rDyn, 2.5 revive": encoding the
+  params object (with a `$date` marker) on every call is a visible share of the JS side.
 - **Where**: `src/codegen.rs`, `src/codegen_tswire.rs`, `src/js.rs` helpers.
 - **Effort**: M. **Expected**: per-call overhead from "parse params every call" to one map lookup;
   likely the difference between "slower than JS" and "10x faster" for maskito-like libraries.
@@ -392,6 +404,9 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   which costs a re-reading pass of ≈10–20 calls.
 
 ### I19. UTF-16 strings across the bridge as a mode
+- **Status (observed 00:47–00:56)**: the porting agent extended the batch generator to `Vec<u16>`
+  results itself, with tests and doc changes, which also brought mimalloc back. The general
+  `--strings utf16` mode for parameters is still open.
 - **Observed**: the agent checked whether napi's `Utf16String` can carry parameters (`60c8afc1`,
   `647f44f5`), how `Wire::Units` is used (`fda65969`: only a `Vec<u16>` *return* maps to it) and
   whether batches handle UTF-16 (`85f954c0`). maskito indexes everything in UTF-16 units and
@@ -526,6 +541,9 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   crossing and option construction (I8) will.
 
 ### I26. `diff` with a per-case watchdog, and engine limits as their own category
+- **Status (observed 00:56–01:08)**: the porting agent implemented the watchdog part in
+  rust-anything itself, with the test `diff_stops_a_port_that_loops_on_one_case_and_names_it`
+  (`3ebe83b1`: "Red then green"). The engine-limit category is still open.
 - **Observed**: the first `diff` (00:03:18) never returned; the tool call hit its 600 s limit
   (`32272205`) and the agent concluded (`9957402a`): "`diff` has no per-case timeout or progress for
   in-process calls". It then wrote `findhang.cjs` to find the case by running them one by one. The
@@ -637,6 +655,22 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: the speed phase starts from a ranked list instead of three hand-made profilers;
   instruction counts give stable numbers on a busy machine.
 
+### I33. The improvements a port forces should flow back without stalling the port
+- **Observed**: in this session the porting agent changed rust-anything five times for what maskito
+  exposed: the recorder's lone-surrogate messages (23:09), the wire's markers in both directions
+  (00:22, 00:35), UTF-16 batch results (00:47–00:56), and the `diff` watchdog (00:56–01:08), each with
+  a test checked red, plus pitfall and STATUS entries. That is the repository's discipline working,
+  and it is also about 45 minutes of the session spent outside the port, with the CLI rebuilt in
+  release mode five times (1:47 to 2:59 each).
+- **Proposal**: (a) a faster CLI build for this loop (a `dev-opt` profile with `opt-level=1`, or the
+  skill saying a debug build is enough for `refresh`/`diff`); (b) `rust-anything report-gap`, which
+  writes the minimal failing case (crate, case, command, output) as an issue draft, so a porting
+  agent can hand the fix to a separate session instead of interrupting the port; (c) count such gaps
+  per real-world port in `docs/real-world.md` as a quality metric of the tool.
+- **Where**: `Cargo.toml` profiles, a small new command, docs. **Effort**: S–M.
+- **Expected**: the port and the tool fix proceed in parallel; the 45 minutes stop blocking the
+  port's own progress.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -669,7 +703,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:51.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 01:25.
 
 | Rank | Idea | Why |
 |---:|---|---|
@@ -677,14 +711,14 @@ Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:
 | 2 | I21 declared domain + domain cost | decided that a V8 regex parser was needed; much of the 2 hours to 100% went there |
 | 3 | I8 compile-once handles | the port rebuilds params and regex sets per call; a per-thread cache by hand gave −29% |
 | 4 | I29 `bench --explain` (+ I32 counts) | hand-made profilers, instruction counts and regex-call counters were needed to find what to speed up |
-| 5 | I26 `diff` watchdog + engine-limit category | S–M; the first diff hung for 10 minutes |
+| 5 | I26 engine-limit category (watchdog now done by the agent) | the remaining half; stack-overflow results still meet the port as surprises |
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
 | 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
-| 8 | I19 UTF-16 batches (+ I30 allocator for all) | the agent is extending batch codegen itself to get the speed feature and mimalloc back |
-| 9 | I18 context budget (+ I27 repeatable recording) | seven compactions in two hours |
+| 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
+| 9 | I18 context budget (+ I27 repeatable recording) | nine compactions in 2 h 40 min (some the subagent's) |
 | 10 | I24 run-time census | answers I21's scope question from one `record` |
 
-Also strong: I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
+Also strong: I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
 inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
 TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I4 (`--from-tests --through`), I17 (errors
 with paths), I20 (path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5,
