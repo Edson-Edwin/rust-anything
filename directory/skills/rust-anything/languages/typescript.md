@@ -69,12 +69,16 @@ helpers live in `src/js.rs`, and in `src/utf16.rs` when the unit works with stri
   resolved through `baseUrl` with no `paths`. Then record from the build with
   `--module dist/x.mjs`, or pass `--node-arg=--import=tsx`. `record` runs that file, while
   staleness is judged on the TS sources: rebuild it before every `record`.
+- `record` retries with `--experimental-transform-types` when type stripping rejects syntax such
+  as `enum`. The `paths` sets are merged for the unit: if two tsconfigs define the same pattern, the
+  first export's targets apply to every file. A workspace package name resolves to `index` under
+  the package's `src/` (or its folder when it has no `src/`), not to its `exports` or `main`: check
+  the declared entry, and record from that file when it differs. A relative `.js` import loads an
+  existing sibling `.js` before the `.ts`, so make sure such build output is current or removed.
 - What each parameter type draws, and how `record --messages` changes what the port must match:
   `rust-anything explain inputs` and `explain messages`. Where the real domain is smaller than the
   declared type (a `string` that reaches `new RegExp`), narrow the type or add real data with
   `--inputs` and `fuzz --generator <command>`.
-- TS that Node cannot run directly (extensionless imports, path aliases): record from built
-  output with `--module dist/x.mjs`, or pass `--node-arg=--import=tsx`.
 
 ## Bridge kinds
 
