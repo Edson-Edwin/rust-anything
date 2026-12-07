@@ -13,7 +13,7 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `7b85e845` (03:05:59 on 2026-12-07).
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `ab254ed8` (03:15:42 on 2026-12-07).
 `gate` passes every check, now with the batch check comparing every result: **"Batch TransformIndex
 (transform): 3347/3347 cases match across 231 groups"** (03:00, was "80/80", errors only). The quiet
 benchmark ran at 02:40 (per call 0.46x to 7.95x, batch 32x). Since 03:00 the agent has been working
@@ -140,6 +140,7 @@ through the review agent's findings #2–#9 in rust-anything, each fix checked r
 | 02:56:55 | `4ecc9917` | **Fifteenth compaction** | – | – | I18 |
 | 02:59:56–03:00:57 | `08614099`…`73f0c9b7` | With the fixed check: "16256/16256 cases match / Batch TransformIndex (transform): 3347/3347 cases match across 231 groups"; `gate` passes; clippy clean; the batch-check fix committed on its own with CHANGELOG and pitfall | 6 | 1:01 | **yes** |
 | 03:00:32–03:05:59 | `c9db7b09`…`7b85e845` | Review findings, one per few minutes, each with a test seen red first: #3 the MCP server called the `diff` watchdog's stop a retryable timeout (`diff_stopped_on_one_case_is_not_a_retryable_timeout`); #4 `index.cjs` called `enc` without defining it when no export needs the JSON path; #5a printed text with a lone surrogate broke `cases.jsonl` ("unexpected end of hex escape", the same error as at 23:04, now for stdout); #5b batch `String` parameters other than the items were not checked for lone surrogates | ≈25 | 5:27 | **yes** (review → I37) |
+| 03:06:21–03:15:42 | `0c1b7b62`…`ab254ed8` | Review findings continued, each red without the fix and green with it: #5b (`string_parameters_of_a_batch_refuse_a_lone_surrogate`), #8 `Vec<u16>` batch results generated for Ruby, Go and Java where only napi can carry them (`a_code_unit_result_is_refused_outside_napi`, checked per language), #6 batch parameters read with `from_json` where the plain call uses `from_plain_json`, #7 the wire reviving a marker-shaped typed result that the JSON path escapes; `loop` 66/66 between edits; on the way: "`harness::build` doesn't regenerate bindings from an edited `port.rs`" | ≈30 | 9:21 | **yes**; one more tool gap noted |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -778,7 +779,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Status (observed 02:51–03:06)**: the agent added a left-out count and test for this one path
   (`cases_the_batch_types_cannot_hold_are_counted_and_named`); the batch line now reads "3347/3347
   cases match across 231 groups". The same review produced at least five more real findings in the
-  agent's own rust-anything changes (#3–#5b by 03:06), all fixed with red-then-green tests: strong
+  agent's own rust-anything changes (#3–#8 by 03:15), all fixed with red-then-green tests: strong
   evidence for (c), an independent review as a standard step after a port changes the tool. The
   general rule (a) is still open.
 - **Where**: `src/batch_check.rs`, `src/gate.rs`, `src/harness.rs` (diff summary), `src/selftest.rs`,
