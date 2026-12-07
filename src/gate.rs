@@ -2354,6 +2354,7 @@ fn held_out_check(
         cases,
         seed,
         node_args,
+        explore: crate::explore::Bounds::default(),
     });
     let secs = started.elapsed().as_secs_f64();
     let outcome = match outcome {
@@ -2397,17 +2398,29 @@ fn held_out_check(
             crate::recording::KNOWN_DIFFS
         )
     };
+    let kinds = |fresh: String, explored: String, perturbed: String| {
+        if outcome.explored == 0 {
+            format!("{fresh} fresh and {perturbed} perturbed")
+        } else {
+            format!("{fresh} fresh, {explored} explored and {perturbed} perturbed")
+        }
+    };
     if failed == 0 && outcome.missing.is_empty() {
         let matched = total - outcome.accepted.min(total);
+        let inputs = kinds(
+            outcome.fresh.to_string(),
+            outcome.explored.to_string(),
+            outcome.perturbed.to_string(),
+        );
         return skipped(if outcome.accepted == 0 {
             format!(
-                "{} fresh and {} perturbed inputs match the original (seed {}, {secs:.1}s){left_out}",
-                outcome.fresh, outcome.perturbed, outcome.seed
+                "{inputs} inputs match the original (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
             )
         } else {
             format!(
-                "{} fresh and {} perturbed inputs, {matched} match the original{explained} (seed {}, {secs:.1}s){left_out}",
-                outcome.fresh, outcome.perturbed, outcome.seed
+                "{inputs} inputs, {matched} match the original{explained} (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
             )
         });
     }
@@ -2439,12 +2452,13 @@ fn held_out_check(
             outcome.missing.join(", ")
         ),
     };
+    let inputs = kinds(
+        format!("{} of {}", outcome.fresh_failed, outcome.fresh),
+        format!("{} of {}", outcome.explored_failed, outcome.explored),
+        format!("{} of {}", outcome.perturbed_failed, outcome.perturbed),
+    );
     detail.push_str(&format!(
-        "\n{} of {} fresh and {} of {} perturbed inputs differ{explained} (seed {}, {secs:.1}s){left_out}",
-        outcome.fresh_failed,
-        outcome.fresh,
-        outcome.perturbed_failed,
-        outcome.perturbed,
+        "\n{inputs} inputs differ{explained} (seed {}, {secs:.1}s){left_out}",
         outcome.seed
     ));
     for m in outcome.mismatches.iter().skip(1).take(4) {

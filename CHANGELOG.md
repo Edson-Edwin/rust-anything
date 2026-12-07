@@ -54,7 +54,10 @@
   bounds per class. `record` prints a line per class, `recorded-from.json` keeps it, and `gate` and the
   `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
   transitions per method, states where every call throws and states only their fields tell apart, and writes the
-  graph as Graphviz DOT with `--dot` (#1228).
+  graph as Graphviz DOT with `--dot`. Every `fuzz` round and `gate`'s held-out check explore each class again
+  with argument values drawn from their seed and run what the recording does not hold through the original and
+  the port, so a class recorded without exploration, or a state only other values reach, is checked too
+  (`fuzz --explore-states`, `--explore-depth`) (#1228).
 - Case study: [Maskito](https://github.com/taiga-family/maskito)'s `@maskito/core` and
   `@maskito/kit` behind a plain-data adapter, with a JS regular expression engine written for the
   port: 16,256/16,256 recorded cases, the batch's index 3,347/3,347, gate passes; the number mask 8x

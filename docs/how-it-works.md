@@ -37,7 +37,7 @@ analyze --whole-app ──> app record ──> app front-door ──> per unit: 
 | 3. Explore | `rust-anything explore <crate>` | Lists every state a TS/JS or Python class of the unit reaches, each by its shortest call sequence with its fields, the transitions and new states each method has, the states where every call throws and the pairs of states only their fields tell apart; `--dot` writes the state graph for Graphviz, `--json` all of it. Changes nothing: `record` records the same exploration |
 | 3. Build | `rust-anything build <crate>` | Builds the Rust side: `.node`, wasm package, Python extension or shared library |
 | 3. Diff | `rust-anything diff <crate>` | Replays the recorded cases against Rust, called the way the original's callers call it; lists mismatches, each with where it first differs (`return`, `throw` or `call N`, the JSON path such as `$.items[2].name`, the kind of difference, and for text the character with a little context), and the distinct differences with how many cases each covers under a short stable id, so 40 failing cases from one bug read as one line; a thrown error matches on its class, and on its message too for a unit recorded with `record --messages`; for TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also compares the arguments after the call and what it printed (the difference is located at `arguments after the call` or `stdout`); `--redact` prints all of it as shapes only (types, lengths and unsalted FNV-64 hashes, no values or arguments). That is not anonymisation: a hash of a short or guessable value (a small list, an id, a password) can be found by trying candidates, so read it before pasting it anywhere public |
-| 3. Fuzz | `rust-anything fuzz <crate>` | Fresh inputs from a new seed (`--seed`, `--cases`, `--time`) through the original and Rust, including recorded JSON and base64 JSON string arguments with random inner values; reports what the recording missed, and `--keep` adds those cases to it; `--generator <command>` takes each round's inputs from your own program instead ([Fuzz with your own inputs](#fuzz-with-your-own-inputs)) |
+| 3. Fuzz | `rust-anything fuzz <crate>` | Fresh inputs from a new seed (`--seed`, `--cases`, `--time`) through the original and Rust, including recorded JSON and base64 JSON string arguments with random inner values; reports what the recording missed, and `--keep` adds those cases to it; each class's states are explored again with values drawn from the round's seed (`--explore-states`, `--explore-depth`); `--generator <command>` takes each round's inputs from your own program instead ([Fuzz with your own inputs](#fuzz-with-your-own-inputs)) |
 | 3. Bench | `rust-anything bench <crate>` | Times the recorded cases on the original and on Rust, bridge included |
 | 4. Shadow | `rust-anything shadow <crate>` | Drop-in that runs both, returns the original's result, reports mismatches; `RUST_ANYTHING_MODE=old\|shadow\|new` in TS, Python, Go and Ruby, `-Drust-anything.mode=old\|shadow\|new` in Java and Kotlin, and no switch at all in C, whose shadow always returns the original's result. Not for PHP, C#, PowerShell and Swift: `shadow` refuses them and says what to do instead |
 | 5. Gate | `rust-anything gate <crate>` | fmt, clippy `-D warnings`, tests, `unsafe` audit, nothing unported, a recorded failing case for every error path of the original, no `unwrap`/`expect`/`panic!` where the original returns an error (unless marked `// INFALLIBLE: <why>`), build, API, behavior (no `known-diffs.jsonl` entry that no longer differs), held-out inputs (fresh ones from a new seed and recorded arguments with one change each, `--held-out-cases N`, `0` turns it off; see [What gate refuses to count](#what-gate-refuses-to-count)), a recording that is neither stale (the original or a file it imports changed since `record`) nor altered (a recorded case edited or removed; cases `fuzz --keep` appended are fine), nor missing its `recorded-from.json` (that fails closed), nor smaller than at the last passing gate, nor short of inputs `record` could not record, `accepted diffs` (known differences added since the last pass, or more than a tenth of the cases), `runtime` (the port runs, loads or links something outside itself), `spawns` (the port's own Rust starts another program), size (no more than 3x the original's lines plus 50, or the `max` a [size decision](#a-larger-port-by-decision) allows the unit), and the [cheat guard](#what-gate-refuses-to-count). It also reports coverage (how many of the original's lines the recorded cases ran, for TS/JS and Python), and only warns, without failing, about a missing or out-of-date `Cargo.lock` and about advisories from `cargo deny` or `cargo audit` when one is installed |
@@ -111,12 +111,21 @@ with no dependency.
   and the `report` card repeat it as a note (or say the class was recorded without it). `explore` prints the states and
   the coverage, and the pairs of states only their fields tell apart: fields no call shows within the
   bounds, which `ignore` can leave out.
+- **Fresh values in `fuzz` and `gate`**: every `fuzz` round and `gate`'s held-out check explore each
+  class again with argument values drawn from their seed: three strings out of twelve (`""`, `" "`,
+  `"A"`, `"ab"` and `"é"` among them), three integers out of `-1` to `7`, three numbers out of
+  `-1.0` to `4.0`. Literals, `explore.json` arguments and the bounds stay as they are
+  (`fuzz --explore-states` and `--explore-depth` set its bounds). Runs the recording already holds
+  are left out, and the rest go through the original and the port, so a state that only other
+  values reach is checked by the runs that draw them.
 
 On a 27-line LRU cache in TypeScript (capacity 0, 1 or 2; keys `a`, `b`, `c`) the search finds 37
 states and 370 transitions, all checked by 1,143 runs. A port whose `get` does not mark the key as
 recently used passed all 356 cases recorded with `--count 5` when each transition was taken once,
 and fails 22 of the 1,163 recorded now (`tests/explore.rs` checks the same class in TypeScript and in
-Python).
+Python). Recorded with random call sequences only (`--explore-states 0`), the same port passes
+`diff`; `gate`'s held-out check with seed 9 draws capacities 1, 1.5 and 2 and fails 22 of its 1,351
+explored runs, while `fuzz --seed 7` draws no capacity of 2 and passes all 2,104 of its own.
 
 `explore.json` in the crate sets what the defaults cannot reach, per class:
 
@@ -448,7 +457,9 @@ checks for each of these.
   not saved; `--held-out-seed N` draws from a given one, to replay a failure): `--held-out-cases N`
   fresh inputs per function (default 50, the generator `fuzz` uses), and up to N per function made
   by changing one thing in a recorded call: one character of a string, the sign of a number, a
-  boolean, two list items swapped, or one list element added or removed. Only arguments typed as
+  boolean, two list items swapped, or one list element added or removed. Each TS/JS and Python class
+  is also explored again with argument values drawn from the seed, and its runs the recording does
+  not hold go through both sides ([Every state of a class](#every-state-of-a-class)). Only arguments typed as
   strings, numbers, booleans and lists of those are changed; structured values, lists of them,
   byte buffers, encoded `NaN`/`undefined` and strings typed as a union of literals
   (`"fast" | "safe"`) stay as recorded, since changing their type or leaving the literals would be

@@ -1961,6 +1961,7 @@ fn module_is_refused_for_a_python_crate() {
         cases: 2,
         seed: Some(1),
         node_args: &node_args,
+        explore: Default::default(),
     })
     .unwrap_err();
     assert!(

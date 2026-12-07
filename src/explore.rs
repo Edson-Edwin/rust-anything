@@ -18,6 +18,11 @@ pub const SNAPSHOT: &str = "snapshot";
 const STRINGS: [&str; 3] = ["a", "b", "c"];
 const INTS: [i64; 3] = [0, 1, 2];
 const FLOATS: [f64; 3] = [0.0, 1.0, 2.0];
+const FRESH_STRINGS: [&str; 12] = [
+    "a", "b", "c", "d", "x", "y", "z", "", "A", "ab", " ", "\u{e9}",
+];
+const FRESH_INTS: [i64; 8] = [-1, 0, 1, 2, 3, 4, 5, 7];
+const FRESH_FLOATS: [f64; 8] = [-1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
 const UNION_VALUES: usize = 4;
 const CALLS_PER_METHOD: usize = 6;
 const CTORS: usize = 3;
@@ -41,6 +46,49 @@ impl Default for Bounds {
             depth: 8,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Values {
+    strings: Vec<String>,
+    ints: Vec<i64>,
+    floats: Vec<f64>,
+    seed: u64,
+}
+
+impl Default for Values {
+    fn default() -> Self {
+        Self {
+            strings: STRINGS.iter().map(|s| (*s).to_string()).collect(),
+            ints: INTS.to_vec(),
+            floats: FLOATS.to_vec(),
+            seed: 0x5EED,
+        }
+    }
+}
+
+impl Values {
+    pub fn fresh(seed: u64) -> Self {
+        let mut rng = harness::Rng::new(seed);
+        Self {
+            strings: some_of(&FRESH_STRINGS, &mut rng)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            ints: some_of(&FRESH_INTS, &mut rng),
+            floats: some_of(&FRESH_FLOATS, &mut rng),
+            seed,
+        }
+    }
+}
+
+fn some_of<T: Copy>(from: &[T], rng: &mut harness::Rng) -> Vec<T> {
+    let mut pool = from.to_vec();
+    let mut out = Vec::new();
+    while out.len() < 3 && !pool.is_empty() {
+        out.push(pool.remove(rng.below(pool.len())));
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -252,13 +300,14 @@ pub fn domain(
     types: &[LocalType],
     settings: Option<&ClassSettings>,
     given: &[Value],
+    values: &Values,
 ) -> Domain {
     let (given_ctors, given_calls) = given_calls(given, &class.name);
     let ctors = match settings.and_then(|s| s.ctor.clone()) {
         Some(ctors) => ctors,
         None => merged(
             given_ctors.into_iter().take(GIVEN).collect(),
-            tuples(&class.constructor, types, CTORS),
+            tuples(&class.constructor, types, CTORS, values),
             CTORS,
         ),
     };
@@ -273,7 +322,7 @@ pub fn domain(
                     .map(|c| c.args.clone())
                     .take(GIVEN)
                     .collect(),
-                tuples(&method.params, types, CALLS_PER_METHOD),
+                tuples(&method.params, types, CALLS_PER_METHOD, values),
                 CALLS_PER_METHOD,
             ),
         };
@@ -307,11 +356,11 @@ fn merged(mut first: Vec<Vec<Value>>, generated: Vec<Vec<Value>>, cap: usize) ->
     first
 }
 
-fn tuples(params: &[Param], types: &[LocalType], cap: usize) -> Vec<Vec<Value>> {
+fn tuples(params: &[Param], types: &[LocalType], cap: usize, values: &Values) -> Vec<Vec<Value>> {
     let options: Vec<Vec<Option<Value>>> = params
         .iter()
         .filter(|p| !p.keyword_only)
-        .map(|p| param_values(p, types))
+        .map(|p| param_values(p, types, values))
         .collect();
     if options.is_empty() || cap == 0 {
         return vec![Vec::new()];
@@ -364,33 +413,39 @@ fn arguments(picks: &[&Option<Value>]) -> Vec<Value> {
         .collect()
 }
 
-fn param_values(p: &Param, types: &[LocalType]) -> Vec<Option<Value>> {
-    let mut values: Vec<Option<Value>> = small(&shape::parse(&p.ts_type), types, 0)
+fn param_values(p: &Param, types: &[LocalType], values: &Values) -> Vec<Option<Value>> {
+    let mut out: Vec<Option<Value>> = small(&shape::parse(&p.ts_type), types, 0, values)
         .into_iter()
         .map(Some)
         .collect();
     if p.optional || p.rest {
-        values.push(None);
+        out.push(None);
     }
-    values
+    out
 }
 
-fn small(s: &Shape, types: &[LocalType], depth: usize) -> Vec<Value> {
+fn small(s: &Shape, types: &[LocalType], depth: usize, values: &Values) -> Vec<Value> {
     let mut out: Vec<Value> = match s {
-        Shape::Str => STRINGS.iter().map(|v| json!(v)).collect(),
-        Shape::Num => FLOATS.iter().map(|v| json!(v)).collect(),
-        Shape::Int => INTS.iter().map(|v| json!(v)).collect(),
+        Shape::Str => values.strings.iter().map(|v| json!(v)).collect(),
+        Shape::Num => values.floats.iter().map(|v| json!(v)).collect(),
+        Shape::Int => values.ints.iter().map(|v| json!(v)).collect(),
         Shape::Bool => vec![json!(false), json!(true)],
         Shape::Null => vec![Value::Null],
         Shape::Undefined => vec![json!({ "$undefined": true })],
         Shape::LitStr(v) => vec![json!(v)],
         Shape::LitNum(v) => vec![json!(v)],
         Shape::LitBool(v) => vec![json!(v)],
-        Shape::Any => vec![json!("a"), json!("b"), json!(2)],
+        Shape::Any => values
+            .strings
+            .iter()
+            .take(2)
+            .map(|v| json!(v))
+            .chain(values.ints.get(2).map(|v| json!(v)))
+            .collect(),
         Shape::Union(items) => {
             let mut all = Vec::new();
             for item in items {
-                for v in small(item, types, depth + 1) {
+                for v in small(item, types, depth + 1, values) {
                     if !all.contains(&v) {
                         all.push(v);
                     }
@@ -400,13 +455,16 @@ fn small(s: &Shape, types: &[LocalType], depth: usize) -> Vec<Value> {
             all
         }
         Shape::Array(item) => {
-            let first = small(item, types, depth + 1).into_iter().next();
+            let first = small(item, types, depth + 1, values).into_iter().next();
             let mut v = vec![json!([])];
             v.extend(first.map(|x| json!([x])));
             v
         }
         Shape::Tuple(items) => {
-            let each: Vec<Vec<Value>> = items.iter().map(|i| small(i, types, depth + 1)).collect();
+            let each: Vec<Vec<Value>> = items
+                .iter()
+                .map(|i| small(i, types, depth + 1, values))
+                .collect();
             let pick = |n: usize| -> Option<Value> {
                 each.iter()
                     .map(|v| v.get(n.min(v.len().saturating_sub(1))).cloned())
@@ -422,8 +480,8 @@ fn small(s: &Shape, types: &[LocalType], depth: usize) -> Vec<Value> {
                     if *is_optional && !optional {
                         continue;
                     }
-                    let values = small(shape, types, depth + 1);
-                    let value = values.get(n.min(values.len().saturating_sub(1)))?.clone();
+                    let options = small(shape, types, depth + 1, values);
+                    let value = options.get(n.min(options.len().saturating_sub(1)))?.clone();
                     fields.insert(name.clone(), value);
                 }
                 Some(Value::Object(fields))
@@ -434,10 +492,17 @@ fn small(s: &Shape, types: &[LocalType], depth: usize) -> Vec<Value> {
                 .collect()
         }
         Shape::Ref(name, args) if depth < 6 => {
-            small(&shape::resolve(name, args, types), types, depth + 1)
+            small(&shape::resolve(name, args, types), types, depth + 1, values)
         }
         other => (0..3u64)
-            .map(|i| harness::shaped(other, types, &mut harness::Rng::new(0x5EED + i), 0))
+            .map(|i| {
+                harness::shaped(
+                    other,
+                    types,
+                    &mut harness::Rng::new(values.seed.wrapping_add(i)),
+                    0,
+                )
+            })
             .collect(),
     };
     let mut seen = Vec::new();
@@ -1228,16 +1293,50 @@ pub fn run_original(
     bounds: Bounds,
     only: Option<&str>,
 ) -> Result<Vec<Graph>> {
-    let classes: Vec<&ExportedClass> = explorable(manifest)
-        .into_iter()
-        .filter(|c| only.is_none_or(|name| c.name == name))
-        .collect();
-    if bounds.states == 0 || classes.is_empty() || unsupported(manifest.language).is_some() {
+    let classes = to_explore(manifest, bounds, only);
+    if classes.is_empty() {
         return Ok(Vec::new());
     }
+    let _point = crate::fuzz::RestorePoint::save(opts.crate_dir)?;
+    explore_classes(opts, manifest, bounds, &classes, &Values::default())
+}
+
+pub(crate) fn run_fresh(
+    opts: &RecordOptions,
+    manifest: &Manifest,
+    bounds: Bounds,
+    values: &Values,
+) -> Result<Vec<Graph>> {
+    let classes = to_explore(manifest, bounds, None);
+    if classes.is_empty() {
+        return Ok(Vec::new());
+    }
+    explore_classes(opts, manifest, bounds, &classes, values)
+}
+
+fn to_explore<'a>(
+    manifest: &'a Manifest,
+    bounds: Bounds,
+    only: Option<&str>,
+) -> Vec<&'a ExportedClass> {
+    if bounds.states == 0 || unsupported(manifest.language).is_some() {
+        return Vec::new();
+    }
+    explorable(manifest)
+        .into_iter()
+        .filter(|c| only.is_none_or(|name| c.name == name))
+        .collect()
+}
+
+fn explore_classes(
+    opts: &RecordOptions,
+    manifest: &Manifest,
+    bounds: Bounds,
+    classes: &[&ExportedClass],
+    values: &Values,
+) -> Result<Vec<Graph>> {
     let settings = load_settings(opts.crate_dir, &manifest.classes)?;
     let given = given_inputs(opts, manifest)?;
-    let _point = crate::fuzz::RestorePoint::save(opts.crate_dir)?;
     let _restore = crate::fuzz::Restore::new(&crate::fuzz::round_files(opts.crate_dir));
     let _leftovers = crate::fuzz::Leftovers::of(opts.crate_dir);
     let mut graphs = Vec::new();
@@ -1245,7 +1344,7 @@ pub fn run_original(
         let s = settings.get(&class.name);
         let text = std::fs::read_to_string(manifest.root.join(&class.file)).unwrap_or_default();
         let types = crate::bridge::types_in_scope(&manifest.root, &class.file, &text);
-        let domain = domain(class, &types, s, &given);
+        let domain = domain(class, &types, s, &given, values);
         let bounds = Bounds {
             states: s.and_then(|s| s.states).unwrap_or(bounds.states),
             depth: s.and_then(|s| s.depth).unwrap_or(bounds.depth),
@@ -1921,7 +2020,7 @@ mod tests {
             ],
             blocker: None,
         };
-        let d = domain(&class, &[], None, &[]);
+        let d = domain(&class, &[], None, &[], &Values::default());
         assert_eq!(
             d.ctors,
             vec![vec![json!(0.0)], vec![json!(1.0)], vec![json!(2.0)]]
@@ -1944,11 +2043,51 @@ mod tests {
         let given = vec![
             json!({ "class": "Sorter", "ctor": [10], "calls": [{ "method": "has", "args": ["zebra"] }] }),
         ];
-        let d = domain(&class, &[], None, &given);
+        let d = domain(&class, &[], None, &given, &Values::default());
         assert_eq!(d.ctors[0], vec![json!(10)]);
         assert_eq!(
             d.calls.iter().find(|c| c.method == "has").unwrap().args,
             vec![json!("zebra")]
+        );
+    }
+
+    #[test]
+    fn fresh_values_come_from_the_seed_and_change_the_domain() {
+        let a = Values::fresh(1);
+        assert_eq!(a, Values::fresh(1));
+        assert!((2..40).any(|seed| Values::fresh(seed) != a));
+        assert!((0..40).any(|seed| Values::fresh(seed).strings != Values::default().strings));
+        for v in (0..40).map(Values::fresh) {
+            assert_eq!((v.strings.len(), v.ints.len(), v.floats.len()), (3, 3, 3));
+            assert!(
+                v.strings
+                    .iter()
+                    .all(|s| FRESH_STRINGS.contains(&s.as_str()))
+            );
+            assert!(v.ints.iter().all(|i| FRESH_INTS.contains(i)));
+            let mut ints = v.ints.clone();
+            ints.dedup();
+            ints.sort_unstable();
+            ints.dedup();
+            assert_eq!(ints.len(), 3, "{v:?}");
+        }
+        let class = ExportedClass {
+            name: "Box".into(),
+            file: "b.ts".into(),
+            line: 1,
+            constructor: vec![Param {
+                name: "size".into(),
+                ts_type: "number".into(),
+                ..Default::default()
+            }],
+            methods: Vec::new(),
+            blocker: None,
+        };
+        let fresh: Vec<Vec<Value>> = a.floats.iter().map(|f| vec![json!(f)]).collect();
+        assert_eq!(domain(&class, &[], None, &[], &a).ctors, fresh);
+        assert_eq!(
+            domain(&class, &[], None, &[], &Values::default()).ctors,
+            vec![vec![json!(0.0)], vec![json!(1.0)], vec![json!(2.0)]]
         );
     }
 

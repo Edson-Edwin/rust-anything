@@ -125,6 +125,7 @@ rust-anything record <crate>                   # the original's behavior on edge
   <crate>` (each by its shortest call sequence, with its fields): the port must keep what tells them
   apart. When the small default arguments cannot reach the states that matter, set them in
   `explore.json` in the crate (`{"Class": {"ctor": [[..]], "calls": {"method": [[..]]}}}`).
+  `fuzz` and `gate`'s held-out check explore each class again with values drawn from their seed.
 
 **A port keeps behavior, bugs included.** Port a known bug as it is, and fix it in its own change
 once the port's `gate` passes, with each case the fix changes listed in `known-diffs.jsonl` and its

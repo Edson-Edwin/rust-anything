@@ -334,6 +334,15 @@ enum Cmd {
         /// `RUST_ANYTHING_CASES` set; a non-zero exit or a bad line fails the run.
         #[arg(long, value_name = "COMMAND")]
         generator: Option<String>,
+        /// Explore the states of each class (TS/JS and Python) in every round, as `record` does,
+        /// with argument values drawn from the round's seed, up to N distinct states a class.
+        /// Every transition is run followed by the calls that tell the state it reaches from
+        /// every other state. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -2025,6 +2034,8 @@ fn run() -> Result<ExitCode> {
             resolve_from,
             sandbox,
             generator,
+            explore_states,
+            explore_depth,
             json,
             node_args,
         } => {
@@ -2052,6 +2063,10 @@ fn run() -> Result<ExitCode> {
                 node_args: &node_args,
                 sandbox,
                 generator: generator.as_deref(),
+                explore: rust_anything::explore::Bounds {
+                    states: explore_states,
+                    depth: explore_depth,
+                },
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&f)?);
@@ -2066,6 +2081,12 @@ fn run() -> Result<ExitCode> {
                     );
                 } else {
                     say!("{}/{} fresh cases match ({rounds})", f.passed, f.cases);
+                    if f.explored > 0 {
+                        say!(
+                            "{} of them explore each class's states with values from the seed",
+                            f.explored
+                        );
+                    }
                 }
                 if !f.missing.is_empty() {
                     say!("Missing exports: {}", f.missing.join(", "));
@@ -3460,6 +3481,7 @@ mod tests {
             kept: 0,
             recording: Path::new("cases.jsonl").to_path_buf(),
             dropped: 0,
+            explored: 0,
         }
         };
         let lines = fuzz_mismatch_lines(&outcome(20, 49));

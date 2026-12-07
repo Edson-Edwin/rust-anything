@@ -31,6 +31,7 @@ A class (TS/JS or Python) is a state machine: what `get` answers depends on the 
 - A state is the instance's own fields plus what each call answers there; two runs that end in the same state are explored once.
 - Every transition is recorded, followed by the calls that tell the state it reaches from every other state found. A port of an LRU cache whose `get` forgets to mark the key as recently used answers that `get` right, and then evicts the wrong key: the calls after it show the difference.
 - The search stops at `--explore-states` states (default 100) or `--explore-depth` calls (default 8), and says which bound stopped it. `--explore-states 0` turns it off.
+- Every `fuzz` round and `gate`'s held-out check explore each class again with argument values drawn from their seed, and run what the recording does not hold through the original and the port, so a state only other values reach is checked too.
 
 ```sh
 rust-anything explore <crate>                    # list each state by its shortest call sequence, with its fields

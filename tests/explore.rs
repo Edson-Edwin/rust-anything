@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rust_anything::bridge::{self, Kind};
 use rust_anything::explore::{self, Bounds};
+use rust_anything::fuzz::{self, FuzzOptions, HeldOutOptions};
 use rust_anything::harness::{self, DiffOptions, DiffOutcome, RecordOptions};
 use rust_anything::lang::Lang;
 
@@ -174,6 +175,33 @@ fn diff(p: &Project, module: Option<&Path>) -> DiffOutcome {
     .unwrap()
 }
 
+fn fuzz_once(p: &Project, seed: u64, explore: Bounds) -> fuzz::FuzzOutcome {
+    fuzz::fuzz(&FuzzOptions {
+        crate_dir: &p.crate_dir,
+        cases: 5,
+        seed: Some(seed),
+        time: None,
+        keep: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+        generator: None,
+        explore,
+    })
+    .unwrap()
+}
+
+fn held_out(p: &Project, seed: u64) -> fuzz::HeldOutOutcome {
+    fuzz::held_out(&HeldOutOptions {
+        crate_dir: &p.crate_dir,
+        cases: 5,
+        seed: Some(seed),
+        node_args: &[],
+        explore: Bounds::default(),
+    })
+    .unwrap()
+}
+
 fn lines(p: &Project) -> Vec<serde_json::Value> {
     std::fs::read_to_string(p.crate_dir.join(harness::CASES))
         .unwrap()
@@ -286,6 +314,72 @@ fn a_python_class_keeps_its_dict_order_as_state_and_fails_a_stale_port() {
         outcome.failed > 0,
         "a get that keeps the old order passed every case"
     );
+    let h = held_out(&p, 7);
+    assert!(h.explored > 0 && h.explored_failed > 0, "{h:?}");
+}
+
+#[test]
+fn fuzz_and_the_held_out_check_explore_a_class_the_recording_did_not() {
+    let p = project("fuzz", "lru.ts", TS_LRU, Some(Kind::Napi), Lang::Ts);
+    record(&p, 0);
+    let recording = p.crate_dir.join(harness::CASES);
+    let before = std::fs::read_to_string(&recording).unwrap();
+    let port = p.crate_dir.join("index.cjs");
+    std::fs::write(&port, TS_STALE).unwrap();
+    let outcome = diff(&p, None);
+    assert_eq!(
+        outcome.failed, 0,
+        "random call sequences missed the stale order: {:?}",
+        outcome.mismatches
+    );
+
+    let off = fuzz_once(
+        &p,
+        7,
+        Bounds {
+            states: 0,
+            depth: 8,
+        },
+    );
+    assert_eq!(off.explored, 0, "{off:?}");
+    let on = fuzz_once(&p, 9, Bounds::default());
+    assert!(on.explored > 0 && on.failed > 0, "{on:?}");
+    let h = held_out(&p, 9);
+    assert!(h.explored > 0 && h.explored_failed > 0, "{h:?}");
+    assert_eq!(
+        (h.explored, h.explored_failed, on.explored, on.failed),
+        (1351, 22, 1351, 22),
+        "the numbers docs/how-it-works.md gives"
+    );
+    let unlucky = fuzz_once(&p, 7, Bounds::default());
+    assert_eq!(
+        (unlucky.explored, unlucky.failed),
+        (2104, 0),
+        "no capacity of 2 drawn: the numbers docs/how-it-works.md gives"
+    );
+    assert_eq!(h.total(), h.fresh + h.explored + h.perturbed);
+    assert_eq!(std::fs::read_to_string(&recording).unwrap(), before);
+    assert!(!p.crate_dir.join(".rust-anything/fuzz-restore").exists());
+
+    std::fs::write(&port, TS_GOOD).unwrap();
+    let on = fuzz_once(&p, 9, Bounds::default());
+    assert_eq!(on.failed, 0, "{:?}", on.mismatches);
+    let h = held_out(&p, 9);
+    assert!(h.explored > 0, "{h:?}");
+    assert_eq!(h.failed(), 0, "{:?}", h.mismatches);
+}
+
+#[test]
+fn the_held_out_check_explores_with_values_the_recording_did_not_use() {
+    let p = project("fresh", "lru.ts", TS_LRU, Some(Kind::Napi), Lang::Ts);
+    record(&p, 100);
+    std::fs::write(p.crate_dir.join("index.cjs"), TS_GOOD).unwrap();
+    let h = held_out(&p, 11);
+    assert!(
+        h.explored > 0,
+        "every explored case was already recorded: {h:?}"
+    );
+    assert_eq!(h.failed(), 0, "{:?}", h.mismatches);
 }
 
 #[test]
