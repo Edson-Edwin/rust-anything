@@ -13,12 +13,12 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `dddff083` (01:48:01 on 2026-12-07).
-The port has matched 16,256/16,256 recorded cases since 00:43:40. **The first `gate` (01:40) failed
-on two checks only**: `size` ("9829 lines of Rust for 462 lines of TypeScript/JavaScript (21.3x)")
-and `panics` (one `.expect(`); `behavior`, `batch` and `held-out` ("532 fresh and 450 perturbed inputs
-match the original") passed. The agent is now fixing how rust-anything follows the original's imports
-(path aliases, cycles), which also affects the recording's fingerprint.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `b25b031e` (02:10:42 on 2026-12-07).
+**`gate` passes every check on the maskito port since about 01:58** (3 h 10 min after the task
+began): behavior 16,256/16,256, batch 80/80, held-out 526 fresh + 450 perturbed, size 1.7x after the
+agent fixed rust-anything's import walk. Since then: docs, CHANGELOG, a reproducibility script, tests
+made root-aware, and the regex subagent still tuning `jsre` for speed. No `bench` on the final port
+yet.
 
 ## 1. Step ledger
 
@@ -119,6 +119,12 @@ match the original") passed. The agent is now fixing how rust-anything follows t
 | 01:40:22, 01:43:19 | `2755d889`, `a87e2c1a` | **Tenth and eleventh compactions** (subagent, then main agent) | – | – | I18 |
 | 01:44:04–01:47:14 | `10fc1744`…`a19f780e` | Fix gate's `size`: "It undercounts the TypeScript a port stands for when the adapter imports through tsconfig path aliases"; finds that `gate::with_local_imports` is also what `recording.rs` fingerprints (`src/recording.rs:272`), and (task note) "follows only relative specifiers and keeps `..` spellings: a cross-folder import cycle yields ~400 copies of each file (size inflated), and @maskito/* alias imports are not counted (size fails, fingerprint misses them)" | ≈15 | 3:10 | gap in a trust check (I34) |
 | 01:44:16–01:48:01 | `09cc23ef`…`268c078f` | (subagent) static case-folding tables and a one-pass interpreter for `jsre` | ≈10 | – | I32 |
+| 01:48:41–01:55:06 | `1dbf0b4f`…`0f6fe08c` | New import walk in `src/gate.rs`: "count each file once, by its real path, and follow tsconfig aliases and workspace packages the way `record` does"; tests (`the_import_walk_lists_each_file_once_by_its_real_path`, `…follows_tsconfig_paths_and_workspace_packages`, `a_recording_of_the_old_import_walk_does_not_stand_for_files_it_never_covered`); "Each planted mutant fails the test meant to catch it" | ≈15 | 6:25 | **yes** (I34's walker half, done by the agent) |
+| 01:57:43 | `518c8d46` | `gate` with the new walk: "size 9829 lines of Rust for 5857 lines of TypeScript/JavaScript (1.7x)"; FAIL recording: "maskito.ts imports 175 files … that the recording's fingerprint does not cover" | 1 | – | the trust check now sees maskito |
+| 01:58:11–01:58:31 | `a213e001`, `c2efb2cd` | Re-record: "the fingerprint now covers 176 files, and the 16,256 cases are byte-identical to before"; **`gate` passes every check** | 2 | 0:20 | **milestone** |
+| 01:59:31 | `f67b9a9f` | Sends the struggle observer a summary, incl.: "an agent cannot tell from the size failure that the source count is wrong; the only documented way out (`[[size]]` decision) is reserved for a person, so the natural move would have been to ask the user for a waiver of a miscount" | 1 | – | I34 |
+| 02:02:34–02:05:53 | `bab6390c`…`48199197` | Full suite (1,827 passed, 2 root-only failures); `scripts/prepare.sh` to rebuild the recorded tree from a clean clone; "recording from source gives byte-for-byte the same 16,256 cases" and "Node 24's recording is byte-identical to Node 22's" | ≈8 | 3:19 | **yes** (I27, I13 by hand) |
+| 02:07:16–02:09:40 | `02e8d79d`…`f96402f8` | Root-sensitive tests skip with a message as root; a hint for a misplaced `// recorded-literal:` mark in gate, test red without it | ≈8 | 2:24 | **yes** |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -694,6 +700,11 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   `size` compares against (lines reached, not lines imported). An import walker can then only add
   files, never be the only source. A file reached at run time but missing from the walker's list is
   printed as a warning, which would have caught the alias gap on the first `record`.
+- **Status (observed 01:48–01:58)**: the agent rewrote the walker (canonical paths, tsconfig `paths`,
+  workspace packages) with tests and planted mutants; the fingerprint went from 1 to 176 files and
+  the recording stayed byte-identical. The coverage-as-ground-truth part is still open, and so is
+  the message: the agent noted that "an agent cannot tell from the size failure that the source
+  count is wrong", so `size` should print what it counted (files, lines, how each was reached).
 - **Where**: `src/recording.rs` (fingerprint), `src/gate.rs` (`size_check`, `with_local_imports`),
   `src/harness.rs` (coverage). **Effort**: M.
 - **Expected**: the staleness guarantee holds for monorepos, aliases, re-exports and bundlers
@@ -732,7 +743,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 01:48.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:10.
 
 | Rank | Idea | Why |
 |---:|---|---|
