@@ -853,6 +853,34 @@ pub fn write_dyn(w: &mut Writer, v: &Value) {
     }
 }
 
+/// Writes a typed result's JSON value as a tagged JS value, as `to_plain_json` sends it on the JSON
+/// path: a typed value holds no markers, so an object shaped like one (`{"$date": "x"}` from a
+/// map) stays a plain object instead of becoming what the marker stands for.
+pub fn write_dyn_plain(w: &mut Writer, v: &Value) {
+    match v {
+        Value::Array(items) => {
+            w.tag(6);
+            w.count(items.len());
+            for x in items {
+                write_dyn_plain(w, x);
+            }
+        }
+        Value::Object(o) => {
+            w.tag(7);
+            w.count(o.len());
+            for (k, x) in o {
+                let units: Vec<u16> = k.encode_utf16().collect();
+                w.count(units.len());
+                for u in units {
+                    w.0.extend_from_slice(&u.to_le_bytes());
+                }
+                write_dyn_plain(w, x);
+            }
+        }
+        _ => write_dyn(w, v),
+    }
+}
+
 /// The start of the error a result of the wrong shape raises; JS bridges answer it by running
 /// the call through JSON instead.
 pub const MISMATCH: &str = "TypeError: the port returned ";

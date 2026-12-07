@@ -838,6 +838,88 @@ fn an_error_message_with_a_lone_surrogate_is_recorded_as_a_port_can_give_it() {
     assert!(wrong.failed >= 1, "{text}");
 }
 
+/// What a function prints is recorded as `stdout`, and half an emoji written as JSON (`"\ud83d"`)
+/// made every reader of the recording fail, as a message did (review of the Maskito port). Node
+/// itself prints a lone surrogate as U+FFFD, so the text is recorded that way, and `diff` compares
+/// the port's output the same way.
+#[test]
+fn printed_text_with_a_lone_surrogate_is_recorded_as_the_program_prints_it() {
+    if !common::have("node") {
+        return;
+    }
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-lone-surrogate-stdout-{}",
+        std::process::id()
+    )));
+    std::fs::write(
+        root.join("show.ts"),
+        "export function show(s: string): number {\n  console.log(`got ${s.slice(0, 1)}`)\n  return s.length\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("rust/show-rs");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "show.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("show-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    // A JS stand-in replaces the compiled module; an empty `.node` marks the crate as built.
+    let lib = Manifest::load(&dir).unwrap().lib_name();
+    std::fs::write(dir.join(format!("{lib}.node")), "").unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(&inputs, "{\"fn\":\"show\",\"args\":[\"\u{1F600}x\"]}\n").unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 2,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    });
+    let text = std::fs::read_to_string(dir.join(harness::CASES)).unwrap_or_default();
+    let diff = |port: &str| {
+        std::fs::write(dir.join("index.cjs"), port).unwrap();
+        harness::diff(&DiffOptions {
+            crate_dir: &dir,
+            module: None,
+            ignore_key_order: false,
+            float_tolerance: None,
+            node_args: &[],
+        })
+    };
+    // What a Rust port prints: the half pair as U+FFFD.
+    let right = diff(
+        "exports.show = s => { console.log(`got ${s.slice(0, 1).toWellFormed()}`); return s.length }",
+    );
+    // A port that prints something else must still fail.
+    let wrong = diff("exports.show = s => { console.log('got '); return s.length }");
+    drop(root);
+
+    recorded.unwrap();
+    let cases: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    let emoji = cases
+        .iter()
+        .find(|c| c["args"][0] == "\u{1F600}x")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(emoji["stdout"], "got \u{FFFD}\n", "{text}");
+    let right = right.unwrap();
+    assert_eq!((right.passed, right.failed), (cases.len(), 0), "{text}");
+    let wrong = wrong.unwrap();
+    assert!(wrong.failed >= 1, "{text}");
+}
+
 /// A port that loops on one recorded input left `diff` waiting for ever, with nothing to say which
 /// case it was on (a maskito port looped inside a regex on one of 16,256 cases). The driver now
 /// reports each case it starts, and a case past `RUST_ANYTHING_CASE_TIMEOUT` stops the run with

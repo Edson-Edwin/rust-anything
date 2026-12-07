@@ -621,6 +621,18 @@ const FAILURES: &[FailureKind] = &[
         next: Some("rust-anything obligations {path} --check"),
         next_for_repo: None,
     },
+    // `diff`'s watchdog stopped the port on one case: the same call loops on it again, and the
+    // limit is the case's, not the command's (review of the Maskito port). Ahead of `timed_out`,
+    // whose words the message also holds.
+    FailureKind {
+        code: "case_timed_out",
+        retryable: false,
+        matches: |t| t.contains(crate::harness::DIFF_STOPPED),
+        next: Some(
+            "fix the port on the case the message names; if it is only slow there, set RUST_ANYTHING_CASE_TIMEOUT (seconds) higher",
+        ),
+        next_for_repo: None,
+    },
     FailureKind {
         code: "timed_out",
         retryable: true,
@@ -2530,6 +2542,27 @@ mod tests {
         assert_eq!(result["code"], "invalid_arguments", "{result}");
         assert_eq!(result["retryable"], false, "{result}");
         assert_eq!(result["message"], "`rounds` needs `agent`", "{result}");
+    }
+
+    #[test]
+    fn diff_stopped_on_one_case_is_not_a_retryable_timeout() {
+        // Review of the Maskito port: the watchdog's message holds "still running after", and a
+        // retry runs the same port on the same case.
+        let shown = r#"{"fn":"transform","args":["x"]}"#;
+        let message =
+            crate::harness::case_stopped(4210, "transform", shown, Duration::from_secs(10));
+        let stopped = failure(&message, &json!({ "crate": "rust/slug" }));
+        assert_eq!(stopped["code"], "case_timed_out", "{stopped}");
+        assert_eq!(stopped["retryable"], false, "{stopped}");
+        let next = stopped["next"].as_str().unwrap_or_default();
+        assert!(next.contains("RUST_ANYTHING_CASE_TIMEOUT"), "{stopped}");
+        assert!(!next.contains("RUST_ANYTHING_COMMAND_TIMEOUT"), "{stopped}");
+        // A command that ran out of time is still a timeout.
+        let slow = failure(
+            "`cargo test -p rust/slug` is still running after 300s",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_eq!(slow["code"], "timed_out", "{slow}");
     }
 
     #[test]

@@ -1599,6 +1599,98 @@ console.log(JSON.stringify([
     );
 }
 
+/// Review of the Maskito port: a typed result (a map, not `serde_json::Value`) whose JSON is a
+/// one-key object shaped like a marker crossed the wire as that marker, and JS made a `Date`, a
+/// `Set` or `undefined` of it, or threw on `BigInt('x')`, while the JSON path, through
+/// `to_plain_json`, escapes it and JS gets the plain object. Both paths now give the plain object.
+#[test]
+fn napi_wire_keeps_a_typed_marker_shaped_result_plain() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-typed-markers",
+        &[
+            ("package.json", r#"{"name":"typed","version":"0.1.0"}"#),
+            (
+                "src/typed.ts",
+                "export function wrap(k: string): unknown {\n  return { [k]: 'x' }\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/typed.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("typed-markers-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    // A typed port: nothing in it names `serde_json::Value`, so the JSON path escapes markers.
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "//! Port of src/typed.ts.\n\nuse std::collections::BTreeMap;\n\n\
+         /// Port of `wrap`\npub fn wrap(k: String) -> BTreeMap<String, String> {\n    \
+         BTreeMap::from([(k, \"x\".to_string())])\n}\n",
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("wrapWire"),
+        "wrap is not on the wire:\n{index}"
+    );
+    // `wrap(k)` crosses the wire; `wrap(k, 'json')` has one argument too many for it and takes
+    // the JSON path.
+    let script = r#"
+const m = require(process.argv[1])
+const show = v => v === undefined ? 'undefined' : v instanceof Date ? 'Date' : typeof v === 'bigint' ? 'bigint'
+  : v instanceof Set ? 'Set' : v instanceof Map ? 'Map' : v instanceof Uint8Array ? 'bytes' : JSON.stringify(v)
+const said = f => { try { return show(f()) } catch (e) { return e.constructor.name } }
+const keys = ['$date', '$bigint', '$set', '$map', '$bytes', '$buffer', '$undefined', '$num', '$utf16', '$object', 'plain']
+console.log(JSON.stringify(keys.map(k => [said(() => m.wrap(k)), said(() => m.wrap(k, 'json'))])))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let said: Vec<(String, String)> = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let keys = [
+        "$date",
+        "$bigint",
+        "$set",
+        "$map",
+        "$bytes",
+        "$buffer",
+        "$undefined",
+        "$num",
+        "$utf16",
+        "$object",
+        "plain",
+    ];
+    for (key, (wire, json)) in keys.iter().zip(&said) {
+        let plain = format!("{{\"{key}\":\"x\"}}");
+        assert_eq!((wire, json), (&plain, &plain), "{key}: {said:?}");
+    }
+    assert_eq!(said.len(), keys.len(), "{said:?}");
+}
+
 #[test]
 fn java_records_with_the_bridge_crate_inside_the_project() {
     if !common::have("javac") {
