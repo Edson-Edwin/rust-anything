@@ -379,6 +379,20 @@ others; plant a port that differs only in state after a call and see `diff` fail
 and used for states it merged a Python LRU's `{a, b}` and `{b, a}` dicts, whose order decides what is evicted.
 States compare numbers by value and keep key order (`explore::exact`).
 
+**A recording made in UTC could not see the time zone.** Maskito reads dates in local time and its
+port read them as UTC; the 16,256 cases, recorded with `TZ=UTC`, matched, as they would have for
+any port that ignores the zone. Record and replay code that reads local time in more than one zone
+(one with summer time and an offset that is not whole hours, one where midnight falls in a gap)
+before calling it the same, with inputs at the zone's changes of offset (the Maskito crate's
+`scripts/zone-edges.mjs` writes them).
+
+**A value the original makes when its module loads was made at the first call.** Maskito makes its
+default min and max dates and its `Intl.DateTimeFormat` in the zone its module loads in, and keeps
+them when `process.env.TZ` changes; the port took the zone at its first call, so after a change of
+zone 32,026 of 56,480 calls differed (`scripts/zone-switch.mjs`). The port takes it when its
+library loads (napi's `module_init`). Make module-level values when the library loads, and check
+them by changing the environment after loading.
+
 ## Numbers and claims
 
 **Benchmarks taken while other builds ran were off by a wide margin.** Run `bench` on a quiet

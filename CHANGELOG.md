@@ -9,6 +9,14 @@
   process, a call that moves one `Date` takes 0.55 to 0.83 µs less, and `parseDate` with `min` and
   `max`, which moves three, 3.32 to 3.41 µs instead of 5.29 to 5.53 µs. Go, Java and Kotlin crates
   keep the wire as it was.
+- Maskito case study: the port follows the local time zone as V8 does, with ICU's zone data and
+  rules and the host's zone found as ICU finds it, where it read local time as UTC and matched
+  Maskito only with `TZ=UTC`. Checked against Node 24.22.3 on Linux x86_64: V8's offsets and local
+  times for the 639 zone IDs ICU knows and 13 other `TZ` values, 1,193,600 probes with 0
+  differences, 13 setups of `/etc/localtime`, Maskito recorded and replayed in 28 `TZ` settings with
+  inputs at each change of offset (617,128 of 617,157 cases the same; the 29 others are V8's offset
+  cache in Noronha's week of summer time of 2000, not copied), and the dates Maskito makes when its
+  module loads kept in that zone after `process.env.TZ` changes (56,480 calls).
 - The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
   when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
   what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the

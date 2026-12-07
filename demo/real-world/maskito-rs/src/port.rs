@@ -7,7 +7,8 @@
 //! Strings are UTF-16 code units throughout (`Vec<u16>`), as JS indexes them; results that are
 //! strings go back as code units, so a lone surrogate Maskito leaves in a value survives.
 
-#![forbid(unsafe_code)]
+// The one exception, `tz::host`, reads the C library's time zone the way ICU does.
+#![deny(unsafe_code)]
 
 use serde_json::{Value, json};
 
@@ -28,8 +29,20 @@ mod kproc;
 mod ktime;
 mod kutil;
 mod rx;
+mod tz;
+/// ICU's zone data, written by `scripts/tzdata.py`.
+#[rustfmt::skip]
+mod tzdata;
 
 use jsv::V;
+
+/// Maskito makes its default min and max dates and its `Intl.DateTimeFormat` when its module
+/// loads, in the time zone of that moment, and keeps them when `process.env.TZ` changes later; the
+/// port takes that zone when its library loads, which is when the app would have loaded Maskito.
+#[napi_derive::module_init]
+fn take_the_zone_at_load() {
+    tz::at_load();
+}
 
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()

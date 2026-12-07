@@ -267,19 +267,20 @@ pub fn date_segment_length(template: &[u16], seg: Seg) -> f64 {
 /// `dateToSegments(date)`.
 pub fn date_to_segments(t: f64) -> JsResult<Segs> {
     let two = |n: f64| jstr::pad_start(&jnum::to_units(n), 2.0, w!("0"));
+    let local = jdate::local(t);
     Ok(Segs(vec![
-        (Seg::Day, two(jdate::date(t))?),
-        (Seg::Month, two(jdate::month(t) + 1.0)?),
+        (Seg::Day, two(local.date)?),
+        (Seg::Month, two(local.month + 1.0)?),
         (
             Seg::Year,
-            jstr::pad_start(&jnum::to_units(jdate::year(t)), 4.0, w!("0"))?,
+            jstr::pad_start(&jnum::to_units(local.year), 4.0, w!("0"))?,
         ),
-        (Seg::Hours, two(jdate::hours(t))?),
-        (Seg::Minutes, two(jdate::minutes(t))?),
-        (Seg::Seconds, two(jdate::seconds(t))?),
+        (Seg::Hours, two(local.hours)?),
+        (Seg::Minutes, two(local.minutes)?),
+        (Seg::Seconds, two(local.seconds)?),
         (
             Seg::Milliseconds,
-            jstr::pad_start(&jnum::to_units(jdate::milliseconds(t)), 3.0, w!("0"))?,
+            jstr::pad_start(&jnum::to_units(local.milliseconds), 3.0, w!("0"))?,
         ),
     ]))
 }
@@ -450,9 +451,8 @@ pub fn append_date(t: f64, day: f64, month: f64, year: f64) -> f64 {
     if day == 0.0 && month == 0.0 && year == 0.0 {
         return t;
     }
-    let initial_year = jdate::year(t);
-    let initial_month = jdate::month(t);
-    let initial_date = jdate::date(t);
+    let local = jdate::local(t);
+    let (initial_year, initial_month, initial_date) = (local.year, local.month, local.date);
     let total_months = (initial_year + year) * 12.0 + initial_month + month;
     let mut years = (total_months / 12.0).floor();
     let mut months = total_months % 12.0;

@@ -739,75 +739,103 @@ regex flags from `gimsy`, no `locale`.
 | --- | --- |
 | `bridge --batch transform:value` | 12 functions, none kept in TS, and a `TransformBatch` class |
 | `record --inputs --messages` | 16,256 cases in about 5 seconds: the masks of Maskito's documentation with what people type into them and every caret and selection (13,626 inputs), and generated params, invalid ones included (1,268 cases throw; messages compared) |
-| port | 4,716 lines of Rust for the 5,857 lines of TypeScript the adapter reaches, plus an 8,769-line JS regular expression engine (below; 3,832 of its lines are Unicode tables): 13,485 lines, 2.3x, as `gate` counts them (no blank or comment lines) |
+| port | 4,716 lines of Rust for the 5,857 lines of TypeScript the adapter reaches, plus an 8,769-line JS regular expression engine (below; 3,832 of its lines are Unicode tables) and a time zone layer that follows ICU (below; most of it ICU's zone data, written by a script): 17,188 lines, 2.9x, as `gate` counts them (no blank or comment lines) |
 | `diff` | 16,256/16,256 |
-| `gate` | passes: behavior 16,256/16,256; the batch's `TransformIndex` 3,347/3,347 across 231 groups; held-out 526 fresh and 450 perturbed inputs (seed 301820497), and 509 and 450 with another seed in a fresh checkout |
+| `gate` | passes, with `TZ=UTC` as recorded: behavior 16,256/16,256; the batch's `TransformIndex` 3,347/3,347 across 231 groups; held-out 514 fresh and 450 perturbed inputs (seed 601852507) |
 
 Timed with [`bench/bench.mjs`](../demo/real-world/maskito-rs/bench/bench.mjs), which first checks
 that both sides give the same results on a row's inputs, then takes the median of 7 rounds of about
 200 ms. Maskito is the adapter bundled by esbuild, in the same Node process; the port is called
 through its napi module, crossing included. Two runs, `TZ=UTC`, one after the other on an
-otherwise idle cloud VM: Intel Xeon @ 2.10 GHz, 4 logical cores, Node v24.22.3, load average 1.05
-and 1.28 as each run ended (the benchmark keeps one core busy itself). Each cell is run 1 / run 2.
+otherwise idle cloud VM: Intel Xeon @ 2.30 GHz, 4 logical cores, Node v24.22.3, load average 1.11
+and 1.17 as each run ended (the benchmark keeps one core busy itself). Each cell is run 1 / run 2.
 
 | Call | Maskito | Rust | Speedup |
 | --- | ---: | ---: | ---: |
-| `transform`, number mask, one call | 94.32 / 104.90 µs | 11.80 / 11.37 µs | 8.00x / 9.23x |
-| `transform`, date mask, one call | 10.27 / 9.77 µs | 5.13 / 4.92 µs | 2.00x / 1.98x |
-| `transform`, time mask, one call | 12.18 / 10.05 µs | 3.32 / 3.16 µs | 3.67x / 3.18x |
-| `transform`, date-time mask, one call | 22.48 / 22.13 µs | 7.94 / 7.44 µs | 2.83x / 2.98x |
-| `transform`, phone pattern, one call | 4.49 / 4.24 µs | 8.22 / 7.81 µs | **0.55x / 0.54x (slower)** |
-| `parseNumber` | 6.67 / 6.35 µs | 2.88 / 2.79 µs | 2.32x / 2.28x |
-| `stringifyNumber` | 85.47 / 83.81 µs | 12.35 / 11.90 µs | 6.92x / 7.04x |
-| `parseDate` | 2.06 / 2.01 µs | 3.49 / 3.30 µs | **0.59x / 0.61x (slower)** |
-| `stringifyDate` | 4.25 / 4.36 µs | 2.86 / 3.01 µs | 1.49x / 1.45x |
-| `parseTime` | 1.84 / 1.92 µs | 1.23 / 1.16 µs | 1.50x / 1.65x |
-| `stringifyTime` | 2.16 / 2.10 µs | 1.30 / 1.25 µs | 1.67x / 1.68x |
-| 1,000 numbers: Maskito in a loop, `TransformBatch` on all cores | 83.56 / 87.01 ms | 2.64 / 2.55 ms | 31.64x / 34.06x |
-| 1,000 numbers: `transformEach`, one call on one core | 64.40 / 64.00 ms | 5.44 / 4.95 ms | 11.84x / 12.93x |
-| 10,000 numbers: loop, `TransformBatch` | 907.14 / 867.75 ms | 28.99 / 28.52 ms | 31.29x / 30.43x |
-| 10,000 numbers: `transformEach` | 669.55 / 688.74 ms | 70.95 / 67.61 ms | 9.44x / 10.19x |
-| 1,000 dates: loop, `TransformBatch` | 11.75 / 11.72 ms | 1.28 / 1.17 ms | 9.17x / 10.05x |
-| 1,000 dates: `transformEach` | 10.36 / 10.77 ms | 3.68 / 3.69 ms | 2.82x / 2.92x |
-| 1,000 phone numbers: loop, `TransformBatch` | 5.63 / 5.71 ms | 832.90 / 815.95 µs | 6.75x / 6.99x |
-| 1,000 phone numbers: `transformEach` | 2.24 / 2.29 ms | 902.68 / 924.09 µs | 2.48x / 2.48x |
+| `transform`, number mask, one call | 73.40 / 69.87 µs | 9.45 / 9.13 µs | 7.77x / 7.66x |
+| `transform`, date mask, one call | 8.13 / 8.21 µs | 4.31 / 4.09 µs | 1.89x / 2.00x |
+| `transform`, time mask, one call | 8.41 / 8.46 µs | 2.61 / 2.62 µs | 3.22x / 3.23x |
+| `transform`, date-time mask, one call | 18.12 / 18.33 µs | 6.24 / 6.42 µs | 2.90x / 2.86x |
+| `transform`, phone pattern, one call | 3.45 / 3.45 µs | 6.61 / 6.52 µs | **0.52x / 0.53x (slower)** |
+| `parseNumber` | 5.00 / 5.11 µs | 2.32 / 2.39 µs | 2.15x / 2.14x |
+| `stringifyNumber` | 66.30 / 67.28 µs | 9.76 / 9.90 µs | 6.80x / 6.79x |
+| `parseDate` | 1.65 / 1.59 µs | 2.24 / 2.22 µs | **0.74x / 0.72x (slower)** |
+| `stringifyDate` | 3.36 / 3.40 µs | 1.74 / 1.80 µs | 1.93x / 1.89x |
+| `parseTime` | 1.42 / 1.45 µs | 924 / 962 ns | 1.53x / 1.51x |
+| `stringifyTime` | 1.68 / 1.74 µs | 958 ns / 1.01 µs | 1.76x / 1.73x |
+| 1,000 numbers: Maskito in a loop, `TransformBatch` on all cores | 65.62 / 67.20 ms | 2.24 / 2.16 ms | 29.32x / 31.08x |
+| 1,000 numbers: `transformEach`, one call on one core | 49.84 / 50.78 ms | 4.11 / 4.17 ms | 12.12x / 12.16x |
+| 10,000 numbers: loop, `TransformBatch` | 695.60 / 701.71 ms | 23.73 / 23.34 ms | 29.31x / 30.07x |
+| 10,000 numbers: `transformEach` | 530.38 / 531.94 ms | 53.68 / 53.98 ms | 9.88x / 9.86x |
+| 1,000 dates: loop, `TransformBatch` | 9.39 / 9.15 ms | 1.27 / 1.11 ms | 7.39x / 8.25x |
+| 1,000 dates: `transformEach` | 8.45 / 8.29 ms | 3.03 / 3.05 ms | 2.79x / 2.72x |
+| 1,000 phone numbers: loop, `TransformBatch` | 5.01 / 4.44 ms | 710.98 / 728.66 µs | 7.04x / 6.10x |
+| 1,000 phone numbers: `transformEach` | 1.95 / 1.83 ms | 748.54 / 752.27 µs | 2.61x / 2.43x |
+
+Two more runs with `TZ=America/New_York` (load 1.16 and 1.79 as they ended), where both sides look
+up offsets that change with summer time: `parseDate` took 2.39 / 2.51 µs in Maskito and 2.89 /
+2.86 µs in Rust (**0.83x / 0.88x**), `stringifyDate` 4.38 / 3.95 µs and 1.92 / 1.90 µs
+(2.28x / 2.08x), and no other row changed from faster to slower or back.
 
 The two slower rows, taken apart:
 
 - A phone pattern is cheap in Maskito and costly to build. Without the crossing
-  ([`examples/prof.rs`](../demo/real-world/maskito-rs/examples/prof.rs), 100,000 calls), one
-  `transform` of a full number takes 4.4 µs in Rust, and 1,000 numbers that share one mask
-  (`transformEach`) take 0.63 µs each: most of a single call is building the mask from its
-  17-element spec, which a batch does once.
-- A `Date` crosses the bridge as JSON text with a marker, and each one costs the port about 1.5 µs.
-  `parseDate` returns one: without the crossing it takes 1.2 µs, with it 3.3 to 3.5 µs, against
-  2.0 µs for Maskito's whole call. Passing `min` and `max` adds two more. In a separate pair of runs
-  on the same machine (load 0.48 before them), `min` and `max` took `stringifyDate` from 1.51x / 1.59x faster to
-  0.77x / 0.78x, and `parseDate` from 0.66x / 0.65x to 0.34x / 0.34x, while Maskito's own times
-  stayed at 4.4 and 2.2 µs.
+  ([`examples/prof.rs`](../demo/real-world/maskito-rs/examples/prof.rs), the median of five runs
+  of 200,000 calls on one core), one `transform` of a full number takes 4.0 µs in Rust, more than
+  Maskito's whole call, and 1,000 numbers that share one mask (`transformEach`, two runs of 1,000)
+  take 0.55 and 0.56 µs each: most of a single call is building the mask from its 17-element spec,
+  which a batch does once.
+- `parseDate` returns a `Date`. Without the crossing it takes 1.27 µs (the same five runs; 1.06 µs
+  before the port followed the time zone), and called from JS 2.22 to 2.24 µs, against 1.59 to
+  1.65 µs for Maskito's whole call. The crossing carries the text, the params object and the
+  result; the `Date` in it now goes as its time value, which took 0.55 to 0.83 µs off each one
+  (below).
+
+What a `Date` costs a call, timed interleaved in one process on one core, the median of 21 rounds
+per build, two runs, `TZ=UTC`: the port as it was, with each `Date` sent as JSON text; the same port
+with each `Date` sent as its time value; and the port now, which also follows the time zone.
+Microseconds per call:
+
+| Call | Maskito | JSON text | time value | time value, zone followed |
+| --- | ---: | ---: | ---: | ---: |
+| `parseDate` | 1.94 / 1.82 | 2.89 / 2.65 | 2.06 / 2.10 | 2.44 / 2.41 |
+| `parseDate` with `min` and `max` | 1.84 / 1.84 | 5.53 / 5.29 | 3.32 / 3.41 | 3.55 / 3.63 |
+| `stringifyDate` | 3.58 / 3.59 | 2.24 / 2.23 | 1.64 / 1.65 | 1.77 / 1.84 |
+| `stringifyDate` with `min` and `max` | 3.68 / 3.64 | 4.51 / 4.51 | 2.84 / 2.88 | 2.93 / 3.07 |
+| `parseDateTime` | 4.63 / 4.63 | 3.92 / 3.81 | 3.15 / 3.23 | 3.37 / 3.50 |
+| `stringifyDateTime` | 6.84 / 6.86 | 3.36 / 3.40 | 2.68 / 2.68 | 2.90 / 2.99 |
+| `parseTime` (no `Date`) | 1.66 / 1.67 | 0.94 / 0.94 | 0.95 / 0.96 | 0.94 / 0.97 |
+
+The time value takes 0.55 to 0.83 µs off a call that moves one `Date` and 1.63 to 2.21 µs off one
+that moves three; following the zone adds 0.09 to 0.38 µs to a call that makes or reads a date.
+The three builds load into one process only with more static TLS than glibc sets aside
+(`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`; see "Not fixed" below).
 
 rust-anything's own `bench` times every export on its recorded cases, crossing included (two runs
-on the same machine):
+on the same machine, load 1.24 and 1.20 as each ended):
 
 | Function | Recorded cases | Speedup, run 1 / run 2 |
 | --- | ---: | --- |
-| `transform` | 3,347 | 4.7x / 4.8x faster |
-| `transformState` | 5,777 | 4.0x / 4.1x faster |
-| `transformEach` | 341 | 5.9x / 5.8x faster |
-| `parseNumber` | 1,439 | 2.1x / 2.0x faster |
-| `parseNumberBigint` | 1,439 | 1.2x / 1.8x faster |
-| `stringifyNumber` | 794 | 5.2x / 5.1x faster |
-| `parseDate` | 761 | **4.7x / 3.0x slower** |
-| `stringifyDate` | 298 | **1.2x / 1.3x slower** |
-| `parseTime` | 912 | 1.03x / 1.01x slower |
-| `stringifyTime` | 479 | 1.04x slower / 1.1x faster |
-| `parseDateTime` | 429 | **1.9x / 2.0x slower** |
-| `stringifyDateTime` | 240 | 1.1x / 1.04x faster |
+| `transform` | 3,347 | 5.3x / 5.2x faster |
+| `transformState` | 5,777 | 4.3x / 4.5x faster |
+| `transformEach` | 341 | 6.0x / 6.1x faster |
+| `parseNumber` | 1,439 | 2.1x / 2.1x faster |
+| `parseNumberBigint` | 1,439 | 1.4x / 1.3x faster |
+| `stringifyNumber` | 794 | 5.0x / 5.0x faster |
+| `parseDate` | 761 | **2.3x / 2.3x slower** |
+| `stringifyDate` | 298 | 1.02x / 1.04x faster |
+| `parseTime` | 912 | 1.01x / 1.04x faster |
+| `stringifyTime` | 479 | 1.01x / 1.3x faster |
+| `parseDateTime` | 429 | **1.7x / 1.7x slower** |
+| `stringifyDateTime` | 240 | 1.2x / 1.2x faster |
 
-Geometric mean 1.5x and 1.6x faster. The `stringifyDate` row differs from the first table's: there
-the call passes one `Date`, while 192 of the 298 recorded calls pass two or three (`min`, `max`)
-and 79 throw. `bench` advises switching on the six faster functions only
-(`enable --only transform --only transformState ...`) and keeping `parseDate`, `stringifyDate` and
+Geometric mean 1.7x and 1.8x faster. The date rows are slower here than in the tables above, and
+their recorded calls are not the ones timed there: 594 of the 761 `parseDate` calls and 360 of the
+429 `parseDateTime` calls are generated text that is not a date and get `null` (Maskito's calls
+average 777 to 784 ns and 2,071 to 2,119 ns over all the cases of each), and 192 of the 298
+`stringifyDate` calls pass two or three `Date`s (`min`, `max`) and 79 throw. `bench` advises
+switching on the seven functions at least 1.1x faster in both runs (`enable --only transform
+--only transformState ...`; the second run adds `stringifyTime`) and keeping `parseDate` and
 `parseDateTime` in Maskito, or moving their callers to Rust too.
 
 What the port had to get right:
@@ -841,9 +869,32 @@ What the port had to get right:
   what Node's ICU gives for the numbers Maskito sends there.
 - The number mask's `createInitializationOnlyPreprocessor` runs on the first call of its options
   only, so the port builds fresh options for every call, as the adapter does.
-- Maskito reads dates in local time. The port reads them as UTC: the cases were recorded, and the
-  port matches them, with `TZ=UTC`. In another time zone `parseDate`, `parseDateTime` and the two
-  date stringifiers give other results than Maskito, and nothing refuses the call.
+- Maskito reads dates in local time, which V8 asks of ICU. The port follows the local time zone
+  the same way ([`tz.rs`](../demo/real-world/maskito-rs/src/port/tz.rs)): it finds the host's zone
+  as ICU does (`TZ`, then the file `/etc/localtime` links to, then a file of `/usr/share/zoneinfo`
+  with the same bytes, then the C library's zone names), carries ICU 78.3's zone data (tz 2026e, the
+  data of Node 24.22.3), and answers what ICU's `OlsonTimeZone` and `SimpleTimeZone` answer: the
+  offset at an instant, and for a local time in a gap or a repeated hour the instant V8 picks.
+  Maskito's default min and max dates and its `Intl.DateTimeFormat` keep the zone the module loaded
+  in, so the port takes that zone when its library loads. Checked against Node 24.22.3 on Linux
+  x86_64: V8's offsets and local times for all 639 zone IDs ICU knows and 13 other `TZ` values
+  (unset, empty, a POSIX rule, a path, abbreviations), at every transition and the ms around it, in
+  each gap and repeat, along the final rules to year 275000 and at random, 1,193,600 probes with 0
+  differences, and for 13 setups of `/etc/localtime` (links, a relative link, copies, none, a file
+  no zone matches); recorded and replayed in 28 settings of `TZ`, each with the inputs
+  `zone-edges.mjs` writes at every change of its offset since 1900 (23 zone IDs, from Kiritimati
+  at +14 to Pago Pago at -11, among them Lord Howe's half hour of summer time, Chatham at +12:45,
+  Kathmandu, Tehran, Casablanca and Troll, and `TZ` empty, unset, `PST`, `JST-9` and a POSIX
+  rule), 617,128 of 617,157 cases and 141,255 of the batch's 141,274 the same, the other 29 being
+  the cache below; and after the program assigns `process.env.TZ`, 56,480 calls in ten
+  zones the same (32,026 differ when the port takes the zone at its first call instead). The planted
+  mistakes the probes catch are in the crate's README. Not copied: V8 caches offsets and assumes no
+  two changes within 19 days, so for a while after it has looked up times near a shorter period
+  (Noronha's week of summer time in October 2000) it can answer with the offset around it; the port
+  answers what V8 answers with the cache empty. Those are the 29 cases of Noronha's recording that
+  differ (in one, V8 writes the hour as `24:00:00.000`): on the same 2,570 inputs in one process,
+  Maskito differs from the port on those 29, and agrees with it on all 2,570 when the cache is
+  emptied (by assigning `process.env.TZ`) before each `Date` operation.
 
 Found in the tool, and fixed (each with a test that fails without the fix):
 
@@ -868,6 +919,9 @@ Found in the tool, and fixed (each with a test that fails without the fix):
   batch's `Vec<u16>`, which a TS recording holds as a string, and compared only the 80 that throw.
   It now reads those strings as code units, counts what it leaves out, says so, and fails when that
   is more than a tenth of the cases: 3,347/3,347.
+- A `Date` crossed the napi wire as JSON text with a marker, through `enc` and `revive`. It now
+  crosses as its time value, both ways, and the port sees the marker it saw before (the table
+  above).
 
 A review of those fixes found seven more places where they stopped short, also fixed with a test
 each: the MCP server read `diff`'s stop on one case as a retryable time-out; a crate whose exports
@@ -879,8 +933,13 @@ the JSON path; Ruby, Go and Java batches accepted a `Vec<u16>` result they canno
 import walk missed what `record`'s resolve hook finds (`./x.js` for `x.mts`, `/index.mts`, the one
 set of tsconfig `paths` the hook applies to every file).
 
-Not fixed: a `Date` crosses the napi bridge as JSON text with a marker, about 1.5 µs each (above),
-which is most of why the date parsers are slower per call than Maskito.
+Not fixed: two napi modules built with mimalloc, the allocator `bridge` gives a crate with batches,
+do not load into one Node process here (glibc 2.39): with one build of the port loaded, another
+fails with "cannot allocate memory in static TLS block". mimalloc's thread-local storage is of the
+initial-exec kind, which a library loaded at run time takes from a small reserve;
+`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` made room for three. Built with mimalloc's
+`local_dynamic_tls` feature, a build of the port loaded next to another in either order; what that
+costs a batch is not measured, so `bridge` does not ask for it yet.
 
 What it does not cover: `@maskito/phone` (libphonenumber-js), the DOM side (`Maskito` on an element,
 the plugins, the Angular, React and Vue bindings), and `locale` params, which come from V8's ICU

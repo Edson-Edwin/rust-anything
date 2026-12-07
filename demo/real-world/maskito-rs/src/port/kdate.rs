@@ -33,7 +33,7 @@ pub fn with_date_defaults(raw: &DateRaw) -> DateCfg {
     let mode = raw.mode.clone().unwrap_or_else(|| u("dd/mm/yyyy"));
     let min = raw.min.unwrap_or_else(|| {
         if jstr::includes(&mode, w!("y")) {
-            jdate::DEFAULT_MIN_DATE
+            jdate::default_min_date()
         } else {
             kutil::segments_to_date(&Segs(vec![(Seg::Year, u("0"))]), None)
         }
@@ -41,7 +41,7 @@ pub fn with_date_defaults(raw: &DateRaw) -> DateCfg {
     DateCfg {
         separator: raw.separator.clone().unwrap_or_else(|| u(".")),
         min,
-        max: raw.max.unwrap_or(jdate::DEFAULT_MAX_DATE),
+        max: raw.max.unwrap_or_else(jdate::default_max_date),
         mode,
     }
 }
@@ -380,7 +380,7 @@ pub fn date_time_options(raw: &DateTimeRaw) -> JsResult<Options> {
     let template = cfg.template.clone();
     let separator = cfg.date_time_separator.clone();
     let min = if raw.has_min_key {
-        raw.min.unwrap_or(jdate::DEFAULT_MIN_DATE)
+        raw.min.unwrap_or_else(jdate::default_min_date)
     } else {
         cfg.date.min
     };
