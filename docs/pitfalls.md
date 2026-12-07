@@ -144,6 +144,13 @@ compared it with anything; the cheat guard read recorded values and tests, not w
 calls. `gate` now has `spawns` (and `runtime`). A guard against a cheat is not finished until a planted port that
 does it, and one that does it with the escape hatch's mark, are both refused (`selftest`).
 
+**A batch check compared only the cases it could write.** The generated check skipped a recorded
+case whose values it could not write as the batch's Rust types, and a `Vec<u16>` result, which a TS
+recording holds as a string, was one: Maskito's `TransformIndex` compared its 80 error cases of
+3,347 and said "80/80 cases match". The check counts what it leaves out, says so, and fails when
+that is more than a tenth of the cases. When a batch accepts a new type, record a value of it the
+way the language records it (not the shape the Rust type has) and plant a wrong answer.
+
 **A planted bug can be refused for the wrong reason.** A planted port that did not build, or one
 that a tolerance could not forgive (whole numbers match exactly), looked like a catch. Each
 `selftest` row names the check meant to refuse it and ends `UNEXPECTED` when another one did;
