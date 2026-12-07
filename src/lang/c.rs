@@ -28,6 +28,9 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
     "fixtures",
     "examples",
     "docs",
+    // CMake's compiler probes (`CMakeFiles/<version>/CompilerIdC/CMakeCCompilerId.c`) in a build
+    // folder of any name.
+    "CMakeFiles",
 ];
 
 pub fn discover(root: &Path) -> Result<Workspace> {

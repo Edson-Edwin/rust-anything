@@ -120,6 +120,39 @@ pub(crate) fn state_file(repo: &Path) -> PathBuf {
     repo.join(APP_DIR).join(STATE_FILE)
 }
 
+/// What a wire or a lift with nothing recorded says. One condition, one spelling: a lift with a
+/// front door but no cases, and a wire or a lift with neither, all name `app record`.
+pub(crate) fn no_recorded_cases(repo: &Path, as_given: &Path) -> String {
+    format!(
+        "no recorded cases in {}: run `rust-anything app record {} -- <command>` first",
+        app::cases_dir(repo).display(),
+        app::cli_path(as_given)
+    )
+}
+
+/// With no front door and nothing recorded, the front door is not the step that comes first: it
+/// needs the recording too, and refuses until there is one. Only a library needs neither, and
+/// there `State::load` names the front door, which is what builds it. `exists()` follows the
+/// link, so a state file that is a dangling symlink would read as absent and send a recorded app
+/// to `app record` (review of #1767).
+pub(crate) fn refuse_unrecorded(repo: &Path, as_given: &Path) -> Result<()> {
+    let state_present = std::fs::symlink_metadata(state_file(repo)).is_ok();
+    if !state_present && app::Config::load(repo)?.is_none() && !reads_as_a_library(repo) {
+        bail!("{}", no_recorded_cases(repo, as_given));
+    }
+    Ok(())
+}
+
+/// Whether `app front-door` would build a library for `repo`: the same reading it makes, the
+/// folder's shape and the exports it would wire. A library needs no recording, so a wire or a
+/// lift must not send it to `app record`.
+fn reads_as_a_library(repo: &Path) -> bool {
+    crate::analyze::analyze(repo).is_ok_and(|report| {
+        crate::whole_app::whole_app(repo, &report).shape == "library"
+            && !crate::library::public_api(repo, &report).is_empty()
+    })
+}
+
 impl State {
     pub fn load(repo: &Path) -> Result<State> {
         let path = state_file(repo);
@@ -1321,6 +1354,7 @@ pub fn wire(opts: &WireOptions) -> Result<WireOutcome> {
 
 fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
     let repo = crate::walk::resolve_root(opts.repo)?;
+    refuse_unrecorded(&repo, opts.repo)?;
     let mut state = State::load(&repo)?;
     ensure!(
         !state.lifted,

@@ -291,6 +291,18 @@ fn compiled_hint() -> &'static str {
 /// as one language, and a file of another one is not a source file here. Counting them lets the plan
 /// say why a mixed folder came out empty instead of saying nothing.
 fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
+    present_languages(root)
+        .into_iter()
+        .filter(|other| *other != lang)
+        .filter_map(|other| {
+            let n = discovered(other, root);
+            (n > 0).then_some((other, n))
+        })
+        .collect()
+}
+
+/// The languages with a file of one of their extensions under `root`, in the order of their names.
+fn present_languages(root: &Path) -> Vec<Lang> {
     use clap::ValueEnum;
     let mut present: BTreeMap<&'static str, Lang> = BTreeMap::new();
     for entry in crate::walk::builder(root).build().flatten() {
@@ -301,23 +313,47 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
         let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        for other in Lang::value_variants() {
-            if *other != lang && other.extensions().contains(&ext) {
-                present.entry(other.name()).or_insert(*other);
+        for lang in Lang::value_variants() {
+            if lang.extensions().contains(&ext) {
+                present.entry(lang.name()).or_insert(*lang);
             }
         }
     }
-    present
-        .into_values()
-        .filter_map(|other| {
-            let ws = match other {
-                Lang::Ts => discover::discover(root),
-                _ => crate::lang::discover(other, root),
-            };
-            let n = ws.map_or(0, |ws| ws.files.len());
-            (n > 0).then_some((other, n))
+    present.into_values().collect()
+}
+
+/// The source files `lang`'s own discovery finds under `root`; none when it fails.
+fn discovered(lang: Lang, root: &Path) -> usize {
+    let ws = match lang {
+        Lang::Ts => discover::discover(root),
+        _ => crate::lang::discover(lang, root),
+    };
+    ws.map_or(0, |ws| ws.files.len())
+}
+
+/// The source files ignore rules keep out of each language's own discovery under `root`, for the
+/// languages with no source found there (`found` says which have some), in the order of their
+/// names. For those, all their discovery finds with the rules off is what the rules exclude. So a
+/// folder that discovery skips anyway (a virtual environment, C# build output, a Go folder starting
+/// with `_`) holds no ignored source.
+fn ignored_sources(root: &Path, found: impl Fn(Lang) -> bool) -> Vec<(Lang, usize)> {
+    crate::walk::without_ignore_rules(|| present_languages(root))
+        .into_iter()
+        .filter(|lang| !found(*lang))
+        .filter_map(|lang| {
+            let n = crate::walk::without_ignore_rules(|| discovered(lang, root));
+            (n > 0).then_some((lang, n))
         })
         .collect()
+}
+
+/// "1 file of Go, 2 files of Python": counts of files by language, as the warnings name them.
+fn files_of(counts: &[(Lang, usize)]) -> String {
+    counts
+        .iter()
+        .map(|(lang, n)| format!("{} of {}", crate::report::count(*n, "file"), lang.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn analyze(root: &Path) -> Result<Report> {
@@ -431,12 +467,14 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         && detected != lang
     {
         // The mixed-folder warning says this again, and its advice ("passing `--lang` picks
-        // another") is what the user just did (issue #1206).
+        // another") is what the user just did (issue #1206). Ignored source of other languages
+        // does not say why this language found nothing.
         let mixed = format!("no {} source file was analyzed, but ", lang.name());
+        let ignored_others = format!("no {} source file was analyzed, and ", lang.name());
         let reasons: String = report
             .warnings
             .iter()
-            .filter(|w| !w.starts_with(&mixed))
+            .filter(|w| !w.starts_with(&mixed) && !w.starts_with(&ignored_others))
             .map(|w| {
                 let mut chars = w.chars();
                 match chars.next() {
@@ -981,7 +1019,21 @@ fn build(
     let dependencies = dependency_reports(&reports, lang);
     let mut warnings = Vec::new();
     if ws.files.is_empty() {
-        let hidden = crate::walk::ignored_files(root, lang.extensions());
+        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
+        // are not sources here. Saying so beats "No unit to port was found" with no reason.
+        let others = other_language_sources(root, lang);
+        // Source that ignore rules exclude, of `lang` and of the languages with no source found:
+        // a folder whose only source is ignored is not a folder without source.
+        let ignored = ignored_sources(root, |l| others.iter().any(|(o, _)| *o == l));
+        let hidden = ignored
+            .iter()
+            .find(|(l, _)| *l == lang)
+            .map_or(0, |(_, n)| *n);
+        let hidden_others: Vec<(Lang, usize)> = if hidden == 0 {
+            ignored.into_iter().filter(|(l, _)| *l != lang).collect()
+        } else {
+            Vec::new()
+        };
         let compiled = crate::walk::builder(root)
             .standard_filters(false)
             .max_depth(Some(4))
@@ -993,7 +1045,7 @@ fn build(
                 })
             })
             .count();
-        if hidden == 0 && compiled > 0 {
+        if hidden == 0 && hidden_others.is_empty() && compiled > 0 {
             warnings.push(format!(
                 "no source files were found, only {}. {}",
                 crate::report::count(compiled, "compiled or packaged file"),
@@ -1010,25 +1062,28 @@ fn build(
                 if hidden == 1 { "is" } else { "are" },
             ));
         }
-        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
-        // are not sources here. Saying so beats "No unit to port was found" with no reason.
-        let others = other_language_sources(root, lang);
+        if !hidden_others.is_empty() {
+            let total: usize = hidden_others.iter().map(|(_, n)| n).sum();
+            warnings.push(format!(
+                "no {} source file was analyzed, and {} under {} {} excluded by ignore rules \
+                 (.gitignore or .ignore files in this repository)",
+                lang.name(),
+                files_of(&hidden_others),
+                root.display(),
+                if total == 1 { "is" } else { "are" },
+            ));
+        }
         if !others.is_empty() {
-            let listed: Vec<String> = others
-                .iter()
-                .map(|(other, n)| {
-                    format!("{} of {}", crate::report::count(*n, "file"), other.name())
-                })
-                .collect();
             warnings.push(format!(
                 "no {} source file was analyzed, but {} under {}: one repository is analyzed as one \
                  language, and passing `--lang` picks another",
                 lang.name(),
-                listed.join(", "),
+                files_of(&others),
                 root.display()
             ));
         }
         if hidden == 0
+            && hidden_others.is_empty()
             && compiled == 0
             && others.is_empty()
             && requested_lang.is_none()
