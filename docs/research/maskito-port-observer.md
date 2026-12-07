@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `a6386a9f` (00:33:35, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -74,6 +74,17 @@ Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 20
 | 00:18:22 | `56d0e49e` | `diff` in 0.6 s: `15319/16256 cases match`, `9 distinct differences in 937 cases`; top group `739 parseNumberBigint: return $.$bigint (missing key)`. |
 | 00:18:33–00:18:49 | `016d4883`…`758686e4` | `last-diff.json` holds only 20 mismatches; agent writes `cmp.cjs` to list all mismatches of one function (F14). Finds `want 0n / got {"$bigint":"0"}` (F15) and a `-0` from `rem_euclid` in `jdate.rs` (fixed). |
 | 00:19:12–00:19:49 | `bbde9614`…`b52ac5a5` | Reads `src/wire.rs`, `src/codegen_tswire.rs`, `src/codegen.rs` to locate "the wire bug" (F15). |
+| 00:21:16 | `a912206c` | Another compaction (main agent). |
+| 00:21:39–00:23:31 | `39d8e3fe`…`18fa36d8` | Fixes the binary wire in rust-anything (`src/wire.rs` `write_dyn` sends marker objects as JSON text for the codec's `revive`; `src/codegen_tswire.rs` reader), adds `napi_wire_revives_markers_and_keeps_marker_shaped_objects` to `tests/native.rs`, and checks it fails without the fix (F15). |
+| 00:23:36–00:25:43 | `175b03ee`, `b76c947e` | Rebuilds the CLI (1 min 59 s), `refresh`, `build`. |
+| 00:25:45 | `7624f4aa` | `diff`: `16163/16256 cases match`; the remaining 93 are V8 regex error wording (temporary `regress` backend). |
+| 00:25:59 | `6fb9d14e` | First `rust-anything bench` (load average 4.77, the regex sub-agent fuzzing at the same time): `Overall 2.4x slower`; `transform` 2.9x faster, `parseDate` 4.6x slower; advice "Do not ship this unit for speed..." (F16). |
+| 00:26:56–00:28:51 | `5368ee91`, `c98c6ea5` | Writes its own micro-bench (`micro.mjs`) and a Rust-only timing example (`examples/prof.rs`): "The port itself is slow before any crossing: 21 µs for a number `transform`, 1.9 µs for `parseDate`" (F17). |
+| 00:28:57–00:30:20 | `105c2eac`, `1a87e105` | Profiles with callgrind: "malloc and free are 37% of the time by themselves". |
+| 00:30:22–00:30:35 | `52b1ad13`…`428e1988` | Finds that rust-anything installs mimalloc only for crates with a batch, which it had dropped at 00:03 (F11): "Adding `Vec<u16>` results to batches fixes both." |
+| 00:31:37–00:32:05 | `7446084d`, `476be123` | Measures mimalloc by hand in `prof.rs`: "mimalloc buys only 15–20%. The real cost is the work itself". |
+| 00:32:30–00:32:49 | `7fdc4a03`, `34122dae` | Per-call profile of `parseDate`: 26% ISO formatting with `format!`, 15% param validation, 13% number parsing. |
+| 00:33:13 | `db1d74dc` | "The engine has passed 200,000 random cases against V8 with zero differences" (regex sub-agent); reads its API to swap out `regress`. |
 
 ## 2. Friction log
 
@@ -342,7 +353,7 @@ Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 20
   `rust-anything diff --fn parseNumberBigint --group a81456ef --show 5` to print want/got for one
   group. The group ids (`a81456ef`) are already printed, which makes this a small step.
 
-### F15. The binary wire returned `{"$bigint":"0"}` instead of `0n` (tool bug, under investigation)
+### F15. The binary wire returned `{"$bigint":"0"}` instead of `0n` (tool bug, fixed by the agent in rust-anything)
 - **When**: 00:18:45 (`8d666a11`: `parseNumberBigint("0", {})  want 0n  got {"$bigint":"0"}`, `739/1439 differ`), 00:19:12–00:19:49.
 - **Observation**: `diff` grouped it as `739 a81456ef parseNumberBigint: return $.$bigint (missing key)`
   and `99 parseDate: return $.$date (missing key)`, `6 parseDateTime: ...`. The port returns a
@@ -354,6 +365,13 @@ Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 20
 - **Interpretation**: the diff message "missing key" describes the symptom from the comparison's side,
   which sent the agent to its port first; a message like "port returned a `$bigint` marker object
   where the original returned a bigint" would point at the glue.
+- **Resolution (00:21:39–00:25:46)**: the agent changed `write_dyn` in `src/wire.rs` to send marker
+  objects (`$bigint`, `$date`, `$bytes`, `$buffer`, ...) as JSON text for the JS codec's `revive`, adjusted
+  the reader in `src/codegen_tswire.rs`, and added
+  `napi_wire_revives_markers_and_keeps_marker_shaped_objects` to `tests/native.rs`; it confirmed the
+  test is red without the fix ("every marker came back as an object, `{ $num: 'NaN' }` arrived as NaN").
+  After rebuild: `16163/16256 cases match`. Cost ~25 minutes from first sighting (00:18:45) including a
+  CLI rebuild. This is the second rust-anything bug the port fixed on its branch (with F3).
 - **Proposals**: revive markers in the binary wire's dynamic reader (or have `write_dyn` encode
   markers as typed tags); add a test that bridges a function returning `bigint` and `Date` through a
   `Value`-returning port on both wires (`tests/`); make `diff` name a marker-vs-value mismatch.
@@ -361,6 +379,39 @@ Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 20
 ### F1 (update)
 - `findhang.cjs` (`c7add7b7`, 00:13:43) ran under `Node.js v22.23.5`, while the recording and `diff`
   use Node 24 through the agent's `PATH` export. Third time a probe silently used the other Node.
+
+### F16. `bench` ran on a loaded machine without saying so, and could not tell glue cost from port cost
+- **When**: 00:25:59 (`6fb9d14e`), 00:26:56 (`5368ee91`), 00:28:00 (`c98c6ea5`), 00:28:51.
+- **Observation**: `bench` printed per-function `orig ns/call`, `Rust ns/call` and a verdict, and
+  left out the functions whose cases do not match ("their time is the cost of failing"). The run happened
+  with `load average: 4.77` on 4 cores while the regex sub-agent fuzzed; `docs/pitfalls.md` says to bench
+  on a quiet machine, and `bench` did not check. Its advice ("calling across costs more than the work
+  these functions do. Port a bigger unit") turned out not to be the cause: with its own Rust-only timing
+  (`examples/prof.rs`) the agent found the port itself took 1.9 µs for `parseDate` and 21 µs for a number
+  `transform` before any crossing.
+- **Category**: missing feature + misleading advice.
+- **Proposals**: (1) `bench` reads the load average (or measures idle CPU) and warns or refuses above a
+  threshold, printing the hardware it ran on (pitfalls already require naming it); (2) a split per
+  function: time inside the port alone (call `port::f` from a generated Rust bench harness with the
+  decoded recorded args) next to crossing-included time, so the advice can say "the port itself is
+  slower than the original" vs "the crossing dominates" (`src/harness.rs` `BENCH_JS`, a generated
+  `examples/` bench in `src/codegen.rs`).
+
+### F17. The fast allocator came only with a batch (coupled to F11)
+- **When**: 00:30:22–00:32:05, events `52b1ad13`, `d8121ad6`, `cea235fe`, `585af790`, `3e6bcb7a`, `428e1988`, `7446084d`, `476be123`.
+- **Observation**: callgrind showed `malloc`/`free` at 37% of a number `transform`. `bridge` installs
+  mimalloc only for crates with batches (DECISIONS S12, `src/bridge.rs` ~1943: "crates with batches
+  allocate from all cores at once"). The crate had lost its batch at 00:03 (F11), so it ran on the
+  system allocator. Measured by hand: mimalloc "buys only 15–20%" here.
+- **Category**: unclear default (interaction of two features).
+- **Proposal**: make the allocator choice independent of batches (`bridge --allocator` applies to all
+  native crates, default stays as decided), and have `refresh` say when removing a batch also removes
+  the allocator. Small effect here, but a silent one.
+
+### F12 (update)
+- At 00:32:41 (`6c20c357`) the agent probed V8 on `/(?:a?){99999999999}/` and saw `RangeError: Maximum
+  call stack size exceeded`: maskito inputs can reach V8's stack limits in several places, so a per-case
+  timeout in `diff` matters for this kind of library beyond the one recursion found at 00:13.
 
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
@@ -383,23 +434,28 @@ Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 20
 - `refresh` regenerated `lib.rs`, `index.cjs`, `js.rs`, `wire.rs`, `Cargo.toml` from the new signatures
   in one call once the batch was out of the way.
 - `--inputs` with a generator script is the documented route for realistic cases, and the agent used it.
+- `bench` refused to count functions whose cases do not match ("their time is the cost of failing,
+  not of the work"), which kept a misleading number out of the overall.
+- The red-without-fix habit held for the second tool fix too (F15).
 - Re-recording after the fix was one command and 1 s: `Recorded 2630 cases (946 threw)` with a per-function count.
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
 ## 4. Top improvements (running ranking)
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
-   (F7). ~1,500 hand-written lines before the first maskito function.
-2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). A sub-agent has now built
-   one (`jsre`) with its own differential harness; that harness and table are reusable.
-3. `diff` per-case timeout and progress (F12). ~13 minutes lost on the first diff; any port of
-   recursive code can loop where the original overflowed.
-4. Generated glue bug: binary wire does not revive `$bigint`/`$date` (F15). 844 false mismatches.
-5. Input shaping and recording insight: one generator for `record`/`fuzz`/held-out, a post-record
-   summary, `cases --stats` (F8, F10), and per-group mismatch examples / `diff --group` (F14).
-6. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
-7. Keep adapter validation in the JS glue (guards) so the port is only the library (F9).
-8. `refresh --no-batch` / batches over `Vec<u16>`, and an error that says what to do (F11).
-9. Merge the TS recorder's lone-surrogate fix; name file/line/function in recording parse errors (F3).
+   (F7). ~1,500 hand-written lines before the first maskito function, now also the hot path in the
+   profile (`format!` in ISO dates, number parsing).
+2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). The sub-agent's `jsre`
+   (200,000 random cases, 0 differences) and its oracle are a ready candidate.
+3. `diff` per-case timeout and progress (F12).
+4. Generated glue bugs found by this port: lone surrogates in error messages (F3), markers on the
+   binary wire (F15). Both fixed on the porting branch with tests; merge them.
+5. `bench`: load check and a port-only timing column so advice distinguishes crossing cost from
+   port cost (F16).
+6. Input shaping and recording insight: shared generator, post-record summary, `cases --stats`,
+   per-group mismatch examples / `diff --group` (F8, F10, F14).
+7. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
+8. Keep adapter validation in the JS glue (F9).
+9. Batches over `Vec<u16>`, `refresh --no-batch`, allocator not tied to batches (F11, F17).
 10. Context cost: short docs/commands instead of source reading; compactions every ~20 minutes (F5).
 11. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
