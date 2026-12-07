@@ -578,16 +578,36 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
     // Every file of every unit reaches the same barrels and workspace packages: parse each once.
     let mut type_cache = crate::bridge::TypeCache::default();
     let mut outside_index = None;
+    // Python's exports are read on several threads, in the order the loop below takes them.
+    // Only Python: C and C# keep project types in thread-local state the workers would not see.
+    let mut python_exports = if lang == Lang::Python {
+        let files: Vec<&String> = report.units.iter().flat_map(|u| &u.files).collect();
+        let biggest = files
+            .iter()
+            .filter_map(|f| std::fs::metadata(root.join(f)).ok())
+            .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+            .max()
+            .unwrap_or(0);
+        par_map(&files, crate::obligations::stack_for(biggest), |file| {
+            let (text, _) = read_source(&root.join(file))?;
+            Some(crate::lang::exports(lang, file, &text))
+        })
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     for unit in &mut report.units {
         let (mut exports, mut bridgeable) = (0, 0);
         let mut foreign = Vec::new();
         for file in &unit.files {
-            let Some((text, _)) = read_source(&root.join(file)) else {
-                continue;
-            };
-            let types = crate::bridge::types_in_scope_cached(root, file, &text, &mut type_cache);
             if lang != Lang::Ts {
-                let (functions, classes) = crate::lang::exports(lang, file, &text);
+                let found = python_exports.next().unwrap_or_else(|| {
+                    let (text, _) = read_source(&root.join(file))?;
+                    Some(crate::lang::exports(lang, file, &text))
+                });
+                let Some((functions, classes)) = found else {
+                    continue;
+                };
                 exports += functions.len() + classes.len();
                 foreign.extend(functions);
                 bridgeable += classes
@@ -596,6 +616,10 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
                     .count();
                 continue;
             }
+            let Some((text, _)) = read_source(&root.join(file)) else {
+                continue;
+            };
+            let types = crate::bridge::types_in_scope_cached(root, file, &text, &mut type_cache);
             // A component's markup is not TypeScript: count from its `<script>` blocks, as the scan does.
             let code = crate::ts::script_of(file, &text);
             for f in crate::bridge::ts_functions(root, file, &code, &types) {
@@ -1929,6 +1953,57 @@ mod tests {
             each.starts_with("No export can cross the C ABI bridge"),
             "{each}"
         );
+    }
+
+    #[test]
+    fn python_exports_are_counted_per_unit_in_file_order() {
+        // The exports are read on several threads: each unit still counts its own files', and the
+        // note names the first kept export in file order.
+        let root = std::env::temp_dir().join(format!("ra-py-exports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for unit in ["alpha", "beta"] {
+            std::fs::create_dir_all(root.join("src/pkg").join(unit)).unwrap();
+        }
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"pkg\"\n").unwrap();
+        for (path, text) in [
+            ("src/pkg/__init__.py", ""),
+            ("src/pkg/alpha/__init__.py", ""),
+            (
+                "src/pkg/alpha/a_env.py",
+                "import os\n\ndef home():\n    return os.environ[\"HOME\"]\n",
+            ),
+            (
+                "src/pkg/alpha/b_clock.py",
+                "import time\n\ndef now():\n    return time.time()\n",
+            ),
+            ("src/pkg/beta/__init__.py", ""),
+            (
+                "src/pkg/beta/one.py",
+                "def add(a, b):\n    return a + b\n\nclass Box:\n    pass\n",
+            ),
+            ("src/pkg/beta/two.py", "def mul(a, b):\n    return a * b\n"),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let report = analyze_lang(&root, Lang::Python).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let counts: Vec<(String, usize, usize)> = report
+            .units
+            .iter()
+            .map(|u| (u.id.clone(), u.exports, u.bridgeable))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("src/pkg/".to_string(), 0, 0),
+                ("src/pkg/alpha/".to_string(), 2, 0),
+                ("src/pkg/beta/".to_string(), 3, 3)
+            ],
+            "{:?}",
+            report.units
+        );
+        let note = report.units[1].notes.first().cloned().unwrap_or_default();
+        assert!(note.contains("`home` stays in Python"), "{note}");
     }
 
     #[test]
