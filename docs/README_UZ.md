@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Til | Maqomi | Nimada tekshirilgan |
 | --- | --- | --- |
-| TypeScript/JavaScript | Tasdiqlangan | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Tasdiqlangan | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Tasdiqlangan | CPython'ning `colorsys` moduli (2,400/2,400 holat) |
 | Go | Tasdiqlangan | Go'ning `path` paketi (2,642/2,642) |
 | Ruby | Tasdiqlangan | Ruby 3.3 dagi `shellwords` (1,617/1,617) |

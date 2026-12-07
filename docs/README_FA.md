@@ -163,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | زبان | وضعیت | بررسی‌شده روی |
 | --- | --- | --- |
-| TypeScript/JavaScript | تأییدشده | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | تأییدشده | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | تأییدشده | `colorsys` از CPython (2,400/2,400 مورد) |
 | Go | تأییدشده | `path` از Go (2,642/2,642) |
 | Ruby | تأییدشده | `shellwords` از Ruby 3.3 (1,617/1,617) |

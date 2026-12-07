@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Ngôn ngữ | Trạng thái | Kiểm tra trên |
 | --- | --- | --- |
-| TypeScript/JavaScript | Đã xác minh | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Đã xác minh | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Đã xác minh | `colorsys` của CPython (2,400/2,400 case) |
 | Go | Đã xác minh | `path` của Go (2,642/2,642) |
 | Ruby | Đã xác minh | `shellwords` từ Ruby 3.3 (1,617/1,617) |

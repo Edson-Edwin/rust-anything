@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 言語 | 状態 | 確認対象 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 検証済み | CPython の `colorsys`（2,400/2,400 ケース） |
 | Go | 検証済み | Go の `path`（2,642/2,642） |
 | Ruby | 検証済み | Ruby 3.3 の `shellwords`（1,617/1,617） |

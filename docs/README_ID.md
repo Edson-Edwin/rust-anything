@@ -164,7 +164,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Bahasa | Status | Diperiksa pada |
 | --- | --- | --- |
-| TypeScript/JavaScript | Terverifikasi | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Terverifikasi | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Terverifikasi | `colorsys` milik CPython (2,400/2,400 kasus) |
 | Go | Terverifikasi | `path` milik Go (2,642/2,642) |
 | Ruby | Terverifikasi | `shellwords` dari Ruby 3.3 (1,617/1,617) |

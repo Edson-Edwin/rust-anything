@@ -164,7 +164,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | ภาษา | สถานะ | ตรวจกับ |
 | --- | --- | --- |
-| TypeScript/JavaScript | ยืนยันแล้ว | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | ยืนยันแล้ว | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | ยืนยันแล้ว | `colorsys` ของ CPython (2,400/2,400 เคส) |
 | Go | ยืนยันแล้ว | `path` ของ Go (2,642/2,642) |
 | Ruby | ยืนยันแล้ว | `shellwords` จาก Ruby 3.3 (1,617/1,617) |

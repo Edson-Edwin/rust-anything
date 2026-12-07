@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 语言 | 状态 | 检查对象 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 已验证 | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 已验证 | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 已验证 | CPython 的 `colorsys`（2,400/2,400 个用例） |
 | Go | 已验证 | Go 的 `path`（2,642/2,642） |
 | Ruby | 已验证 | Ruby 3.3 的 `shellwords`（1,617/1,617） |
