@@ -9,7 +9,7 @@ significantly better, and keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 "Observation" is what the transcript shows; "Interpretation" and "Proposal" are the observer's.
 
-Coverage so far: events from the first (22:48:27) up to `80085a90` (23:58:29). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
+Coverage so far: events from the first (22:48:27) up to `308b3482` (00:20:47, 2026-12-07). Since 23:15 the transcript interleaves the main agent and its regex sub-agent; entries say which when it matters.
 
 ## 1. Timeline
 
@@ -61,6 +61,19 @@ Coverage so far: events from the first (22:48:27) up to `80085a90` (23:58:29). S
 | 23:53:12 | `9e892a16` | "now writing the adapter (input checks with the exact JS error messages)" (F9). |
 | 23:56:09, 23:58:05 | `8203c25c`, `ecb464fc` | Sub-agent writes the regex compiler (AST to flat program) and a heap-based backtracking matcher. |
 | 23:57:33–23:58:29 | `060262e9`…`80085a90` | Main agent reads `src/codegen.rs`, `src/wire.rs`, `src/fuzz.rs` to learn how `Vec<u16>` strings cross, and analyses `cases.jsonl` with Python to see which argument types occur (F8, F10). |
+| 00:01:52 | `5eca9dc7` | `port.rs` written; port compiles except the generated bindings, as signatures changed (strings now `Vec<u16>`). |
+| 00:02:15 | `c98111d4` | `rust-anything refresh .` refuses: `error: batch results must be numbers, booleans or strings; transform returns Vec<u16>` (F11). |
+| 00:03:09 | `a2fef5b3` | Agent backs up and edits `rust-anything.json` by hand to drop the batch; `refresh` then regenerates bindings. |
+| 00:03:18 | `b1919f78` | `rust-anything build . && rust-anything diff .`: the build succeeds; `diff` runs past the 600 s tool limit without output (F12). |
+| 00:06:07–00:13:40 | `8b84f035`…`3a9fac5c` | Sub-agent's differential harness for `jsre` vs Node: 1,540 hand-written cases 0 differ; 9,640 maskito-derived 0 differ; 20,000 random: 45 differ, then 3. jsre runs `/^\d{2}\/\d{2}$/` at 47–74 ns per exec. |
+| 00:13:37 | `9957402a` | Main agent: "The diff hangs: one case loops forever inside the native call (a rust-anything gap too: `diff` has no per-case timeout or progress for in-process calls)". |
+| 00:13:43–00:16:00 | `c7add7b7`…`3ee82ff9` | Writes `findhang.cjs` (runs each case, prints its index) to find the case: #10, a time mask whose maskito recursion ends in V8 with `RangeError: Maximum call stack size exceeded`; ports the recursion with a cycle check. |
+| 00:16:03 | `813a4dce` | First complete `diff`: `comparison: exact`, `2537/2630 cases match`, `6 distinct differences in 93 cases` (regex-message wording). |
+| 00:16:42–00:16:46 | `0fa2c18c`, `430ba0a4` | Greps its own session transcript to recover which `record` flags it had used (F13). |
+| 00:18:05–00:18:19 | `3127137f`…`5997b9f0` | Writes `curated-inputs.mjs` (13,626 inputs from maskito's documented masks and typing scenarios); `record --inputs` takes 1.9 s: `Recorded 16256 cases (1268 threw)`. |
+| 00:18:22 | `56d0e49e` | `diff` in 0.6 s: `15319/16256 cases match`, `9 distinct differences in 937 cases`; top group `739 parseNumberBigint: return $.$bigint (missing key)`. |
+| 00:18:33–00:18:49 | `016d4883`…`758686e4` | `last-diff.json` holds only 20 mismatches; agent writes `cmp.cjs` to list all mismatches of one function (F14). Finds `want 0n / got {"$bigint":"0"}` (F15) and a `-0` from `rem_euclid` in `jdate.rs` (fixed). |
+| 00:19:12–00:19:49 | `bbde9614`…`b52ac5a5` | Reads `src/wire.rs`, `src/codegen_tswire.rs`, `src/codegen.rs` to locate "the wire bug" (F15). |
 
 ## 2. Friction log
 
@@ -274,6 +287,81 @@ Coverage so far: events from the first (22:48:27) up to `80085a90` (23:58:29). S
   every ~20 minutes, so anything rust-anything can answer in a short command output instead of source
   reading saves repeated work.
 
+### F11. `refresh` refused a batch after a return type changed, and the fix was a hand edit of the manifest
+- **When**: 00:02:15–00:03:13, events `c98111d4`, `7d104833`, `1e6c5071`, `6a16f8da`, `805c3679`, `5670bdcc`, `a2fef5b3`, `151a5b58` (~1 minute, 8 calls including reading `src/codegen_batch.rs`).
+- **Observation**: `bridge ... --batch transform:value` was accepted when `transform` returned
+  `string`. To keep lone surrogates the agent changed the port to return `Vec<u16>`; `refresh` then
+  stopped: `error: batch results must be numbers, booleans or strings; transform returns Vec<u16>`
+  (`src/codegen_batch.rs:170`). There is no flag to drop or change a batch, so the agent copied
+  `rust-anything.json` to a backup and removed the batch entry with a Python script.
+- **Category**: missing feature + unclear error message.
+- **Proposals**: (1) the error should say what to do: "drop the batch with `rust-anything refresh
+  --no-batch transform` or keep `String`"; (2) add that flag (`src/main.rs` `Refresh`,
+  `src/bridge.rs`); (3) support `Vec<u16>` results in batches (`RESULTS` in `src/codegen_batch.rs` ~103),
+  since `Vec<u16>` is the type the codegen itself recommends for strings that may hold lone surrogates
+  (`src/codegen.rs` line 10).
+
+### F12. `diff` hung on a port that loops, with no timeout and no progress (tool gap; the agent named it)
+- **When**: 00:03:18 to 00:16:00 (~13 minutes), events `b1919f78`, `32272205` (moved to background after 600 s), `3ce72d56`, `5f4a92cd`, `9957402a`, `c7add7b7`, `2ff720a7`, `725c2d37`.
+- **Observation**: the first `rust-anything diff .` printed nothing for over 10 minutes. The agent's
+  diagnosis: "one case loops forever inside the native call (a rust-anything gap too: `diff` has no
+  per-case timeout or progress for in-process calls)". It killed the run and wrote `findhang.cjs`, a
+  loop that prints each case index before calling the port, which showed case #10 (an input on which
+  maskito's own recursion overflows V8's stack, recorded as `RangeError: Maximum call stack size
+  exceeded`; the Rust loop never ends). `rust-anything diff --help` has no `--timeout`; `gate`'s held-out
+  step already stops a port after twelve case timeouts (`docs/pitfalls.md`, "A port that matched the
+  recorded cases...").
+- **Category**: missing feature (tool gap).
+- **Proposals**: give `diff` a per-case time limit (default e.g. 10 s) for in-process drivers, enforced
+  by running cases in a worker/child that can be killed, and report the case that timed out as a
+  mismatch with its index and function; print progress every N cases or seconds when stdout is not
+  a TTY. Files: `src/harness.rs` (`DIFF_JS`, `diff`), `src/main.rs` (`Diff`). Also, a recorded
+  `RangeError: Maximum call stack size exceeded` is a hint the port should guard recursion; `diff` could
+  list such cases first. Lost: ~13 minutes, most of it waiting.
+
+### F13. The recording does not remember how it was made
+- **When**: 00:16:21–00:16:46, events `420ee0f1`, `40927a4e`, `6056c62a`, `0fa2c18c`, `430ba0a4`.
+- **Observation**: after several compactions, to re-record with extra inputs the agent needed the
+  flags it had used (`--module .../dist/maskito.mjs --messages`). `recorded-from.json` keeps the unit,
+  fingerprint, loosened settings, case count and coverage (`src/recording.rs` ~145), not the command.
+  The agent grepped its own session log (`d964d99e-....jsonl`) for `rust-anything record`.
+- **Category**: missing feature.
+- **Proposal**: save the `record` invocation (flags, `--module`, `--inputs` paths, Node version, TZ,
+  locale) in `recorded-from.json`, and add `rust-anything record --again [--inputs more.jsonl]` that
+  re-runs it. This also covers F1 (Node version) and F4 (a bundle recorded via `--module`).
+
+### F14. `last-diff.json` keeps 20 mismatches; the agent wrote its own replay to see the rest
+- **When**: 00:18:29–00:18:49, events `53ef4d90`, `016d4883`, `77a43af7`, `8d666a11`, `758686e4`.
+- **Observation**: with 937 mismatches in 9 groups, `.rust-anything/last-diff.json` had
+  `len(d['mismatches']) == 20` (all from `transform*`), so none of the 739 `parseNumberBigint`
+  mismatches could be inspected from it. The agent wrote `cmp.cjs` (replays one function's cases
+  through `index.cjs`, prints want/got) and added an env switch to skip regex-message cases.
+  `SHOWN_MISMATCHES` truncation is in `src/harness.rs` ~1817/1955.
+- **Category**: missing feature.
+- **Proposal**: keep a few examples per difference group in `last-diff.json` (not 20 overall), and add
+  `rust-anything diff --fn parseNumberBigint --group a81456ef --show 5` to print want/got for one
+  group. The group ids (`a81456ef`) are already printed, which makes this a small step.
+
+### F15. The binary wire returned `{"$bigint":"0"}` instead of `0n` (tool bug, under investigation)
+- **When**: 00:18:45 (`8d666a11`: `parseNumberBigint("0", {})  want 0n  got {"$bigint":"0"}`, `739/1439 differ`), 00:19:12–00:19:49.
+- **Observation**: `diff` grouped it as `739 a81456ef parseNumberBigint: return $.$bigint (missing key)`
+  and `99 parseDate: return $.$date (missing key)`, `6 parseDateTime: ...`. The port returns a
+  `serde_json::Value` holding marker objects; on the generated binary wire path the JS reader
+  (`rDyn`, `case 7` object, `src/codegen_tswire.rs:354`) builds a plain object and does not revive
+  `$bigint`/`$date` markers as the JSON path's decoder does. The agent is reading
+  `src/wire.rs` `write_dyn` and the codec in `src/codegen.rs` (~1530) to fix it.
+- **Category**: tool bug (generated glue).
+- **Interpretation**: the diff message "missing key" describes the symptom from the comparison's side,
+  which sent the agent to its port first; a message like "port returned a `$bigint` marker object
+  where the original returned a bigint" would point at the glue.
+- **Proposals**: revive markers in the binary wire's dynamic reader (or have `write_dyn` encode
+  markers as typed tags); add a test that bridges a function returning `bigint` and `Date` through a
+  `Value`-returning port on both wires (`tests/`); make `diff` name a marker-vs-value mismatch.
+
+### F1 (update)
+- `findhang.cjs` (`c7add7b7`, 00:13:43) ran under `Node.js v22.23.5`, while the recording and `diff`
+  use Node 24 through the agent's `PATH` export. Third time a probe silently used the other Node.
+
 ## 3. What worked well
 - `SKILL.md` and `languages/typescript.md` gave the agent a plan in two reads (22:48:41–22:49:16); its
   task list (analyze → adapter/bridge/record → port → gate/bench → docs) follows the skill's order.
@@ -285,22 +373,33 @@ Coverage so far: events from the first (22:48:27) up to `80085a90` (23:58:29). S
 - `record` generated 2,630 cases over 12 functions once the surrogate bug was fixed, with
   `dropped.json` showing nothing dropped and `timed-out.json` empty: the files the agent needed to
   rule things out were there.
+- Speed of the loop once the port existed: `record --inputs` of 13,626 curated inputs took 1.9 s
+  (16,256 cases), and `diff` of all of them 0.6 s (00:18:19, 00:18:23). That makes re-record/diff
+  iterations essentially free.
+- `diff`'s grouped output (`comparison: exact`, `N distinct differences`, a count, a group id and a
+  path per group, e.g. `739 a81456ef parseNumberBigint: return $.$bigint`) told the agent at once
+  that 3 new groups were not regex wording (00:18:26: "two new groups appeared: bigint results and
+  date results"). The `⟨o⟩`/`⟨v⟩` markers showing the first differing character in a message were clear.
+- `refresh` regenerated `lib.rs`, `index.cjs`, `js.rs`, `wire.rs`, `Cargo.toml` from the new signatures
+  in one call once the batch was out of the way.
+- `--inputs` with a generator script is the documented route for realistic cases, and the agent used it.
 - Re-recording after the fix was one command and 1 s: `Recorded 2630 cases (946 threw)` with a per-function count.
 - The repository's pitfall discipline transferred: the agent mirrored the Java driver's existing fix
   and proved its regression test fails without the fix, as `docs/pitfalls.md` asks.
 
 ## 4. Top improvements (running ranking)
 1. A JS runtime crate for TS ports (UTF-16 strings, `String.prototype`, Number/BigInt, Date, errors)
-   (F7). ~1,500 hand-written lines before the first maskito function; every TS port needs a subset.
-2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (or a named crate with known
-   divergences) (F6). Largest single cost: a sub-agent is re-implementing V8's regex parser, compiler
-   and matcher.
-3. Input shaping: one generator for `record`/`fuzz`/held-out, a post-record summary of what was drawn
-   and what threw, a doc of the generator's choices (F8), and `cases --stats` (F10).
-4. Keep adapter validation in the JS glue (guards) so the port is only the library (F9).
-5. Merge the TS recorder's lone-surrogate fix; name file/line/function in recording parse errors (F3).
-6. Record the Node version and warn on mismatch, incl. `engines.node` in `doctor`/`analyze` (F1).
-7. Context cost: short docs/commands in place of reading `src/harness.rs`/`src/fuzz.rs`; a short
-   STATUS summary (F5). Compactions every ~20 minutes.
-8. Say in `languages/typescript.md` that tsconfig path aliases are resolved by `record` (F4).
-9. MCP server availability in cloud sessions / `doctor` (F2).
+   (F7). ~1,500 hand-written lines before the first maskito function.
+2. Regex support: `RegExp` crossing as data plus a V8-compatible engine (F6). A sub-agent has now built
+   one (`jsre`) with its own differential harness; that harness and table are reusable.
+3. `diff` per-case timeout and progress (F12). ~13 minutes lost on the first diff; any port of
+   recursive code can loop where the original overflowed.
+4. Generated glue bug: binary wire does not revive `$bigint`/`$date` (F15). 844 false mismatches.
+5. Input shaping and recording insight: one generator for `record`/`fuzz`/held-out, a post-record
+   summary, `cases --stats` (F8, F10), and per-group mismatch examples / `diff --group` (F14).
+6. Save the record command (+ Node version, TZ) and `record --again` (F13, F1).
+7. Keep adapter validation in the JS glue (guards) so the port is only the library (F9).
+8. `refresh --no-batch` / batches over `Vec<u16>`, and an error that says what to do (F11).
+9. Merge the TS recorder's lone-surrogate fix; name file/line/function in recording parse errors (F3).
+10. Context cost: short docs/commands instead of source reading; compactions every ~20 minutes (F5).
+11. tsconfig path aliases in the TS guide (F4); MCP server in cloud sessions (F2).
