@@ -3703,7 +3703,12 @@ mod tests {
                 "check,fmt",
             ],
         ] {
-            let cli = super::Cli::try_parse_from(argv).unwrap();
+            let cli = std::thread::Builder::new()
+                .stack_size(super::STACK_SIZE)
+                .spawn(move || super::Cli::try_parse_from(argv).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
             let super::Cmd::App { command } = cli.command else {
                 panic!("expected app");
             };
