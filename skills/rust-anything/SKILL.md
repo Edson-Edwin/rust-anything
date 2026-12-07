@@ -129,7 +129,10 @@ rust-anything record <crate>                   # the original's behavior on edge
 - A class (TS/JS, Python) is explored: `record` calls every method in every state the class
   reaches (up to `--explore-states`, default 100) and records each transition followed by the calls
   that tell the state it reaches from every other state, so a port that answers right but keeps the
-  wrong state fails `diff`. Before porting a class, read its states with `rust-anything explore
+  wrong state fails `diff` within those bounds: transitions past `--explore-depth` or the state
+  bound, and checks past 10,000 scenarios a class, are not made. Read the line `record` prints for
+  each class (the bound that stopped it, how many transitions were checked) before relying on it.
+  Before porting a class, read its states with `rust-anything explore
   <crate>` (each by its shortest call sequence, with its fields): the port must keep what tells them
   apart. When the small default arguments cannot reach the states that matter, set them in
   `explore.json` in the crate (`{"Class": {"ctor": [[..]], "calls": {"method": [[..]]}}}`).

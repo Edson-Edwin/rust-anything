@@ -95,7 +95,7 @@ Runs the original's code or commands.
 | `class` | string |  | Only this class. |
 | `states` | integer |  | Stop after this many distinct states of a class (default 100). |
 | `depth` | integer |  | The longest call sequence to follow (default 8). |
-| `dot` | string |  | Also write the state graph as Graphviz DOT to this file. |
+| `dot` | string |  | Also write the state graph as Graphviz DOT to this new file, in a folder that exists (an existing file is refused). |
 | `resolve_from` | string |  | Resolve npm packages the original imports from this folder's node_modules. |
 | `sandbox` | boolean |  | Run the original as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |

@@ -4,7 +4,9 @@ set -eu
 list=${1:-.github/upstreams.json}
 write=${UPSTREAM_WRITE:-0}
 
-jq -c '.[]' "$list" | while IFS= read -r entry; do
+entries=$(jq -c '.[]' "$list")
+printf '%s\n' "$entries" | while IFS= read -r entry; do
+  [ -n "$entry" ] || continue
   repo=$(printf '%s' "$entry" | jq -r .repo)
   seen=$(printf '%s' "$entry" | jq -r .commit)
   ported=$(printf '%s' "$entry" | jq -r .ported)

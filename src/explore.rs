@@ -32,6 +32,16 @@ const MAX_SCENARIOS: usize = 10_000;
 const CHECKED_STATES: usize = 2_000;
 const SHOWN_FIELDS: usize = 96;
 const UNSET: u32 = u32::MAX;
+const JS_BUILT_IN_ERRORS: [&str; 8] = [
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bounds {
@@ -45,6 +55,62 @@ impl Default for Bounds {
             states: 100,
             depth: 8,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Compare {
+    pub messages: bool,
+    pub ignore_key_order: bool,
+    pub float_tolerance: Option<f64>,
+    pub python: bool,
+}
+
+impl Compare {
+    pub fn of(manifest: &Manifest) -> Self {
+        Self {
+            messages: manifest.messages,
+            ignore_key_order: manifest.ignore_key_order,
+            float_tolerance: manifest.float_tolerance,
+            python: manifest.language == Lang::Python,
+        }
+    }
+
+    fn answer(&self, answer: &Value) -> Value {
+        let Some(error) = answer.get("error") else {
+            let value = exact(answer);
+            return if self.ignore_key_order || self.float_tolerance.is_some() {
+                sorted(&value)
+            } else {
+                value
+            };
+        };
+        let text = error.as_str().unwrap_or_default();
+        let class = if self.python {
+            text.split(':').next().unwrap_or_default()
+        } else {
+            match answer.get("error_type").and_then(Value::as_str) {
+                Some(t) if JS_BUILT_IN_ERRORS.contains(&t) => t,
+                Some(_) => "Error",
+                None => "",
+            }
+        };
+        if self.messages {
+            json!({ "error": class, "message": text })
+        } else {
+            json!({ "error": class })
+        }
+    }
+}
+
+fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+        Value::Object(o) => {
+            let keys: BTreeMap<&String, Value> = o.iter().map(|(k, x)| (k, sorted(x))).collect();
+            Value::Object(keys.into_iter().map(|(k, x)| (k.clone(), x)).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -149,6 +215,8 @@ pub struct Graph {
     #[serde(skip)]
     pub module: Option<String>,
     #[serde(skip)]
+    pub compare: Compare,
+    #[serde(skip)]
     plan: std::sync::OnceLock<Plan>,
 }
 
@@ -158,6 +226,7 @@ struct Plan {
     checked: usize,
     capped: bool,
     alike: usize,
+    untaken: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +245,12 @@ pub struct Summary {
     pub stopped_by: Vec<Bound>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unrecorded: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub alike: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub untaken: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub missing: usize,
     pub bounds: Bounds,
 }
 
@@ -474,15 +549,20 @@ fn small(s: &Shape, types: &[LocalType], depth: usize, values: &Values) -> Vec<V
             [pick(0), pick(1)].into_iter().flatten().collect()
         }
         Shape::Object(props, _) => {
+            let candidates: Vec<(&String, bool, Vec<Value>)> = props
+                .iter()
+                .map(|(name, is_optional, shape)| {
+                    (name, *is_optional, small(shape, types, depth + 1, values))
+                })
+                .collect();
             let object = |n: usize, optional: bool| -> Option<Value> {
                 let mut fields = serde_json::Map::new();
-                for (name, is_optional, shape) in props {
+                for (name, is_optional, options) in &candidates {
                     if *is_optional && !optional {
                         continue;
                     }
-                    let options = small(shape, types, depth + 1, values);
                     let value = options.get(n.min(options.len().saturating_sub(1)))?.clone();
-                    fields.insert(name.clone(), value);
+                    fields.insert((*name).clone(), value);
                 }
                 Some(Value::Object(fields))
             };
@@ -536,6 +616,9 @@ pub fn case(
     let mut case = json!({ "class": class, "ctor": domain.ctors[ctor], "calls": calls });
     if let Some(at) = snapshot {
         case[SNAPSHOT] = json!(at);
+        if !domain.ignore.is_empty() {
+            case["ignore"] = json!(domain.ignore);
+        }
     }
     case
 }
@@ -576,6 +659,7 @@ pub fn explore(class: &str, domain: Domain, bounds: Bounds, run: &mut Runner) ->
         runs: 0,
         unrecorded: 0,
         module: None,
+        compare: Compare::default(),
         plan: std::sync::OnceLock::new(),
     };
     let stop = |graph: &mut Graph, bound: Bound| {
@@ -741,7 +825,8 @@ pub fn explore(class: &str, domain: Domain, bounds: Bounds, run: &mut Runner) ->
 
 struct Machine {
     next: Vec<Vec<Option<usize>>>,
-    answer: Vec<Vec<Option<String>>>,
+    answer: Vec<Vec<Option<(String, Value)>>>,
+    tolerance: Option<f64>,
 }
 
 impl Machine {
@@ -758,18 +843,28 @@ impl Machine {
                 (0..n)
                     .map(|c| {
                         let recorded = s.failed.is_none() && s.recorded.get(c) == Some(&true);
-                        recorded
-                            .then(|| s.answers.get(c).map(|a| exact(a).to_string()))
-                            .flatten()
+                        recorded.then(|| s.answers.get(c)).flatten().map(|a| {
+                            let seen = graph.compare.answer(a);
+                            (seen.to_string(), seen)
+                        })
                     })
                     .collect()
             })
             .collect();
-        Self { next, answer }
+        Self {
+            next,
+            answer,
+            tolerance: graph.compare.float_tolerance,
+        }
     }
 
     fn differ(&self, a: usize, b: usize, c: usize) -> bool {
-        matches!((&self.answer[a][c], &self.answer[b][c]), (Some(p), Some(q)) if p != q)
+        match (&self.answer[a][c], &self.answer[b][c]) {
+            (Some(p), Some(q)) if p.0 != q.0 => self
+                .tolerance
+                .is_none_or(|t| !crate::tolerance::values_close(&p.1, &q.1, t)),
+            _ => false,
+        }
     }
 
     fn separates(&self, a: usize, b: usize, calls: &[usize]) -> bool {
@@ -920,8 +1015,13 @@ impl Graph {
             path.push(t.call);
             (s.ctor, path)
         };
-        runs.extend(self.transitions.iter().map(after));
         let mut plan = Plan::default();
+        let taken = self.transitions.len().min(cap.saturating_sub(runs.len()));
+        if taken < self.transitions.len() {
+            plan.capped = true;
+            plan.untaken = self.transitions.len() - taken;
+        }
+        runs.extend(self.transitions[..taken].iter().map(after));
         if n == 0 || self.transitions.is_empty() {
             plan.runs = without_prefixes(runs);
             return plan;
@@ -971,7 +1071,7 @@ impl Graph {
                 run.extend(calls);
                 runs.push((ctor, run));
             }
-            if transition {
+            if transition && !set.is_empty() {
                 plan.checked += 1;
             }
         }
@@ -1007,6 +1107,9 @@ impl Graph {
             capped: plan.capped,
             stopped_by: self.stopped_by.clone(),
             unrecorded: self.unrecorded,
+            alike: plan.alike,
+            untaken: plan.untaken,
+            missing: 0,
             bounds: self.bounds,
         }
     }
@@ -1031,7 +1134,7 @@ impl Graph {
 
     pub fn dot(&self) -> String {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let mut out = format!("strict digraph \"{}\" {{\n", esc(&self.class));
+        let mut out = format!("digraph \"{}\" {{\n", esc(&self.class));
         for s in &self.states {
             let mut label = format!("S{}\\n{}", s.id, esc(&self.path_text(s)));
             if let Some(fields) = &s.fields {
@@ -1044,19 +1147,30 @@ impl Graph {
             };
             let _ = writeln!(out, "  S{} [label=\"{label}\"{style}];", s.id);
         }
+        let mut edges: Vec<(usize, String, Vec<String>)> = Vec::new();
+        let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
         for t in &self.transitions {
-            let target = match t.to {
-                Some(to) => format!("S{to}"),
-                None => format!("\"S{}?{}\"", t.from, t.call),
-            };
-            if t.to.is_none() {
-                let _ = writeln!(out, "  {target} [label=\"?\",shape=plaintext];");
+            let label = esc(&self.call_text(t.call));
+            match t.to {
+                Some(to) => match pairs.get(&(t.from, to)) {
+                    Some(&i) => edges[i].2.push(label),
+                    None => {
+                        pairs.insert((t.from, to), edges.len());
+                        edges.push((t.from, format!("S{to}"), vec![label]));
+                    }
+                },
+                None => {
+                    let target = format!("\"S{}?{}\"", t.from, t.call);
+                    let _ = writeln!(out, "  {target} [label=\"?\",shape=plaintext];");
+                    edges.push((t.from, target, vec![label]));
+                }
             }
+        }
+        for (from, target, labels) in edges {
             let _ = writeln!(
                 out,
-                "  S{} -> {target} [label=\"{}\"];",
-                t.from,
-                esc(&self.call_text(t.call))
+                "  S{from} -> {target} [label=\"{}\"];",
+                labels.join("\\n")
             );
         }
         out.push_str("}\n");
@@ -1143,10 +1257,11 @@ impl Graph {
         if alike > 0 {
             let _ = writeln!(
                 out,
-                "  {alike} {} of states {} only in fields that no call sequence tried here shows; \
-                 list such fields under \"ignore\" in {SETTINGS} to merge them",
+                "  {alike} {} of states no call sequence tried here tells apart as `diff` compares \
+                 answers (fields no call shows, or error messages, key order or float digits \
+                 `diff` does not compare); list such fields under \"ignore\" in {SETTINGS} to \
+                 merge them",
                 if alike == 1 { "pair" } else { "pairs" },
-                if alike == 1 { "differs" } else { "differ" },
             );
         }
         let stuck = self.stuck();
@@ -1167,8 +1282,7 @@ impl Graph {
 
 pub fn summary_line(s: &Summary) -> String {
     let mut text = format!(
-        "{}: {} state{}, {} transition{}, reached by up to {} call{}; {} scenario{} take{} every \
-         transition",
+        "{}: {} state{}, {} transition{}, reached by up to {} call{}; {} scenario{} take{} ",
         s.class,
         s.states,
         plural(s.states),
@@ -1180,10 +1294,23 @@ pub fn summary_line(s: &Summary) -> String {
         plural(s.scenarios),
         if s.scenarios == 1 { "s" } else { "" },
     );
+    if s.untaken > 0 {
+        let _ = write!(text, "{} of them", s.transitions - s.untaken);
+    } else {
+        text.push_str("every transition");
+    }
     if s.transitions > 0 && s.checked == s.transitions {
         text.push_str(" and check the state each one reaches");
     } else if s.checked > 0 {
         let _ = write!(text, " and check the state {} of them reach", s.checked);
+    }
+    if s.alike > 0 {
+        let _ = write!(
+            text,
+            "; {} pair{} of states no call tells apart",
+            s.alike,
+            plural(s.alike)
+        );
     }
     for bound in &s.stopped_by {
         let _ = write!(
@@ -1202,12 +1329,19 @@ pub fn summary_line(s: &Summary) -> String {
             }
         );
     }
+    if s.untaken > 0 {
+        let _ = write!(
+            text,
+            "; recording the other {} would pass {MAX_SCENARIOS} scenarios",
+            s.untaken
+        );
+    }
     if s.capped && s.states > CHECKED_STATES {
         let _ = write!(
             text,
             "; the states transitions reach are checked up to {CHECKED_STATES} states only"
         );
-    } else if s.capped {
+    } else if s.capped && s.untaken == 0 {
         let _ = write!(
             text,
             "; checking the state more transitions reach would pass {MAX_SCENARIOS} scenarios"
@@ -1221,7 +1355,47 @@ pub fn summary_line(s: &Summary) -> String {
             plural(s.unrecorded)
         );
     }
+    if s.missing > 0 {
+        let _ = write!(
+            text,
+            "; {} of the scenarios {} not in the recording (left out or timed out), so not \
+             every transition above is checked",
+            s.missing,
+            if s.missing == 1 { "is" } else { "are" }
+        );
+    }
     text
+}
+
+fn scenario_key(case: &Value) -> String {
+    json!([
+        case["class"],
+        crate::fuzz::norm(&case["ctor"]),
+        crate::fuzz::norm(&case["calls"])
+    ])
+    .to_string()
+}
+
+pub fn recorded_summaries(graphs: &[Graph], recorded: &str) -> Vec<Summary> {
+    let held: std::collections::HashSet<String> = recorded
+        .lines()
+        .filter(|line| line.contains("\"class\""))
+        .filter_map(|line| harness::parse_deep(line).ok())
+        .filter(|case| case.get("class").is_some())
+        .map(|case| scenario_key(&case))
+        .collect();
+    graphs
+        .iter()
+        .map(|graph| {
+            let mut summary = graph.summary();
+            summary.missing = graph
+                .scenarios()
+                .iter()
+                .filter(|case| !held.contains(&scenario_key(case)))
+                .count();
+            summary
+        })
+        .collect()
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1267,14 +1441,28 @@ fn same_case(asked: &Value, recorded: &Value) -> bool {
         && crate::fuzz::norm(&asked["calls"]) == crate::fuzz::norm(&recorded["calls"])
 }
 
-fn read_back(cases: &[Value], text: &str) -> Vec<Option<Value>> {
+fn same_text(asked: &Value, recorded: &Value) -> bool {
+    let text = |case: &Value, key: &str| serde_json::to_string(&case[key]).ok();
+    asked["class"] == recorded["class"]
+        && text(asked, "ctor") == text(recorded, "ctor")
+        && text(asked, "calls") == text(recorded, "calls")
+}
+
+fn read_back(cases: &[Value], text: &str, exact: bool) -> Vec<Option<Value>> {
     let mut found: Vec<Option<Value>> = vec![None; cases.len()];
     let mut at = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(recorded) = harness::parse_deep(line) else {
             continue;
         };
-        let Some(offset) = cases[at..].iter().position(|c| same_case(c, &recorded)) else {
+        let matches = |c: &Value| {
+            if exact {
+                same_text(c, &recorded)
+            } else {
+                same_case(c, &recorded)
+            }
+        };
+        let Some(offset) = cases[at..].iter().position(matches) else {
             continue;
         };
         at += offset;
@@ -1361,11 +1549,12 @@ fn explore_classes(
                 .collect();
             let out = harness::record_with(opts, manifest, &inputs)?;
             let text = std::fs::read_to_string(&out).unwrap_or_default();
-            Ok(read_back(cases, &text))
+            Ok(read_back(cases, &text, manifest.language == Lang::Python))
         };
         let mut graph = explore(&class.name, domain, bounds, &mut run)
             .with_context(|| format!("exploring the states of {}", class.name))?;
         graph.module = Some(module.clone());
+        graph.compare = Compare::of(manifest);
         graphs.push(graph);
     }
     Ok(graphs)
@@ -1378,6 +1567,7 @@ pub struct Options<'a> {
     pub resolve_from: Option<&'a Path>,
     pub node_args: &'a [String],
     pub sandbox: bool,
+    pub dot: Option<&'a Path>,
 }
 
 pub fn explore_crate(opts: &Options) -> Result<Vec<Graph>> {
@@ -1411,6 +1601,9 @@ pub fn explore_crate(opts: &Options) -> Result<Vec<Graph>> {
     if opts.bounds.states == 0 {
         bail!("`--states` must be at least 1");
     }
+    if let Some(path) = opts.dot {
+        check_new_file(path)?;
+    }
     if opts.sandbox {
         crate::process::sandbox_tool()?;
     }
@@ -1424,7 +1617,81 @@ pub fn explore_crate(opts: &Options) -> Result<Vec<Graph>> {
         node_args: opts.node_args,
         sandbox: opts.sandbox,
     };
-    run_original(&record_opts, &manifest, opts.bounds, opts.class)
+    let graphs = run_original(&record_opts, &manifest, opts.bounds, opts.class)?;
+    refuse_secrets(&graphs, harness::unicode_env())?;
+    if let Some(path) = opts.dot {
+        create_new_file(path, &graphs.iter().map(Graph::dot).collect::<String>())?;
+    }
+    Ok(graphs)
+}
+
+fn refuse_secrets(
+    graphs: &[Graph],
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> Result<()> {
+    let mut lines = String::new();
+    for graph in graphs {
+        let line = json!({ "class": graph.class, "domain": graph.domain, "states": graph.states });
+        let _ = writeln!(lines, "{line}");
+    }
+    let found = harness::recorded_secrets(&lines, environment);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let listed: Vec<String> = found
+        .iter()
+        .map(|(name, classes)| format!("{name} (in {})", classes.join(", ")))
+        .collect();
+    bail!(
+        "the states explored held the value of {}, which `explore` would show: nothing was \
+         printed or written. Explore without those variables (`env -u NAME rust-anything explore \
+         ...`), or list the fields that hold them under \"ignore\" in {SETTINGS}",
+        listed.join("; ")
+    )
+}
+
+fn check_new_file(path: &Path) -> Result<()> {
+    if path.file_name().is_none() {
+        bail!("{} names no file", path.display());
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+        && !dir.is_dir()
+    {
+        bail!(
+            "the folder {} does not exist: create it first, nothing is created for you",
+            dir.display()
+        );
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        bail!(
+            "{} already exists: remove it or name another file",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn create_new_file(path: &Path, text: &str) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!(
+                    "{} already exists: remove it or name another file",
+                    path.display()
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("creating {}", path.display()))
+            }
+        })?;
+    if let Err(e) = std::io::Write::write_all(&mut file, text.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(anyhow::Error::new(e).context(format!("writing {}", path.display())));
+    }
+    Ok(())
 }
 
 pub fn recorded(crate_dir: &Path) -> Option<Vec<Summary>> {
@@ -1806,6 +2073,51 @@ mod tests {
             line.contains(&format!("would pass {MAX_SCENARIOS} scenarios")),
             "{line}"
         );
+        let base = graph.plan_within(10);
+        assert!(base.capped && base.runs.len() <= 10 && base.checked == 0);
+        assert_eq!(base.untaken, graph.transitions.len() - 10);
+        let mut summary = graph.summary();
+        summary.scenarios = base.runs.len();
+        summary.checked = 0;
+        summary.untaken = base.untaken;
+        let line = summary_line(&summary);
+        assert!(
+            line.contains("take 10 of them")
+                && line.contains(&format!("recording the other {} would pass", base.untaken))
+                && !line.contains("every transition")
+                && !line.contains("checking the state"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_scenario_missing_from_the_recording_is_reported() {
+        let graph = explore_lru(
+            &[1],
+            &["a", "b"],
+            Bounds {
+                states: 100,
+                depth: 10,
+            },
+        );
+        let lines: Vec<String> = simulate(&graph.scenarios())
+            .into_iter()
+            .flatten()
+            .map(|line| line.to_string())
+            .collect();
+        let all = lines.join("\n");
+        assert_eq!(
+            recorded_summaries(std::slice::from_ref(&graph), &all)[0].missing,
+            0
+        );
+        let some = lines[1..].join("\n");
+        let summary = recorded_summaries(std::slice::from_ref(&graph), &some).remove(0);
+        assert_eq!(summary.missing, 1);
+        let line = summary_line(&summary);
+        assert!(
+            line.contains("1 of the scenarios is not in the recording"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1869,10 +2181,161 @@ mod tests {
         assert!(
             graph
                 .report()
-                .contains("6 pairs of states differ only in fields"),
+                .contains("6 pairs of states no call sequence tried here tells apart"),
             "{}",
             graph.report()
         );
+        let summary = graph.summary();
+        assert_eq!((summary.checked, summary.alike), (0, 6));
+        let line = summary_line(&summary);
+        assert!(
+            !line.contains("check the state")
+                && line.contains("; 6 pairs of states no call tells apart;"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_call_that_differs_only_in_what_diff_does_not_compare_tells_no_states_apart() {
+        let mut run = |cases: &[Value]| -> Result<Vec<Option<Value>>> {
+            Ok(cases
+                .iter()
+                .map(|c| {
+                    let calls = c["calls"].as_array().unwrap();
+                    let mut results = vec![json!({ "ok": true })];
+                    let mut state = None;
+                    let mut high = false;
+                    for (i, call) in calls.iter().enumerate() {
+                        if c[SNAPSHOT].as_u64() == Some(i as u64) {
+                            state = Some(json!({ "high": high }));
+                        }
+                        results.push(match call["method"].as_str().unwrap() {
+                            "explain" if high => json!({ "error": "ValueError: high" }),
+                            "explain" => json!({ "error": "ValueError: low" }),
+                            "read" => json!({ "ok": high }),
+                            _ => {
+                                high = !high;
+                                json!({ "ok": null })
+                            }
+                        });
+                    }
+                    if c[SNAPSHOT].as_u64() == Some(calls.len() as u64) {
+                        state = Some(json!({ "high": high }));
+                    }
+                    let mut line = json!({ "class": c["class"], "ctor": c["ctor"], "calls": c["calls"], "results": results });
+                    if let Some(state) = state {
+                        line["state"] = state;
+                    }
+                    Some(line)
+                })
+                .collect())
+        };
+        let call = |method: &str| Call {
+            method: method.into(),
+            args: Vec::new(),
+        };
+        let domain = Domain {
+            ctors: vec![Vec::new()],
+            calls: vec![call("explain"), call("read"), call("flip")],
+            ignore: Vec::new(),
+        };
+        let bounds = Bounds {
+            states: 10,
+            depth: 4,
+        };
+        let mut graph = explore("Toggle", domain, bounds, &mut run).unwrap();
+        assert_eq!(graph.states.len(), 2, "{}", graph.report());
+        let witness = |graph: &Graph| Separations::of(&Machine::of(graph)).calls(0, 1);
+        graph.compare = Compare {
+            python: true,
+            ..Compare::default()
+        };
+        assert_eq!(witness(&graph), Some(vec![1]));
+        graph.compare.messages = true;
+        assert_eq!(witness(&graph), Some(vec![0]));
+    }
+
+    #[test]
+    fn answers_are_compared_the_way_diff_compares_them() {
+        let seen = |compare: &Compare, answer: &Value| compare.answer(answer).to_string();
+        let thrown = |text: &str, class: &str| json!({ "error": text, "error_type": class });
+        let js = Compare::default();
+        assert_eq!(
+            seen(&js, &thrown("x", "HighError")),
+            seen(&js, &thrown("y", "LowError"))
+        );
+        assert_eq!(
+            seen(&js, &thrown("x", "Error")),
+            seen(&js, &thrown("x", "LowError"))
+        );
+        assert_ne!(
+            seen(&js, &thrown("x", "RangeError")),
+            seen(&js, &thrown("x", "TypeError"))
+        );
+        let messages = Compare {
+            messages: true,
+            ..js
+        };
+        assert_ne!(
+            seen(&messages, &thrown("x", "HighError")),
+            seen(&messages, &thrown("y", "HighError"))
+        );
+        let (ab, ba) = (
+            json!({ "ok": { "a": 1, "b": 2 } }),
+            json!({ "ok": { "b": 2, "a": 1 } }),
+        );
+        assert_ne!(seen(&js, &ab), seen(&js, &ba));
+        let unordered = Compare {
+            ignore_key_order: true,
+            ..js
+        };
+        assert_eq!(seen(&unordered, &ab), seen(&unordered, &ba));
+    }
+
+    #[test]
+    fn the_dot_graph_draws_one_edge_per_pair_of_states_with_every_call_on_it() {
+        let graph = explore_lru(
+            &[1],
+            &["a", "b"],
+            Bounds {
+                states: 100,
+                depth: 10,
+            },
+        );
+        let dot = graph.dot();
+        assert!(dot.starts_with("digraph \"Lru\""), "{dot}");
+        let edges: Vec<&str> = dot.lines().filter(|l| l.contains(" -> ")).collect();
+        let pairs: std::collections::HashSet<(usize, Option<usize>)> =
+            graph.transitions.iter().map(|t| (t.from, t.to)).collect();
+        assert!(pairs.len() < graph.transitions.len(), "{dot}");
+        assert_eq!(edges.len(), pairs.len(), "{dot}");
+        let labels: usize = edges
+            .iter()
+            .map(|l| l.split("label=\"").nth(1).unwrap().split("\\n").count())
+            .sum();
+        assert_eq!(labels, graph.transitions.len(), "{dot}");
+    }
+
+    #[test]
+    fn states_that_hold_an_environment_secret_are_refused_by_its_name() {
+        let secret = "s3cret-value-for-the-test";
+        let mut graph = explore_lru(
+            &[1],
+            &["a"],
+            Bounds {
+                states: 10,
+                depth: 2,
+            },
+        );
+        graph.states[1].fields = Some(json!({ "token": secret }));
+        let env = |value: &str| vec![("MY_API_TOKEN".to_string(), value.to_string())];
+        let graphs = std::slice::from_ref(&graph);
+        let err = format!("{:#}", refuse_secrets(graphs, env(secret)).unwrap_err());
+        assert!(
+            err.contains("MY_API_TOKEN (in Lru)") && !err.contains(secret),
+            "{err}"
+        );
+        assert!(refuse_secrets(graphs, env("a-value-no-state-holds")).is_ok());
     }
 
     #[test]
@@ -2052,6 +2515,17 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_object_arguments_take_one_pass_per_level() {
+        let mut text = String::from("number");
+        for _ in 0..40 {
+            text = format!("{{ a: {text}; b?: string }}");
+        }
+        let values = small(&shape::parse(&text), &[], 0, &Values::default());
+        assert_eq!(values.len(), 2, "{values:?}");
+        assert!(values[1]["b"].is_string(), "{values:?}");
+    }
+
+    #[test]
     fn fresh_values_come_from_the_seed_and_change_the_domain() {
         let a = Values::fresh(1);
         assert_eq!(a, Values::fresh(1));
@@ -2137,7 +2611,21 @@ mod tests {
         ];
         let text = "{\"class\":\"A\",\"ctor\":[1],\"calls\":[],\"results\":[{\"ok\":true}]}\n\
                     {\"class\":\"A\",\"ctor\":[3],\"calls\":[],\"results\":[{\"ok\":true}]}\n";
-        let found = read_back(&cases, text);
+        let found = read_back(&cases, text, false);
         assert!(found[0].is_some() && found[1].is_none() && found[2].is_some());
+    }
+
+    #[test]
+    fn python_lines_are_paired_with_the_case_whose_numbers_they_repeat_exactly() {
+        let cases = vec![
+            json!({ "class": "A", "ctor": [1], "calls": [] }),
+            json!({ "class": "A", "ctor": [1.0], "calls": [] }),
+        ];
+        let text =
+            "{\"class\": \"A\", \"ctor\": [1.0], \"calls\": [], \"results\": [{\"ok\": true}]}\n";
+        let found = read_back(&cases, text, true);
+        assert!(found[0].is_none() && found[1].is_some(), "{found:?}");
+        let found = read_back(&cases, text, false);
+        assert!(found[0].is_some() && found[1].is_none(), "{found:?}");
     }
 }

@@ -412,8 +412,28 @@ fn explore_lists_the_states_as_text_json_and_dot_and_leaves_the_recording() {
         serde_json::json!([])
     );
     let graph = std::fs::read_to_string(&dot).unwrap();
-    assert!(graph.starts_with("strict digraph \"Lru\""), "{graph}");
+    assert!(graph.starts_with("digraph \"Lru\""), "{graph}");
     assert!(graph.contains("S0 -> S"), "{graph}");
+    assert_eq!(
+        std::fs::read_to_string(p.crate_dir.join(harness::CASES)).unwrap(),
+        before
+    );
+    for (target, why) in [
+        (dot.clone(), "already exists"),
+        (p.crate_dir.join(harness::CASES), "already exists"),
+        (p.root.join("missing").join("states.dot"), "does not exist"),
+    ] {
+        let out = common::cli()
+            .arg("explore")
+            .arg(&p.crate_dir)
+            .arg("--dot")
+            .arg(&target)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{err}");
+    }
+    assert_eq!(std::fs::read_to_string(&dot).unwrap(), graph);
     assert_eq!(
         std::fs::read_to_string(p.crate_dir.join(harness::CASES)).unwrap(),
         before

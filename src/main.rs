@@ -369,7 +369,8 @@ enum Cmd {
         /// The longest call sequence to follow.
         #[arg(long, value_name = "N", default_value_t = 8)]
         depth: usize,
-        /// Also write the state graph as Graphviz DOT to this file.
+        /// Also write the state graph as Graphviz DOT to this new file, in a folder that exists
+        /// (an existing file is refused).
         #[arg(long, value_name = "FILE")]
         dot: Option<PathBuf>,
         /// Print the states, transitions and calls as JSON.
@@ -2125,15 +2126,8 @@ fn run() -> Result<ExitCode> {
                 resolve_from: resolve_from.as_deref(),
                 node_args: &node_args,
                 sandbox,
+                dot: dot.as_deref(),
             })?;
-            if let Some(path) = &dot {
-                let text: String = graphs
-                    .iter()
-                    .map(rust_anything::explore::Graph::dot)
-                    .collect();
-                std::fs::write(path, text)
-                    .with_context(|| format!("writing {}", path.display()))?;
-            }
             if json {
                 say!(
                     "{}",

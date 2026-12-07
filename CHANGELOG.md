@@ -53,8 +53,8 @@
   output names the bound that stopped it, and `explore.json` in the crate sets the arguments, fields to ignore and
   bounds per class. `record` prints a line per class, `recorded-from.json` keeps it, and `gate` and the
   `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
-  transitions per method, states where every call throws and states only their fields tell apart, and writes the
-  graph as Graphviz DOT with `--dot`. Every `fuzz` round and `gate`'s held-out check explore each class again
+  transitions per method, states where every call throws and states no call tells apart, and writes the
+  graph as Graphviz DOT to a new file with `--dot`. Every `fuzz` round and `gate`'s held-out check explore each class again
   with argument values drawn from their seed and run what the recording does not hold through the original and
   the port, so a class recorded without exploration, or a state only other values reach, is checked too
   (`fuzz --explore-states`, `--explore-depth`) (#1228).

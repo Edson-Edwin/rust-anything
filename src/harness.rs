@@ -692,15 +692,11 @@ pub fn record_exploring(
         decoded,
     } = generate_cases(opts, &manifest)?;
     check_original(opts.module, &manifest)?;
-    let explored = crate::explore::run_original(opts, &manifest, explore, None)?;
+    let graphs = crate::explore::run_original(opts, &manifest, explore, None)?;
     let mut cases = cases;
-    for graph in &explored {
+    for graph in &graphs {
         cases.extend(graph.scenarios());
     }
-    let explored: Vec<crate::explore::Summary> = explored
-        .iter()
-        .map(crate::explore::Graph::summary)
-        .collect();
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let _ = std::fs::remove_file(&timed_out_path);
@@ -737,6 +733,10 @@ pub fn record_exploring(
         );
     }
     refuse_recorded_secrets(&out, previous, unicode_env())?;
+    let explored = crate::explore::recorded_summaries(
+        &graphs,
+        &std::fs::read_to_string(&out).unwrap_or_default(),
+    );
     let coverage = if manifest.language == crate::lang::Lang::Python {
         crate::recording::python_coverage(&coverage_dir, &manifest)
     } else {
@@ -1000,7 +1000,7 @@ fn record_node(
     std::fs::write(
         &script,
         format!(
-            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{}\n{RECORD_JS}",
+            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{SNAPSHOT_JS}\n{}\n{RECORD_JS}",
             crate::pin::PIN_JS
         ),
     )?;
@@ -4218,6 +4218,22 @@ const changedArgs = (before, args) => {
 }
 "#;
 
+const SNAPSHOT_JS: &str = r#"
+const withoutAccessors = (v, stack = []) => {
+  if (v === null || typeof v !== 'object') return v
+  if (stack.includes(v)) return { $cycle: true }
+  const next = [...stack, v]
+  if (Array.isArray(v)) return v.map(x => withoutAccessors(x, next))
+  if (v instanceof Map) return new Map([...v].map(([k, x]) => [withoutAccessors(k, next), withoutAccessors(x, next)]))
+  if (v instanceof Set) return new Set([...v].map(x => withoutAccessors(x, next)))
+  if (ArrayBuffer.isView(v) || v instanceof Date || v instanceof RegExp || v instanceof Error) return v
+  return Object.fromEntries(Object.keys(v).map(k => {
+    const d = Object.getOwnPropertyDescriptor(v, k)
+    return [k, d && 'value' in d ? withoutAccessors(d.value, next) : { $accessor: true }]
+  }))
+}
+"#;
+
 const RECORD_JS: &str = r#"
 import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
@@ -4250,9 +4266,11 @@ const callRecord = async (call) => {
   }
 }
 // A class scenario: construct, then call each method in turn; every step's result is recorded.
-const fieldsOf = (instance) => {
+const fieldsOf = (instance, ignore = []) => {
   try {
-    const text = JSON.stringify(enc(instance))
+    const fields = withoutAccessors(instance)
+    if (Object.getPrototypeOf(fields) === Object.prototype) for (const k of ignore) delete fields[k]
+    const text = JSON.stringify(enc(fields))
     return text.length <= 20000 ? JSON.parse(text) : { $sha256: createHash('sha256').update(text).digest('hex') }
   }
   catch {
@@ -4272,12 +4290,12 @@ const runScenario = async (Class, c) => {
     return { results, state }
   }
   for (const [i, call] of c.calls.entries()) {
-    if (c.snapshot === i) state = fieldsOf(instance)
+    if (c.snapshot === i) state = fieldsOf(instance, c.ignore)
     const step = await callRecord(() => instance[call.method](...call.args.map(dec)))
     if (step === undefined) return undefined
     results.push(step)
   }
-  if (c.snapshot === c.calls.length) state = fieldsOf(instance)
+  if (c.snapshot === c.calls.length) state = fieldsOf(instance, c.ignore)
   return { results, state }
 }
 for (const [index, c] of inputs.entries()) {
@@ -5196,6 +5214,39 @@ for (const T of [Float64Array, Float32Array, Int32Array, Uint8ClampedArray, BigI
 }
 assert(JSON.stringify(enc(new Float64Array([1, 2]))) !== JSON.stringify(enc(new Int32Array([1, 2]))), 'kinds differ')
 assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
+"#
+        );
+        let Ok(out) = Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_state_snapshot_runs_no_getter() {
+        let script = format!(
+            "{CODEC_JS}\n{SNAPSHOT_JS}\n{}",
+            r#"
+const assert = (ok, what) => { if (!ok) { console.error(what); process.exit(1) } }
+let reads = 0
+const inner = { b: 2 }
+Object.defineProperty(inner, 'c', { enumerable: true, get: () => ++reads })
+const o = { a: 1 }
+Object.defineProperty(o, 'count', { enumerable: true, get: () => ++reads })
+Object.assign(o, { nested: inner, list: [inner], map: new Map([['k', inner]]) })
+const held = { b: 2, c: { $accessor: true } }
+const want = { a: 1, count: { $accessor: true }, nested: held, list: [held], map: { $map: [['k', held]] } }
+const got = JSON.stringify(enc(withoutAccessors(o)))
+assert(got === JSON.stringify(want), got)
+assert(reads === 0, 'a getter ran')
+assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
 "#
         );
         let Ok(out) = Command::new("node")

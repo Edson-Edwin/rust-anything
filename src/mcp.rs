@@ -1055,7 +1055,7 @@ fn tool_schemas() -> Value {
                 "class": { "type": "string", "description": "Only this class." },
                 "states": { "type": "integer", "description": "Stop after this many distinct states of a class (default 100)." },
                 "depth": { "type": "integer", "description": "The longest call sequence to follow (default 8)." },
-                "dot": { "type": "string", "description": "Also write the state graph as Graphviz DOT to this file." },
+                "dot": { "type": "string", "description": "Also write the state graph as Graphviz DOT to this new file, in a folder that exists (an existing file is refused)." },
                 "resolve_from": { "type": "string", "description": "Resolve npm packages the original imports from this folder's node_modules." },
                 "sandbox": { "type": "boolean", "description": "Run the original as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
@@ -1935,11 +1935,8 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 resolve_from: resolve_from.as_deref(),
                 node_args: &strings("node_args")?,
                 sandbox: opt_bool(args, "sandbox")?.unwrap_or(false),
+                dot: dot.as_deref(),
             })?;
-            if let Some(dot) = &dot {
-                let text: String = graphs.iter().map(crate::explore::Graph::dot).collect();
-                std::fs::write(dot, text).with_context(|| format!("writing {}", dot.display()))?;
-            }
             json!({
                 "schema": crate::state::schema("explore"),
                 "classes": graphs,
