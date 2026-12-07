@@ -13,11 +13,12 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `d0916cce` (01:25:16 on 2026-12-07).
-The port has matched 16,256/16,256 recorded cases since 00:43:40. From 00:51 the agent has been
-changing rust-anything itself for what the port surfaced (UTF-16 batch results, a `diff` watchdog,
-pitfall and STATUS entries) and speeding up the port and the regex engine. `gate` has not run;
-clippy findings in the port were being cleaned at 01:10 "so `gate` can pass".
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `dddff083` (01:48:01 on 2026-12-07).
+The port has matched 16,256/16,256 recorded cases since 00:43:40. **The first `gate` (01:40) failed
+on two checks only**: `size` ("9829 lines of Rust for 462 lines of TypeScript/JavaScript (21.3x)")
+and `panics` (one `.expect(`); `behavior`, `batch` and `held-out` ("532 fresh and 450 perturbed inputs
+match the original") passed. The agent is now fixing how rust-anything follows the original's imports
+(path aliases, cycles), which also affects the recording's fingerprint.
 
 ## 1. Step ledger
 
@@ -112,6 +113,12 @@ clippy findings in the port were being cleaned at 01:10 "so `gate` can pass".
 | 01:14:34 | `2bf18245` | **Ninth compaction** (the regex subagent's) | – | – | I18 |
 | 01:15:06–01:15:08 | `c9e846c3`, `3ba82370` | Node CPU profile of one `parseDate` call through the generated glue: "7228 ns … 52.6 wireCall index.cjs:166, 17.1 enc index.cjs:13, 8.3 wDyn, 3.4 wJson, 2.9 rDyn, 2.5 revive": the JS side of the crossing, with its JSON codec, is a large share of the call | 2 | 0:02 | I8, I29 |
 | 01:15:24–01:25:16 | `1ebf17fb`…`d0916cce` | (subagent) speeds up `jsre`: a `search_simple` fast path, a hand-written `hot.py` over `callgrind --dump-instr=yes` to read per-instruction costs of `jsre::vm::search_vm`; the main agent reads maskito's `generate-mask-expression.ts` again | ≈25 | ≈10 | I32 |
+| 01:25:52–01:33:36 | `aa2c2c1e`…`a8196f5f` | Full rust-anything suite: "My `wire.rs` template change broke Go/Java crates (they lack serde_json's `unbounded_depth` feature, and their wire readers don't know the new tag)"; fix plus a unit test `only_js_crates_get_the_js…`; maskito still "16256/16256", batch "80/80" | ≈15 | 7:44 | recovered (I33) |
+| 01:34:14–01:41:30 | `b96fc3a1`…`69ea75c1` | The remaining failures (`java_cli_records_and_replays`, `java_cli_lifts_to_pure_rust`, `a_failed_put_back…`, `a_failed_write_puts_back…`, `a_publish_that_fails…`) rerun **on the base commit in a separate worktree**: they fail there too, so they are the environment, not this change | ≈8 | 7:16 | **yes** (good practice; costs 228 s per `tests/app.rs` run) |
+| 01:39:56–01:40:47 | `639e318c`, `f5ceed53` | **First `gate`**: 17 checks pass, incl. "behavior 16256/16256", "batch 80/80", "held-out 532 fresh and 450 perturbed inputs match the original (seed 72744046, 3.6s); 66 generated inputs outside the declared parameter types left out"; FAIL `size` "9829 lines of Rust for 462 lines … (21.3x)", FAIL `panics` "`src/port/jsv.rs:38` `.expect(`" | 2 | 0:51 | verdict clear; `size` wrong (I34) |
+| 01:40:22, 01:43:19 | `2755d889`, `a87e2c1a` | **Tenth and eleventh compactions** (subagent, then main agent) | – | – | I18 |
+| 01:44:04–01:47:14 | `10fc1744`…`a19f780e` | Fix gate's `size`: "It undercounts the TypeScript a port stands for when the adapter imports through tsconfig path aliases"; finds that `gate::with_local_imports` is also what `recording.rs` fingerprints (`src/recording.rs:272`), and (task note) "follows only relative specifiers and keeps `..` spellings: a cross-folder import cycle yields ~400 copies of each file (size inflated), and @maskito/* alias imports are not counted (size fails, fingerprint misses them)" | ≈15 | 3:10 | gap in a trust check (I34) |
+| 01:44:16–01:48:01 | `09cc23ef`…`268c078f` | (subagent) static case-folding tables and a one-pass interpreter for `jsre` | ≈10 | – | I32 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -671,6 +678,28 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: the port and the tool fix proceed in parallel; the 45 minutes stop blocking the
   port's own progress.
 
+### I34. Fingerprint and size what the recording actually ran, not what an import walker finds
+- **Observed**: the first `gate` (01:40:47, `f5ceed53`) failed `size` with "9829 lines of Rust for
+  462 lines of TypeScript/JavaScript (21.3x)": 462 lines is the adapter alone; the maskito code it
+  calls is reached through tsconfig path aliases (`@maskito/core`, `@maskito/kit`) that
+  `gate::with_local_imports` does not follow. The same walker decides which files
+  `recorded-from.json` fingerprints (`src/recording.rs:272`), so (agent's task note, `e607698e`)
+  "@maskito/* alias imports are not counted (size fails, fingerprint misses them)": a change to
+  maskito's own sources would not have made the recording stale. Pitfalls already record two
+  earlier gaps of this check ("`gate` kept passing after the recording it checks was deleted", "A
+  check that could not run counted as a pass").
+- **Proposal**: `record` already collects V8 coverage of the original
+  (`.rust-anything/coverage/coverage-*.json`, seen at 23:05). Use it as the ground truth: the set of
+  files with at least one executed function during `record` is what the fingerprint covers and what
+  `size` compares against (lines reached, not lines imported). An import walker can then only add
+  files, never be the only source. A file reached at run time but missing from the walker's list is
+  printed as a warning, which would have caught the alias gap on the first `record`.
+- **Where**: `src/recording.rs` (fingerprint), `src/gate.rs` (`size_check`, `with_local_imports`),
+  `src/harness.rs` (coverage). **Effort**: M.
+- **Expected**: the staleness guarantee holds for monorepos, aliases, re-exports and bundlers
+  alike, without per-resolver fixes; `size` becomes a meaningful ratio (Rust lines vs original lines
+  actually exercised). Applies to every TS port with a tsconfig `paths` map or workspace packages.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -703,7 +732,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 01:25.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 01:48.
 
 | Rank | Idea | Why |
 |---:|---|---|
@@ -715,10 +744,10 @@ Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 01:
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
 | 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
 | 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
-| 9 | I18 context budget (+ I27 repeatable recording) | nine compactions in 2 h 40 min (some the subagent's) |
-| 10 | I24 run-time census | answers I21's scope question from one `record` |
+| 9 | I18 context budget (+ I27 repeatable recording) | eleven compactions in 3 h (some the subagent's) |
+| 10 | I34 fingerprint/size from coverage | the staleness check missed maskito's own sources; `size` failed a correct port |
 
-Also strong: I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
+Also strong: I24 (run-time census), I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
 inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
 TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I4 (`--from-tests --through`), I17 (errors
 with paths), I20 (path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5,
