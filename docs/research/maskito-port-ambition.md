@@ -13,10 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `686ee821` (23:49:17). The agent
-has run `analyze`, `bridge` and `record`, fixed a recorder bug in rust-anything, and is writing the
-port (≈10 Rust modules) and, through a subagent, a V8-exact regex crate; one hour in, `build`,
-`diff`, `bench` and `gate` have not run yet. Note: from 23:15:43
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `990c46db` (00:10:27 on 2026-12-07).
+The agent has run `analyze`, `bridge`, `record` and `refresh`, fixed a recorder bug in
+rust-anything, written the port (≈13 Rust modules) and, through a subagent, a V8-exact regex crate
+(`jsre`). The first `build` + `diff` started at 00:03:18, 75 minutes after the task began; its
+result had not arrived by the last event read. `bench` and `gate` have not run. Note: from 23:15:43
 the transcript also carries events of a background subagent the porting agent started (building a
 V8-exact regex engine); rows below say "session" where the two cannot be told apart.
 
@@ -69,6 +70,14 @@ V8-exact regex engine); rows below say "session" where the two cannot be told ap
 | 23:44:41–23:47:31 | `65679f08`, `2749fb97`, `4541214b` | Write `port/kproc.rs`, `port/ktime.rs`, `port/kdate.rs` | 3 | 2:50 | porting |
 | 23:45:07 | `dd5586d4` | **Third compaction** (the transcript does not say whether it is the main agent or the regex subagent) | – | – | I18 |
 | 23:45:15–23:49:17 | `96bffaeb`…`ccdc1554` | Read V8's parser again in 70–340-line slices (`ParseDisjunction`, captures, `GetSubstitution`, `ParseIntervalQuantifier`, ...) | ≈20 | 4:00 | I12 |
+| 23:51:03 | `bf781be1` | Write `port/knum.rs` (`maskitoNumber`, parse/stringify) | 1 | – | porting |
+| 23:52:49 | `681a4c8b` | **Fourth compaction** | – | – | I18 |
+| 23:52:54–23:54:38 | `8c90e953`…`780bb560` | Re-read own port modules, the adapter, the number-mask dump (3 slices) | ≈10 | 1:45 | re-reading (I18) |
+| 23:57:33–23:58:29 | `060262e9`…`97134915` | Read `codegen.rs`/`wire.rs`/`fuzz.rs` again and scan `cases.jsonl` with ad-hoc Python for `$utf16`, `$undefined`, per-type counts, to choose string parameter types | ≈9 | 1:00 | I19, I15 |
+| 00:01:21–00:01:52 | `8e61738f`, `5eca9dc7` | Write `port/adapter.rs` ("the checks at the top of each function, with the adapter's messages and in its order") and the new `port.rs` | 2 | 0:31 | I23 |
+| 00:02:11–00:03:13 | `813a45ab`…`151a5b58` | First `cargo build`: 14 errors in the generated bindings after the signatures changed → `refresh` → "error: batch results must be numbers, booleans or strings; `transform` returns `Vec<u16>`" → read `codegen_batch.rs` (829 + 1,510 lines) → remove the batch by editing `rust-anything.json` with Python → `refresh` again: compiles | 7 | 1:02 | no (I19) |
+| 00:03:18 | `b1919f78` | `rust-anything build . && rust-anything diff .` (result pending at 00:10) | 1 | >7 min | – |
+| 00:03:19–00:10:20 | `420e25bc`…`b33ae96e` | (subagent) `jsre` builds and passes its unit tests; writes its own differential harness (`oracle/gen.js`, `oracle/node_eval.js`, `oracle/diff.js`, `examples/oracle.rs`); extracts maskito's regex corpus ("254 files, 129 regex occurrences, 482 distinct patterns (with 39 dynamic constructors filled in)"); 9,640 maskito cases: "0 differ"; 20,000 random cases: "45 differ" | ≈20 | 7:00 | I24, I25 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -324,8 +333,8 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   for the next encoding bug, in any language.
 
 ### I18. Context is the scarcest resource: the session compacted after 19 minutes
-- **Observed**: compactions at 23:07:14 (`6f7e951d`), 23:30:46 (`4ee94d39`) and 23:45:07
-  (`dd5586d4`, possibly the subagent): roughly every 15–25 minutes. After the first one, afterwards
+- **Observed**: compactions at 23:07:14 (`6f7e951d`), 23:30:46 (`4ee94d39`), 23:45:07
+  (`dd5586d4`, possibly the subagent) and 23:52:49 (`681a4c8b`): four in 65 minutes. After the first one, afterwards
   the agent re-read maskito's core, kit and its own adapter (`bc01cff6`…`ecf6f9ed`, ≈12 calls) and
   again rust-anything internals (`9f16ef67`…`ff387deb`). Before it, the context was filled by
   `cat` of source folders (I6), rust-anything source (I7) and, after it, V8 sources (I12).
@@ -346,6 +355,15 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   as here: "String offsets and slicing" was flagged in `analyze`): every `string` param and result
   crosses as `Utf16String` with no UTF-8 round trip and no `$utf16` marker, and `port.rs` signatures
   use `&[u16]`/`Vec<u16>` (or `JsString` from I12).
+- **Also observed** (00:02:16, `730e5bac`): with `transform` returning `Vec<u16>`, `refresh` failed:
+  "error: batch results must be numbers, booleans or strings; `transform` returns `Vec<u16>`"
+  (`src/codegen_batch.rs:168`, `RESULTS = ["f64", "i64", "bool", "String"]`). The agent read the
+  batch codegen and then removed the batch by editing `rust-anything.json` with a Python snippet
+  (`a2fef5b3`), keeping a copy "with-batch" to restore later. A UTF-16 port therefore loses the
+  batch class, the one feature built for speed.
+- **Proposal (addition)**: batch results of `Vec<u16>` (as one `Uint16Array` plus offsets, the way
+  `JOINED_*` handles strings) and of JSON values; and `refresh --drop-batch <fn>` / `--batch` so
+  nobody edits the manifest by hand.
 - **Where**: `src/codegen.rs`, `src/codegen_batch.rs`. **Effort**: M. **Expected**: removes a
   transcoding per call and per string (relevant at µs-per-keystroke budgets) and a design decision
   from every UTF-16-sensitive port.
@@ -420,6 +438,45 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: removes a hand-written decoding layer in every port with structured parameters; one
   less place where port and recorder can disagree.
 
+### I24. Census what the original really builds at run time (regexes, dates, number formats)
+- **Observed** (00:09:11, `2385a532`, by the regex subagent): a hand-written extractor over maskito's
+  sources: "maskito: 254 files, 129 regex occurrences, 482 distinct patterns (with 39 dynamic
+  constructors filled in)", the dynamic ones listed with their template
+  (`String.raw\`^(\\D+)?${escapeRegExp(decimalSeparator)}\``, ...). On that corpus the new engine
+  gave "9640 cases, 0 differ"; on 20,000 random patterns "45 differ", e.g. a pattern with the `u`
+  flag that maskito never builds. This is the measurement I21 asks the tool to make.
+- **Proposal**: while `record` (and `record --from-tests`) runs the original, wrap `RegExp`,
+  `Intl.*`, `Date` and `Number.prototype.toLocaleString` and write a census next to the cases:
+  every distinct regex source+flags constructed, every `Intl` locale/options, every Date
+  constructor form, with counts and the call site. `analyze`'s risk lines ("Regex features the
+  `regex` crate lacks x8") then become facts ("482 patterns built; 0 use lookbehind; 2 use `i`").
+  The census is also the test corpus for I12's crate.
+- **Where**: `src/harness.rs` (driver prelude), `src/recording.rs`, `src/risks.rs`. **Effort**: M.
+- **Expected**: the scope question "which regex features must the port support" answered by one
+  `record` instead of an extractor script and an hour of V8 reading; the risk scan moves from
+  "may" to "does".
+
+### I25. rust-anything's loop, for the port's own helpers
+- **Observed** (00:06:06–00:10:20): the subagent rebuilt rust-anything's core loop for a helper
+  crate: a case generator with `random`, `fixed` and `maskito` modes (`oracle/gen.js`), a Node
+  evaluator with UTF-16-safe strings (`oracle/node_eval.js`), a Rust runner (`examples/oracle.rs`)
+  and a parallel chunked comparator that bisects timeouts (`oracle/diff.js`). It works well (30,000
+  cases in ≈5 s), and it is a second, private copy of `record`/`diff`/`fuzz` without the
+  recording, the gate, or the pitfalls this repository has collected.
+- **Proposal**: `rust-anything bridge --expr 'new RegExp(p, f).exec(s)' --name jsre-exec` (or a
+  `helpers` section in `rust-anything.json`): a JS *expression* with typed parameters becomes a
+  recordable unit whose port is a Rust function in a library crate, so `record`, `fuzz`, `diff` and
+  `gate` apply to a helper that is not an export of the original. Together with I14's `probe`
+  this covers every differential test this session wrote by hand.
+- **Where**: `src/bridge.rs`, `src/harness.rs`, `src/fuzz.rs`. **Effort**: M.
+- **Expected**: the substrate (regex, numbers, dates) gets the same held-out and cheat-guard
+  checks as the port; one harness instead of one per helper. Frequency: every port that writes a
+  substrate (Prettier's printer, ESLint rules, maskito).
+- **Performance note (observed)**: `jsre` measured "47.3 ns per exec" for `/^\d{2}\/\d{2}$/` and
+  "790.7 ns per call" for the thousands-separator `replace` (`0a9c00a1`), against 7–108 µs per
+  `maskitoTransform` call in JS (I5): the regex layer will not be the bottleneck; the binding
+  crossing and option construction (I8) will.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -452,22 +509,22 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 23:49.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:10.
 
 | Rank | Idea | Why |
 |---:|---|---|
-| 1 | I21 declared domain + domain cost | one decision here turned "use `regress`" into "port V8's regex parser"; gate's held-out step cannot be narrowed today |
+| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; gate's held-out step cannot be narrowed today |
 | 2 | I12 `js-compat` runtime crate | the biggest block of work in this port; every TS port needs part of it |
-| 3 | I22 `diff --fn` | S effort; no correctness signal after an hour of porting |
-| 4 | I1 plan only published packages | S effort, every monorepo, 4 of 10 recommendations were noise |
-| 5 | I15 record quality report + literals mined from specs | S–M, every port; 36% of these cases threw |
-| 6 | I18 context budget | three compactions in an hour, each followed by re-reading |
-| 7 | I2 seam discovery + SCC units | removes the first manual reading phase |
-| 8 | I3 generated adapter | 3 of 3 TS libraries ported so far needed one |
-| 9 | I13 pin TZ/locale/runtime in the recording | S, every Date/Intl port |
-| 10 | I23 typed parameters from the adapter's types | M, every port with structured params |
+| 3 | I24 run-time census (regexes, Intl, Date) | answers I21's scope question from one `record`; the subagent built it by hand |
+| 4 | I22 `diff --fn` | S effort; first diff 75 minutes in |
+| 5 | I18 context budget | four compactions in 65 minutes, each followed by re-reading |
+| 6 | I25 the loop for helpers | the session wrote a second record/diff/fuzz for its regex crate |
+| 7 | I1 plan only published packages | S effort, every monorepo |
+| 8 | I15 record quality report + literals mined from specs | S–M, every port; 36% of these cases threw |
+| 9 | I19 UTF-16 mode incl. batches | the speed feature was dropped by hand because batches cannot return `Vec<u16>` |
+| 10 | I3 generated adapter (+ I23 typed params) | every TS library port so far needed one; its checks were then ported by hand too |
 
-Also strong: I9 (prebuilt binary), I14 (`probe`), I8 (compile-once handles), I4
-(`--from-tests --through`), I17 (errors with paths, S), I19 (UTF-16 mode), I20 (path aliases), I6
-(brief), I10 (status by language), I7 (docs on generators, incl. the undocumented
+Also strong: I2 (seams), I13 (pin TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I8
+(compile-once handles), I4 (`--from-tests --through`), I17 (errors with paths), I20 (path
+aliases), I6 (brief), I10 (status by language), I7 (docs on generators, incl. the undocumented
 `fuzz --generator`), I5, I11.
