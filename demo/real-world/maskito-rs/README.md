@@ -22,6 +22,7 @@ ports that file and everything it reaches in `projects/core` and `projects/kit`.
 | `cases.jsonl.gz`, `recorded-from.json` | the 16,256 recorded cases and what they were recorded from |
 | `scripts/prepare.sh` | builds the tree the crate was recorded and checked in, and writes `curated-inputs.jsonl` |
 | `bench/bench.mjs` | Maskito against the port, per call and in batches; every row first checks both give the same results |
+| `bench/memory.mjs` | the peak memory of Maskito and of the port, each workload in fresh Node processes; it too first checks both give the same results |
 | `examples/prof.rs` | times the port's functions without the JS crossing |
 | `scripts/tz-oracle.js` | V8's offsets and local times for every zone ID ICU knows and for `TZ` values ICU reads another way, for the port's `zone_oracle` test |
 | `scripts/zone-edges.mjs` | `--inputs` lines at every change of offset since 1900 of the zone it runs in, for recording in that zone |
@@ -40,6 +41,7 @@ rust-anything build rust/maskito-rs
 rust-anything diff rust/maskito-rs
 rust-anything gate rust/maskito-rs
 node rust/maskito-rs/bench/bench.mjs .
+node rust/maskito-rs/bench/memory.mjs .
 ```
 
 To record again, from the same folder (about 5 seconds; `record` reads Maskito's TypeScript
@@ -129,6 +131,11 @@ starts, at instants and at local times, where both paths give the same offset in
   crosses the bridge as its time value; following the time zone adds 0.09 to 0.38 µs to a call
   that makes or reads a date. `rust-anything bench` advises switching on the seven functions that
   are at least 1.1x faster in both of its runs.
+- **Size and memory.** The module is 2.79 MB for Linux x86-64 (2.10 MB stripped, 0.89 MB with
+  gzip) against Maskito's 46 KB minified (15 KB with gzip), and each platform needs its own build.
+  In memory the port is smaller, except on `transformEach` of many values, where mimalloc keeps
+  freed memory for a second (numbers in
+  [`docs/real-world.md`](../../../docs/real-world.md#maskito)).
 - **One such module per process.** The crate's `Cargo.toml` was generated before `bridge` asked for
   mimalloc's `local_dynamic_tls` feature, so a second module built the same way (another build of
   the port) does not load into the same Node process on glibc 2.39 ("cannot allocate memory in

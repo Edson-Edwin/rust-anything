@@ -54,6 +54,11 @@
   inputs at each change of offset (617,128 of 617,157 cases the same; the 29 others are V8's offset
   cache in Noronha's week of summer time of 2000, not copied), and the dates Maskito makes when its
   module loads kept in that zone after `process.env.TZ` changes (56,480 calls).
+- Maskito case study: size and memory, with `bench/memory.mjs`. The port's module is 2.79 MB on
+  Linux x86-64 (2.10 MB stripped, 0.89 MB with gzip) against 46 KB of minified JavaScript (15 KB
+  with gzip). Above Node's own memory it peaks at 36 to 47% of Maskito's on single calls and
+  batches, and at about 125% on `transformEach` of 10,000 values, where mimalloc keeps freed memory
+  for a second and held 23.7 MiB for at most 2.5 MB in use (94% with `MIMALLOC_PURGE_DELAY=0`).
 - `analyze` no longer runs files in languages other than TypeScript through the TypeScript type
   scanner, and on a Python project it reads each unit's exports on up to 8 threads. The output is
   byte-identical. Median of 5 runs: on django `analyze` went from 1.27 s to 0.85 s, on sympy from

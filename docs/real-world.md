@@ -839,6 +839,49 @@ switching on the seven functions at least 1.1x faster in both runs (`enable --on
 --only transformState ...`; the second run adds `stringifyTime`) and keeping `parseDate` and
 `parseDateTime` in Maskito, or moving their callers to Rust too.
 
+Size and memory were measured later the same day on another cloud VM: Intel Xeon @ 2.10 GHz, 4
+logical cores, 16 GiB, Node v24.22.3 with its default flags, `TZ=UTC`. On disk the port is much
+larger. Maskito is the adapter as `prepare.sh` bundles it, and the same bundle made with
+`--minify`; the port is the crate's release build (LTO) for Linux x86-64 with glibc, and each
+platform needs a build of its own:
+
+| | Maskito | Rust |
+| --- | ---: | ---: |
+| As built | 117,277 bytes | 2,792,296 bytes, and 26,225 of `index.cjs` |
+| Minified, or stripped (`strip`) | 45,630 bytes | 2,101,144 bytes |
+| Then `gzip -9` | 14,968 bytes | 892,546 bytes |
+
+The module carries what V8 gives Maskito: a regular expression engine with V8's semantics and its
+Unicode tables, and ICU's zone data. With them come Rust's standard library, napi-rs, serde_json
+and mimalloc.
+
+In memory the port is smaller, except on `transformEach`.
+[`bench/memory.mjs`](../demo/real-world/maskito-rs/bench/memory.mjs) first checks that both sides
+give the same results on its inputs (`bench.mjs`'s), then runs each workload in a fresh Node
+process, three processes per cell, and takes the median of their peak resident set sizes: the
+whole process, Node's own memory included. Node with nothing loaded peaks at 51.5 / 51.4 MiB. Two
+runs, one after the other; MiB, run 1 / run 2:
+
+| Workload | Maskito | Rust | Rust, `MIMALLOC_PURGE_DELAY=0` |
+| --- | ---: | ---: | ---: |
+| Library loaded, no calls | 59.7 / 59.7 | 57.8 / 57.8 | 57.9 / 57.7 |
+| 100,000 `transform` calls, number mask, one at a time | 87.1 / 87.3 | 67.9 / 67.5 | 67.9 / 67.7 |
+| 10 × 10,000 numbers: loop, `TransformBatch` | 106.7 / 106.0 | 77.1 / 77.2 | 75.3 / 75.1 |
+| 10 × 10,000 numbers: `transformEach` | 89.0 / 89.3 | **98.4 / 98.6** | 86.6 / 86.9 |
+| 200 × 1,000 dates: loop, `TransformBatch` | 108.4 / 107.6 | 72.2 / 72.3 | 72.6 / 72.4 |
+| 200 × 1,000 phone numbers: loop, `TransformBatch` | 106.9 / 106.4 | 72.5 / 72.4 | 72.5 / 72.4 |
+
+The three processes of a cell differed by at most 2.5 MiB. Above Node's own memory, the port takes
+45 to 47% of what Maskito takes for single calls and batches of numbers, and 36 to 38% for batches
+of dates and phone numbers. Each of Maskito's calls leaves short-lived strings and objects for V8
+to collect: as a batch run ends, V8's heap holds 44.0 to 47.7 MiB with Maskito and 10.5 to 11.7 MiB
+with the port (the script's second table). On `transformEach` of 10,000 values the port takes
+about 125% of Maskito's. A build whose allocator counts what the port holds saw at most 2.5 MB
+allocated at once in that workload, but mimalloc v3 keeps freed memory committed for a second (its
+`purge_delay`, 1000 ms) and still held 23.7 MiB as the process ended (`MIMALLOC_SHOW_STATS=1`).
+With `MIMALLOC_PURGE_DELAY=0` the port takes 94% of Maskito's there; what the setting costs in speed
+was not measured.
+
 What the port had to get right:
 
 - Maskito builds regular expressions from user params
