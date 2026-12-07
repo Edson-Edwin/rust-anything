@@ -155,9 +155,9 @@ pub fn exec(re: &Rx, s: &[u16]) -> JsResult<Option<Exec>> {
     }))
 }
 
-/// `regExp.test(s)`.
+/// `regExp.test(s)`: `lastIndex` moves as for `exec`, and no match is built.
 pub fn test(re: &Rx, s: &[u16]) -> JsResult<bool> {
-    Ok(exec_match(re, s)?.is_some())
+    re.0.borrow_mut().try_test(s).map_err(js_error)
 }
 
 /// `s.match(regExp)`: for a `g` regex every matched text, otherwise the groups of one `exec`.
@@ -173,9 +173,12 @@ pub fn str_match(s: &[u16], re: &Rx) -> JsResult<Option<Vec<Option<S>>>> {
 
 /// Whether `s.match(regExp)` is not `null`.
 pub fn matches(s: &[u16], re: &Rx) -> JsResult<bool> {
-    Ok(jsre::try_match(s, &mut re.0.borrow_mut())
-        .map_err(js_error)?
-        .is_some())
+    let mut re = re.0.borrow_mut();
+    if !re.global() {
+        // One `exec`, which `test` runs too: `lastIndex` moves the same way and no match is built.
+        return re.try_test(s).map_err(js_error);
+    }
+    Ok(jsre::try_match(s, &mut re).map_err(js_error)?.is_some())
 }
 
 /// A string V8 cannot make: longer than its maximum length.

@@ -3,14 +3,14 @@
 //! branch), the `\s`, `\w` and line terminator sets, and the identifier
 //! tables used by capture group names.
 
-use std::sync::OnceLock;
-
-use super::unicode_tables::{ID_CONTINUE, ID_START};
+use super::unicode_tables::{CANON_BY_UNIT, CANON_BY_VALUE, ID_CONTINUE, ID_START};
 
 /// `Canonicalize(rer, ch)` for `rer.[[IgnoreCase]] = true` and
 /// `rer.[[Unicode]] = false`: the single-code-unit `toUpperCase` of `ch`,
 /// unless that is not exactly one code unit, or it would map a non-ASCII
-/// unit to an ASCII one.
+/// unit to an ASCII one. Read from [`CANON_BY_UNIT`], which
+/// `oracle/gen_tables.js` takes from V8 and checks against what `/c/i`
+/// matches there for every code unit.
 #[inline]
 pub(super) fn canonicalize(ch: u16) -> u16 {
     if ch < 0x80 {
@@ -20,43 +20,36 @@ pub(super) fn canonicalize(ch: u16) -> u16 {
             ch
         };
     }
-    let Some(c) = char::from_u32(u32::from(ch)) else {
-        // Surrogates have no case mapping.
-        return ch;
-    };
-    let mut upper = c.to_uppercase();
-    let (Some(u), None) = (upper.next(), upper.next()) else {
-        return ch;
-    };
-    let u = u32::from(u);
-    if !(0x80..=0xFFFF).contains(&u) {
-        return ch;
+    match CANON_BY_UNIT.binary_search_by_key(&ch, |&(u, _)| u) {
+        Ok(i) => CANON_BY_UNIT.get(i).map_or(ch, |&(_, c)| c),
+        Err(_) => ch,
     }
-    u as u16
 }
 
 /// Every code unit whose canonical value differs from itself, with that
-/// value, sorted by code unit (`by_unit`) and by canonical value
-/// (`by_canon`).
+/// value, sorted by code unit (`by_unit`, as `(unit, canon)`) and by
+/// canonical value (`by_canon`, as `(canon, unit)`). Both are static
+/// tables: nothing is built at run time.
 pub(super) struct CaseTable {
-    by_unit: Vec<(u16, u16)>,
-    by_canon: Vec<(u16, u16)>,
+    by_unit: &'static [(u16, u16)],
+    by_canon: &'static [(u16, u16)],
 }
 
+static TABLE: CaseTable = CaseTable {
+    by_unit: CANON_BY_UNIT,
+    by_canon: CANON_BY_VALUE,
+};
+
 pub(super) fn case_table() -> &'static CaseTable {
-    static TABLE: OnceLock<CaseTable> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut by_unit = Vec::new();
-        for ch in 0..=0xFFFFu16 {
-            let c = canonicalize(ch);
-            if c != ch {
-                by_unit.push((ch, c));
-            }
-        }
-        let mut by_canon: Vec<(u16, u16)> = by_unit.iter().map(|&(u, c)| (c, u)).collect();
-        by_canon.sort_unstable();
-        CaseTable { by_unit, by_canon }
-    })
+    &TABLE
+}
+
+/// The entries of `table` (sorted by their first element) whose first
+/// element is in `lo..=hi`.
+fn entries_in(table: &[(u16, u16)], lo: u16, hi: u16) -> &[(u16, u16)] {
+    let from = table.partition_point(|&(k, _)| k < lo);
+    let to = table.partition_point(|&(k, _)| k <= hi);
+    table.get(from..to).unwrap_or_default()
 }
 
 impl CaseTable {
@@ -65,13 +58,11 @@ impl CaseTable {
     pub(super) fn equivalents(&self, ch: u16) -> Vec<u16> {
         let canon = canonicalize(ch);
         let mut out = vec![canon];
-        let start = self.by_canon.partition_point(|&(c, _)| c < canon);
-        for &(c, u) in &self.by_canon[start..] {
-            if c != canon {
-                break;
-            }
-            out.push(u);
-        }
+        out.extend(
+            entries_in(self.by_canon, canon, canon)
+                .iter()
+                .map(|&(_, u)| u),
+        );
         out.sort_unstable();
         out.dedup();
         out
@@ -81,27 +72,23 @@ impl CaseTable {
     /// case-insensitive equivalence: the result holds every `x` such that
     /// `canonicalize(x) == canonicalize(c)` for some `c` in the set.
     pub(super) fn close_over(&self, ranges: &[(u16, u16)]) -> Vec<(u16, u16)> {
-        let contains = |set: &[(u16, u16)], x: u16| -> bool {
-            let i = set.partition_point(|&(_, hi)| hi < x);
-            i < set.len() && set[i].0 <= x
-        };
         // Canonical values of the members that are not their own canonical
         // value. (Canonical values are fixed points, so a member that is its
         // own canonical value is already in the set.)
         let mut images: Vec<u16> = Vec::new();
-        for &(u, c) in &self.by_unit {
-            if contains(ranges, u) {
-                images.push(c);
-            }
+        for &(lo, hi) in ranges {
+            images.extend(entries_in(self.by_unit, lo, hi).iter().map(|&(_, c)| c));
         }
         images.sort_unstable();
         images.dedup();
-        let in_canon = |y: u16| contains(ranges, y) || images.binary_search(&y).is_ok();
+        // Every unit whose canonical value is a member or one of those
+        // images (the images themselves are their own canonical values).
         let mut extra: Vec<u16> = images.clone();
-        for &(u, c) in &self.by_unit {
-            if in_canon(c) {
-                extra.push(u);
-            }
+        for &(lo, hi) in ranges {
+            extra.extend(entries_in(self.by_canon, lo, hi).iter().map(|&(_, u)| u));
+        }
+        for &c in &images {
+            extra.extend(entries_in(self.by_canon, c, c).iter().map(|&(_, u)| u));
         }
         let mut all: Vec<(u16, u16)> = ranges.to_vec();
         all.extend(extra.into_iter().map(|x| (x, x)));
@@ -216,6 +203,22 @@ mod tests {
         // KELVIN SIGN is its own uppercase.
         assert_eq!(canonicalize(0x212A), 0x212A);
         assert_eq!(canonicalize(0x00B5), 0x039C);
+    }
+
+    #[test]
+    fn case_tables_agree() {
+        // CANON_BY_UNIT: sorted by unit, one entry per unit, every value a
+        // fixed point, no non-ASCII unit mapped to ASCII.
+        assert!(CANON_BY_UNIT.windows(2).all(|w| w[0].0 < w[1].0));
+        for &(u, c) in CANON_BY_UNIT {
+            assert_ne!(u, c);
+            assert_eq!(canonicalize(c), c, "{u:#x}");
+            assert!(u < 0x80 || c >= 0x80, "{u:#x}");
+        }
+        // CANON_BY_VALUE: the same pairs, flipped and sorted.
+        let mut flipped: Vec<(u16, u16)> = CANON_BY_UNIT.iter().map(|&(u, c)| (c, u)).collect();
+        flipped.sort_unstable();
+        assert_eq!(flipped, CANON_BY_VALUE);
     }
 
     #[test]

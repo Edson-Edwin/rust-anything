@@ -59,4 +59,16 @@ bundled by esbuild (`projects/rust-adapter/dist/maskito.mjs`, made by `prepare.s
   plugins, the Angular, React and Vue bindings), and `locale` params, which come from V8's ICU
   data: the adapter refuses them, and so does the port.
 - **Regexes.** The engine covers what Maskito builds: patterns without the `u` and `v` flags, flags
-  from `gimsy`. The adapter refuses other flags.
+  from `gimsy`. The adapter refuses other flags. Against V8 it was checked on 657,180 generated
+  cases with 0 differences ([`../maskito-rs-regex-oracle`](../maskito-rs-regex-oracle), whose
+  library is `src/port/jsre/mod.rs`). Where it still differs, a user's pattern mask could notice:
+  inside a modifier group (`(?i:...)`) the engine follows the specification where V8 13.6 does not
+  (29 of 73,838 generated cases with one), the two run out of backtracking stack at different input
+  lengths (millions of units), and V8 refuses to compile about 6,000 alternatives in a row where the
+  engine runs them. The top of `src/port/jsre/mod.rs` lists each with examples.
+- **Slower calls.** One call at a time, some calls are slower than Maskito (two runs, numbers in
+  [`docs/real-world.md`](../../../docs/real-world.md#maskito)): `transform` with a phone pattern
+  (0.55x and 0.54x; building the mask from its spec is most of a call, and a batch builds it once)
+  and `parseDate` (0.59x and 0.61x), and on their recorded cases `parseDateTime` and
+  `stringifyDate` too. A `Date` crosses the bridge as JSON text, about 1.5 µs each.
+  `rust-anything bench` advises switching on the six faster functions only.

@@ -10,13 +10,74 @@
 //! heap, not the Rust stack.
 
 use super::parser::{Assertion, Ast, INFINITY, Node, NodeId};
-use super::unicode::{case_table, negate_ranges};
+use super::unicode::{LINE_TERMINATOR_RANGES, case_table, negate_ranges, normalize_ranges};
 
 /// A register that holds no position.
 pub(super) const UNSET: u32 = u32::MAX;
 
 /// "No register" in loop instructions.
 pub(super) const NO_REG: u32 = u32::MAX;
+
+/// "No guard" in `Fork` and `LoopHead`: the way is always tried.
+pub(super) const NO_GUARD: u32 = u32::MAX;
+
+/// The most registers a [`Program::one_pass`] program may have.
+pub(super) const ONE_PASS_REGS: u32 = 32;
+
+/// When a way on from a choice point can succeed at a position: only when
+/// the unit there is in `first`, or, at the end of the input, when
+/// `at_end`. A way that might succeed without reading has no guard.
+#[derive(Clone, Debug)]
+pub(super) struct Guard {
+    first: CharSet,
+    at_end: bool,
+}
+
+impl Guard {
+    #[inline]
+    pub(super) fn allows(&self, input: &[u16], pos: usize) -> bool {
+        match input.get(pos) {
+            Some(&c) => self.first.contains(c),
+            None => self.at_end,
+        }
+    }
+
+    /// Whether the guard allows nothing.
+    fn is_never(&self) -> bool {
+        self.first.ranges.is_empty() && !self.at_end
+    }
+
+    /// Whether no position is allowed by both guards.
+    fn excludes(&self, other: &Guard) -> bool {
+        !(self.at_end && other.at_end) && !ranges_overlap(&self.first.ranges, &other.first.ranges)
+    }
+}
+
+/// Whether two sorted, disjoint range lists share a unit.
+fn ranges_overlap(a: &[(u16, u16)], b: &[(u16, u16)]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&(a_lo, a_hi)), Some(&(b_lo, b_hi))) = (a.get(i), b.get(j)) {
+        if a_hi < b_lo {
+            i += 1;
+        } else if b_hi < a_lo {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every unit of `inner` (sorted, disjoint) is in `outer` (sorted,
+/// disjoint).
+fn ranges_cover(outer: &[(u16, u16)], inner: &[(u16, u16)]) -> bool {
+    inner.iter().all(|&(lo, hi)| {
+        let i = outer.partition_point(|&(_, o_hi)| o_hi < lo);
+        outer
+            .get(i)
+            .is_some_and(|&(o_lo, o_hi)| o_lo <= lo && hi <= o_hi)
+    })
+}
 
 /// A set of code units with a bitmap for Latin-1.
 #[derive(Clone, Debug)]
@@ -46,13 +107,63 @@ impl CharSet {
         CharSet { low, high, ranges }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn contains(&self, c: u16) -> bool {
         if c < 0x100 {
-            return (self.low[usize::from(c >> 6)] >> (c & 63)) & 1 != 0;
+            self.contains_low(c)
+        } else {
+            self.contains_high(c)
         }
+    }
+
+    /// `contains` for a unit below 0x100.
+    #[inline(always)]
+    fn contains_low(&self, c: u16) -> bool {
+        let word = self.low.get(usize::from(c >> 6)).copied().unwrap_or(0);
+        (word >> (c & 63)) & 1 != 0
+    }
+
+    /// `contains` for a unit at or above 0x100.
+    #[inline(never)]
+    fn contains_high(&self, c: u16) -> bool {
         let i = self.high.partition_point(|&(_, hi)| hi < c);
-        i < self.high.len() && self.high[i].0 <= c
+        self.high.get(i).is_some_and(|&(lo, _)| lo <= c)
+    }
+
+    /// The index of the first unit of `units` in the set.
+    #[inline(always)]
+    pub(super) fn find_in(&self, units: &[u16]) -> Option<usize> {
+        let mut i = 0;
+        while let Some(&c) = units.get(i) {
+            let hit = if c < 0x100 {
+                self.contains_low(c)
+            } else {
+                self.contains_high(c)
+            };
+            if hit {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// How many units at the start of `units` are in the set.
+    #[inline(always)]
+    pub(super) fn prefix_len(&self, units: &[u16]) -> usize {
+        let mut i = 0;
+        while let Some(&c) = units.get(i) {
+            let hit = if c < 0x100 {
+                self.contains_low(c)
+            } else {
+                self.contains_high(c)
+            };
+            if !hit {
+                break;
+            }
+            i += 1;
+        }
+        i
     }
 }
 
@@ -66,6 +177,7 @@ pub(super) enum Unit {
 }
 
 #[derive(Clone, Debug)]
+#[repr(align(32))]
 pub(super) enum Inst {
     /// Consumes one unit (backward when `back`).
     Char {
@@ -82,10 +194,14 @@ pub(super) enum Inst {
         from: u32,
         to: u32,
     },
-    /// Continues at `next`; on backtrack resumes at `alt`.
+    /// Continues at `next`; on backtrack resumes at `alt`. `next_guard` and
+    /// `alt_guard` (indices into [`Program::guards`], or [`NO_GUARD`]) tell
+    /// when a way cannot succeed, so that it is not tried.
     Fork {
         next: u32,
         alt: u32,
+        next_guard: u32,
+        alt_guard: u32,
     },
     Jump {
         to: u32,
@@ -94,13 +210,16 @@ pub(super) enum Inst {
     LoopInit {
         reg: u32,
     },
-    /// Chooses between the body (at `pc + 1`) and `exit`.
+    /// Chooses between the body (at `pc + 1`) and `exit`, with guards as
+    /// in `Fork`.
     LoopHead {
         reg: u32,
         min: u32,
         max: u32,
         greedy: bool,
         exit: u32,
+        body_guard: u32,
+        exit_guard: u32,
     },
     /// Ends an iteration: the empty check, the count, back to `head`.
     LoopTail {
@@ -109,13 +228,15 @@ pub(super) enum Inst {
         min: u32,
         head: u32,
     },
-    /// A quantified single-unit matcher.
+    /// A quantified single-unit matcher. A `possessive` run (greedy and
+    /// forward) never gives back what it took: see [`mark_possessive`].
     Run {
         m: Unit,
         min: u32,
         max: u32,
         greedy: bool,
         back: bool,
+        possessive: bool,
     },
     /// A back reference to one group (`back` reads backward).
     BackRef {
@@ -141,6 +262,16 @@ pub(super) enum Inst {
     Match,
 }
 
+/// One step of a program without choices (see [`Program::simple`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Step {
+    /// One unit.
+    Unit(Unit),
+    /// Exactly this many units.
+    Repeat(Unit, u32),
+    Assert(Assertion),
+}
+
 pub(super) struct Program {
     pub(super) insts: Vec<Inst>,
     pub(super) sets: Vec<CharSet>,
@@ -151,6 +282,21 @@ pub(super) struct Program {
     pub(super) first: Option<CharSet>,
     /// A match can only start at position 0.
     pub(super) anchored: bool,
+    /// The program as a list of steps when it has no choices to go back to:
+    /// only single units, fixed repeats and assertions, read forward.
+    pub(super) simple: Option<Vec<Step>>,
+    /// The guards of `Fork` and `LoopHead` instructions.
+    pub(super) guards: Vec<Guard>,
+    /// The program never has to go back, except to the exit of a greedy loop
+    /// whose exit cannot fail: no lookarounds or back references, every run
+    /// possessive or of a fixed length, at every `Fork` at most one way can
+    /// be taken or the first way, once its guard allows it, cannot fail, and
+    /// every loop has a fixed count, guards that exclude each other or an
+    /// exit that cannot fail. Its registers fit the matcher's local array.
+    pub(super) one_pass: bool,
+    /// No match is shorter than this (V8's `min_match` of the pattern: a
+    /// lookaround or a back reference counts as empty).
+    pub(super) min_len: usize,
 }
 
 enum Task {
@@ -204,6 +350,8 @@ struct Compiler<'a> {
     loop_heads: Vec<usize>,
     optionals: Vec<(usize, bool)>,
     looks: Vec<usize>,
+    /// Whether the pattern has a back reference anywhere.
+    has_backrefs: bool,
 }
 
 /// Fails only when the program would not fit the 32-bit indices it uses.
@@ -219,14 +367,22 @@ pub(super) fn compile(ast: &Ast) -> Option<Program> {
         loop_heads: Vec::new(),
         optionals: Vec::new(),
         looks: Vec::new(),
+        has_backrefs: ast.nodes.iter().any(|n| matches!(n, Node::BackRef { .. })),
     };
     let mut tasks = vec![Task::Emit(Inst::Match), Task::Node(ast.root, false)];
     while let Some(task) = tasks.pop() {
         c.run(task, &mut tasks)?;
     }
     u32::try_from(c.insts.len()).ok()?;
+    let sure = infallible(&c.insts);
+    mark_possessive(&mut c.insts, &c.sets, &sure);
+    let guards = add_guards(&mut c.insts, &c.sets, &sure);
     let first = first_units(&c.insts, &c.sets).map(CharSet::new);
     let anchored = is_anchored(&c.insts);
+    let simple = simple_steps(&c.insts);
+    let one_pass = simple.is_none()
+        && c.reg_count <= ONE_PASS_REGS
+        && is_one_pass(&c.insts, &c.sets, &guards, &sure);
     Some(Program {
         insts: c.insts,
         sets: c.sets,
@@ -234,7 +390,33 @@ pub(super) fn compile(ast: &Ast) -> Option<Program> {
         capture_count,
         first,
         anchored,
+        simple,
+        guards,
+        one_pass,
+        min_len: ast.min_match.get(ast.root).map_or(0, |&n| n as usize),
     })
+}
+
+/// The steps of a program that never pushes a frame: forward single units,
+/// runs of a fixed length and assertions, then `Match`.
+fn simple_steps(insts: &[Inst]) -> Option<Vec<Step>> {
+    let (Inst::Match, body) = insts.split_last()? else {
+        return None;
+    };
+    body.iter()
+        .map(|inst| match *inst {
+            Inst::Char { m, back: false } => Some(Step::Unit(m)),
+            Inst::Run {
+                m,
+                min,
+                max,
+                back: false,
+                ..
+            } if min == max && max < INFINITY => Some(Step::Repeat(m, min)),
+            Inst::Assert(a) => Some(Step::Assert(a)),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Compiler<'_> {
@@ -303,7 +485,12 @@ impl Compiler<'_> {
             Task::ForkPending => {
                 self.pending_forks.push(self.insts.len());
                 let next = self.pc() + 1;
-                self.insts.push(Inst::Fork { next, alt: 0 });
+                self.insts.push(Inst::Fork {
+                    next,
+                    alt: 0,
+                    next_guard: NO_GUARD,
+                    alt_guard: NO_GUARD,
+                });
             }
             Task::PatchFork => {
                 let at = self.pending_forks.pop()?;
@@ -339,6 +526,8 @@ impl Compiler<'_> {
                     max,
                     greedy,
                     exit: 0,
+                    body_guard: NO_GUARD,
+                    exit_guard: NO_GUARD,
                 });
             }
             Task::LoopTail { reg, pos_reg, min } => {
@@ -356,7 +545,12 @@ impl Compiler<'_> {
             }
             Task::OptionalStart { greedy } => {
                 self.optionals.push((self.insts.len(), greedy));
-                self.insts.push(Inst::Fork { next: 0, alt: 0 });
+                self.insts.push(Inst::Fork {
+                    next: 0,
+                    alt: 0,
+                    next_guard: NO_GUARD,
+                    alt_guard: NO_GUARD,
+                });
             }
             Task::PatchOptional => {
                 let (at, greedy) = self.optionals.pop()?;
@@ -367,11 +561,15 @@ impl Compiler<'_> {
                         Inst::Fork {
                             next: body,
                             alt: here,
+                            next_guard: NO_GUARD,
+                            alt_guard: NO_GUARD,
                         }
                     } else {
                         Inst::Fork {
                             next: here,
                             alt: body,
+                            next_guard: NO_GUARD,
+                            alt_guard: NO_GUARD,
                         }
                     };
                 }
@@ -429,6 +627,11 @@ impl Compiler<'_> {
                 }
             }
             Node::Alt(items) => {
+                let items = distinct_alternatives(ast, items);
+                if let [only] = items.as_slice() {
+                    tasks.push(Task::Node(*only, back));
+                    return Some(());
+                }
                 let list = self.jump_lists.len();
                 self.jump_lists.push(Vec::new());
                 let n = items.len();
@@ -518,6 +721,7 @@ impl Compiler<'_> {
                 max,
                 greedy,
                 back,
+                possessive: false,
             });
             return Some(());
         }
@@ -546,11 +750,24 @@ impl Compiler<'_> {
         if can_be_empty {
             tasks.push(Task::Emit(Inst::Save { reg: pos_reg }));
         }
+        // Each iteration starts with the groups inside it undefined. A
+        // repeated group's own registers are written at the start and the end
+        // of every iteration that completes, so without a back reference
+        // (the only thing that reads a group before the match ends) clearing
+        // them changes nothing.
         if has_captures {
-            tasks.push(Task::Emit(Inst::Clear {
-                from: 2 * cap_lo,
-                to: 2 * cap_hi + 2,
-            }));
+            let mut clear_from = 2 * cap_lo;
+            if !self.has_backrefs
+                && matches!(ast.nodes.get(body), Some(Node::Capture { index, .. }) if *index == cap_lo)
+            {
+                clear_from += 2;
+            }
+            if clear_from < 2 * cap_hi + 2 {
+                tasks.push(Task::Emit(Inst::Clear {
+                    from: clear_from,
+                    to: 2 * cap_hi + 2,
+                }));
+            }
         }
         tasks.push(Task::LoopHead {
             reg,
@@ -615,7 +832,7 @@ fn first_units(insts: &[Inst], sets: &[CharSet]) -> Option<Vec<(u16, u16)>> {
             Inst::Assert(_) | Inst::Save { .. } | Inst::Clear { .. } | Inst::LoopInit { .. } => {
                 work.push(pc + 1)
             }
-            Inst::Fork { next, alt } => {
+            Inst::Fork { next, alt, .. } => {
                 work.push(*next as usize);
                 work.push(*alt as usize);
             }
@@ -629,11 +846,567 @@ fn first_units(insts: &[Inst], sets: &[CharSet]) -> Option<Vec<(u16, u16)>> {
         }
     }
     let mut ranges = out;
-    super::unicode::normalize_ranges(&mut ranges);
+    normalize_ranges(&mut ranges);
     if ranges == [(0, 0xFFFF)] {
         return None;
     }
     Some(ranges)
+}
+
+/// Marks the greedy forward runs that never need to give back what they
+/// took. Units a run gives back are units it can take, and they stand
+/// before the end of the input; so when every way on from the run either
+/// first reads a unit the run cannot take or passes `$` (without `m`) before
+/// it reads anything, every position the run could give back to fails, and
+/// backtracking into the run would only repeat failures. Nor is a run ever
+/// gone back into when the way on from it cannot fail (`sure`). Such a run
+/// pushes no frame; the result is the same.
+fn mark_possessive(insts: &mut [Inst], sets: &[CharSet], sure: &[bool]) {
+    let mut stamp = vec![0u32; insts.len()];
+    let mut work = Vec::new();
+    // Bounds the analysis of patterns with very many runs.
+    let mut budget: usize = 1 << 17;
+    for pc in 0..insts.len() {
+        let Some(&Inst::Run {
+            m,
+            min,
+            max,
+            greedy: true,
+            back: false,
+            ..
+        }) = insts.get(pc)
+        else {
+            continue;
+        };
+        if min >= max {
+            continue;
+        }
+        if sure.get(pc + 1).copied().unwrap_or(false) {
+            if let Some(Inst::Run { possessive, .. }) = insts.get_mut(pc) {
+                *possessive = true;
+            }
+            continue;
+        }
+        let generation = pc as u32 + 1;
+        let Some(follow) = follow_units(
+            insts,
+            sets,
+            pc + 1,
+            generation,
+            &mut stamp,
+            &mut work,
+            &mut budget,
+        ) else {
+            continue;
+        };
+        if !unit_overlaps(m, sets, &follow)
+            && let Some(Inst::Run { possessive, .. }) = insts.get_mut(pc)
+        {
+            *possessive = true;
+        }
+    }
+}
+
+/// The units that can be read first on any way on from `from` that does not
+/// pass `$` (without `m`) first; `None` when a way reaches the end of the
+/// pattern without reading, or meets anything but plain forward matching.
+fn follow_units(
+    insts: &[Inst],
+    sets: &[CharSet],
+    from: usize,
+    generation: u32,
+    stamp: &mut [u32],
+    work: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Option<Vec<(u16, u16)>> {
+    work.clear();
+    work.push(from);
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    while let Some(pc) = work.pop() {
+        let seen = stamp.get_mut(pc)?;
+        if *seen == generation {
+            continue;
+        }
+        *seen = generation;
+        *budget = budget.checked_sub(1)?;
+        match insts.get(pc)? {
+            Inst::Char { m, back: false } => push_unit(*m, sets, &mut out)?,
+            Inst::Run {
+                m,
+                min,
+                back: false,
+                ..
+            } => {
+                push_unit(*m, sets, &mut out)?;
+                if *min == 0 {
+                    work.push(pc + 1);
+                }
+            }
+            Inst::Assert(Assertion::EndOfInput) => {}
+            Inst::Assert(Assertion::EndOfLine) => {
+                out.extend_from_slice(LINE_TERMINATOR_RANGES);
+                work.push(pc + 1);
+            }
+            Inst::Assert(_) | Inst::Save { .. } | Inst::Clear { .. } | Inst::LoopInit { .. } => {
+                work.push(pc + 1)
+            }
+            Inst::Fork { next, alt, .. } => {
+                work.push(*next as usize);
+                work.push(*alt as usize);
+            }
+            Inst::Jump { to } => work.push(*to as usize),
+            Inst::LoopHead { exit, .. } => {
+                work.push(pc + 1);
+                work.push(*exit as usize);
+            }
+            // An iteration that reads nothing: the steps skipped could be
+            // many (a large minimum count), so nothing is assumed.
+            _ => return None,
+        }
+    }
+    normalize_ranges(&mut out);
+    Some(out)
+}
+
+/// Computes the guards of every `Fork` and `LoopHead`. The other way of a
+/// `Fork` whose first way cannot fail (`sure`) is never taken: it gets a
+/// guard that allows nothing, so that no frame is kept for it.
+fn add_guards(insts: &mut [Inst], sets: &[CharSet], sure: &[bool]) -> Vec<Guard> {
+    let mut guards = Vec::new();
+    let mut never = NO_GUARD;
+    let mut stamp = vec![0u32; insts.len()];
+    let mut work = Vec::new();
+    let mut generation = 0u32;
+    let mut budget: usize = 1 << 17;
+    let mut guard = |from: u32, budget: &mut usize, insts: &[Inst], guards: &mut Vec<Guard>| {
+        generation = generation.wrapping_add(1);
+        match guard_from(
+            insts,
+            sets,
+            from as usize,
+            generation,
+            &mut stamp,
+            &mut work,
+            budget,
+        ) {
+            Some(g) => {
+                guards.push(g);
+                (guards.len() - 1) as u32
+            }
+            None => NO_GUARD,
+        }
+    };
+    for pc in 0..insts.len() {
+        match insts.get(pc) {
+            Some(&Inst::Fork { next, alt, .. }) => {
+                let ng = guard(next, &mut budget, insts, &mut guards);
+                let ag = if ng == NO_GUARD && sure.get(next as usize).copied().unwrap_or(false) {
+                    if never == NO_GUARD {
+                        guards.push(Guard {
+                            first: CharSet::new(Vec::new()),
+                            at_end: false,
+                        });
+                        never = (guards.len() - 1) as u32;
+                    }
+                    never
+                } else {
+                    guard(alt, &mut budget, insts, &mut guards)
+                };
+                if let Some(Inst::Fork {
+                    next_guard,
+                    alt_guard,
+                    ..
+                }) = insts.get_mut(pc)
+                {
+                    *next_guard = ng;
+                    *alt_guard = ag;
+                }
+            }
+            Some(&Inst::LoopHead { exit, .. }) => {
+                let bg = guard(pc as u32 + 1, &mut budget, insts, &mut guards);
+                let eg = guard(exit, &mut budget, insts, &mut guards);
+                if let Some(Inst::LoopHead {
+                    body_guard,
+                    exit_guard,
+                    ..
+                }) = insts.get_mut(pc)
+                {
+                    *body_guard = bg;
+                    *exit_guard = eg;
+                }
+            }
+            _ => {}
+        }
+    }
+    guards
+}
+
+/// The guard of the way on from `from` (see [`Guard`]): `None` when it
+/// might succeed without reading, or meets anything but plain forward
+/// matching, or an iteration that reads nothing.
+fn guard_from(
+    insts: &[Inst],
+    sets: &[CharSet],
+    from: usize,
+    generation: u32,
+    stamp: &mut [u32],
+    work: &mut Vec<usize>,
+    budget: &mut usize,
+) -> Option<Guard> {
+    work.clear();
+    work.push(from);
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    let mut at_end = false;
+    while let Some(pc) = work.pop() {
+        let seen = stamp.get_mut(pc)?;
+        if *seen == generation {
+            continue;
+        }
+        *seen = generation;
+        *budget = budget.checked_sub(1)?;
+        match insts.get(pc)? {
+            Inst::Char { m, back: false } => push_unit(*m, sets, &mut out)?,
+            Inst::Run {
+                m,
+                min,
+                back: false,
+                ..
+            } => {
+                push_unit(*m, sets, &mut out)?;
+                if *min == 0 {
+                    work.push(pc + 1);
+                }
+            }
+            // Past `$` nothing more can be read: the way can only succeed
+            // at the end of the input.
+            Inst::Assert(Assertion::EndOfInput) => at_end = true,
+            Inst::Assert(_) | Inst::Save { .. } | Inst::Clear { .. } | Inst::LoopInit { .. } => {
+                work.push(pc + 1)
+            }
+            Inst::Fork { next, alt, .. } => {
+                work.push(*next as usize);
+                work.push(*alt as usize);
+            }
+            Inst::Jump { to } => work.push(*to as usize),
+            Inst::LoopHead { exit, .. } => {
+                work.push(pc + 1);
+                work.push(*exit as usize);
+            }
+            _ => return None,
+        }
+    }
+    normalize_ranges(&mut out);
+    if at_end && out == [(0, 0xFFFF)] {
+        // Rules out nothing.
+        return None;
+    }
+    Some(Guard {
+        first: CharSet::new(out),
+        at_end,
+    })
+}
+
+/// Adds the units a one-unit matcher accepts (`None` for a missing set).
+fn push_unit(m: Unit, sets: &[CharSet], out: &mut Vec<(u16, u16)>) -> Option<()> {
+    match m {
+        Unit::One(c) => out.push((c, c)),
+        Unit::Two(a, b) => {
+            out.push((a, a));
+            out.push((b, b));
+        }
+        Unit::Set(id) => out.extend_from_slice(&sets.get(id as usize)?.ranges),
+        Unit::Any => out.push((0, 0xFFFF)),
+    }
+    Some(())
+}
+
+/// Whether `m` accepts a unit of `ranges` (sorted and disjoint).
+fn unit_overlaps(m: Unit, sets: &[CharSet], ranges: &[(u16, u16)]) -> bool {
+    let has = |x: u16| {
+        let i = ranges.partition_point(|&(_, hi)| hi < x);
+        ranges.get(i).is_some_and(|&(lo, _)| lo <= x)
+    };
+    match m {
+        Unit::One(a) => has(a),
+        Unit::Two(a, b) => has(a) || has(b),
+        Unit::Any => !ranges.is_empty(),
+        Unit::Set(id) => {
+            let Some(set) = sets.get(id as usize) else {
+                return true;
+            };
+            let (mut i, mut j) = (0, 0);
+            while let (Some(&(a_lo, a_hi)), Some(&(b_lo, b_hi))) =
+                (set.ranges.get(i), ranges.get(j))
+            {
+                if a_hi < b_lo {
+                    i += 1;
+                } else if b_hi < a_lo {
+                    j += 1;
+                } else {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// For each instruction, whether the way on from it surely reaches `Match`:
+/// nothing on it can fail, or whatever fails falls back to a way that
+/// cannot fail, so that the matcher never goes back past the instruction.
+/// The analysis starts from "no" and only says "yes" with a reason, so a
+/// loop with no way out stays "no".
+fn infallible(insts: &[Inst]) -> Vec<bool> {
+    let n = insts.len();
+    let mut sure = vec![false; n];
+    let at = |sure: &[bool], pc: u32| sure.get(pc as usize).copied().unwrap_or(false);
+    // Most edges go forward, so a backward pass settles nearly everything;
+    // a few more passes follow loops.
+    for _ in 0..8 {
+        let mut changed = false;
+        for pc in (0..n).rev() {
+            if sure.get(pc).copied().unwrap_or(true) {
+                continue;
+            }
+            let next = pc as u32 + 1;
+            let yes = match insts.get(pc) {
+                Some(Inst::Match) => true,
+                Some(Inst::Save { .. } | Inst::Clear { .. } | Inst::LoopInit { .. }) => {
+                    at(&sure, next)
+                }
+                Some(&Inst::Jump { to }) => at(&sure, to),
+                // Takes as many units as it likes, at least none.
+                Some(&Inst::Run { min: 0, .. }) => at(&sure, next),
+                Some(&Inst::Fork { next, alt, .. }) => at(&sure, next) || at(&sure, alt),
+                // Leaving is always allowed (`min` 0) and cannot fail.
+                Some(&Inst::LoopHead { min: 0, exit, .. }) => at(&sure, exit),
+                // Back at the head the count is at least 1, so with `min` at
+                // most 1 leaving is allowed; the empty check could fail.
+                Some(&Inst::LoopTail {
+                    pos_reg: NO_REG,
+                    head,
+                    ..
+                }) => match insts.get(head as usize) {
+                    Some(&Inst::LoopHead { min, exit, .. }) => min <= 1 && at(&sure, exit),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if yes {
+                if let Some(slot) = sure.get_mut(pc) {
+                    *slot = true;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    sure
+}
+
+/// See [`Program::one_pass`].
+fn is_one_pass(insts: &[Inst], sets: &[CharSet], guards: &[Guard], sure: &[bool]) -> bool {
+    let guard = |g: u32| guards.get(g as usize);
+    insts.iter().all(|inst| match *inst {
+        Inst::Char { back: false, .. }
+        | Inst::Assert(_)
+        | Inst::Save { .. }
+        | Inst::Clear { .. }
+        | Inst::Jump { .. }
+        | Inst::Match => true,
+        Inst::Run {
+            min,
+            max,
+            greedy,
+            back: false,
+            possessive,
+            ..
+        } => min == max || (greedy && possessive),
+        Inst::Fork {
+            next,
+            next_guard,
+            alt_guard,
+            ..
+        } => match (guard(next_guard), guard(alt_guard)) {
+            (_, Some(a)) if a.is_never() => true,
+            (Some(n), Some(a)) if n.excludes(a) => true,
+            (Some(n), _) => sure_once_allowed(insts, sets, sure, next, n),
+            _ => false,
+        },
+        Inst::LoopInit { .. } => true,
+        // A counted loop whose body can match empty repeats without reading
+        // below its minimum; the backtracking machine bounds that (see
+        // `attempt`), the one-pass matcher has no stack to do it with.
+        Inst::LoopTail { reg, pos_reg, .. } => reg == NO_REG || pos_reg == NO_REG,
+        Inst::LoopHead {
+            min,
+            max,
+            exit,
+            body_guard,
+            exit_guard,
+            ..
+        } => {
+            (min == max && max < INFINITY)
+                || matches!((guard(body_guard), guard(exit_guard)), (Some(b), Some(e)) if b.excludes(e))
+                || sure.get(exit as usize).copied().unwrap_or(false)
+        }
+        _ => false,
+    })
+}
+
+/// Whether the way from `from`, at a position its guard `g` allows, cannot
+/// fail: it first reads one unit that every unit the guard allows passes,
+/// and nothing after that can fail.
+fn sure_once_allowed(
+    insts: &[Inst],
+    sets: &[CharSet],
+    sure: &[bool],
+    from: u32,
+    g: &Guard,
+) -> bool {
+    if g.at_end {
+        return false;
+    }
+    let mut pc = from as usize;
+    // Only forward jumps and register writes before the unit; bounded by the
+    // program's length.
+    for _ in 0..insts.len() {
+        match insts.get(pc) {
+            Some(Inst::Save { .. } | Inst::Clear { .. }) => pc += 1,
+            Some(&Inst::Jump { to }) if to as usize > pc => pc = to as usize,
+            Some(&Inst::Char { m, back: false }) => {
+                let takes_all = match m {
+                    Unit::Any => true,
+                    Unit::One(a) => ranges_cover(&[(a, a)], &g.first.ranges),
+                    Unit::Two(a, b) => {
+                        let mut pair = vec![(a, a), (b, b)];
+                        normalize_ranges(&mut pair);
+                        ranges_cover(&pair, &g.first.ranges)
+                    }
+                    Unit::Set(id) => sets
+                        .get(id as usize)
+                        .is_some_and(|set| ranges_cover(&set.ranges, &g.first.ranges)),
+                };
+                return takes_all && sure.get(pc + 1).copied().unwrap_or(false);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The alternatives of an alternation without the ones that repeat an
+/// earlier one exactly. An alternative is tried only after every earlier
+/// one failed, from the same position with the same registers and the same
+/// way on; a copy of one of them (without groups of its own) would fail the
+/// same way, so leaving it out changes nothing.
+fn distinct_alternatives(ast: &Ast, items: &[NodeId]) -> Vec<NodeId> {
+    let no_groups = |id: NodeId| ast.caps.get(id).is_some_and(|&(lo, hi)| lo > hi);
+    let mut kept: Vec<NodeId> = Vec::with_capacity(items.len());
+    for (i, &item) in items.iter().enumerate() {
+        // Bounds the comparisons of long alternations.
+        let repeated = i < 16
+            && no_groups(item)
+            && kept
+                .iter()
+                .any(|&k| no_groups(k) && same_tree(ast, k, item));
+        if !repeated {
+            kept.push(item);
+        }
+    }
+    kept
+}
+
+/// Whether two subtrees are the same (looking at no more than 256 nodes).
+fn same_tree(ast: &Ast, a: NodeId, b: NodeId) -> bool {
+    let mut work = vec![(a, b)];
+    let mut budget = 256u32;
+    while let Some((x, y)) = work.pop() {
+        let Some(left) = budget.checked_sub(1) else {
+            return false;
+        };
+        budget = left;
+        let (Some(nx), Some(ny)) = (ast.nodes.get(x), ast.nodes.get(y)) else {
+            return false;
+        };
+        let same = match (nx, ny) {
+            (Node::Empty, Node::Empty) => true,
+            (Node::Char { c, icase }, Node::Char { c: c2, icase: i2 }) => c == c2 && icase == i2,
+            (
+                Node::Class {
+                    ranges,
+                    negated,
+                    icase,
+                },
+                Node::Class {
+                    ranges: r2,
+                    negated: n2,
+                    icase: i2,
+                },
+            ) => ranges == r2 && negated == n2 && icase == i2,
+            (Node::Assert(p), Node::Assert(q)) => p == q,
+            (Node::Seq(xs), Node::Seq(ys)) | (Node::Alt(xs), Node::Alt(ys))
+                if xs.len() == ys.len() =>
+            {
+                work.extend(xs.iter().copied().zip(ys.iter().copied()));
+                true
+            }
+            (Node::Group { body }, Node::Group { body: b2 }) => {
+                work.push((*body, *b2));
+                true
+            }
+            (
+                Node::Quant {
+                    min,
+                    max,
+                    greedy,
+                    body,
+                },
+                Node::Quant {
+                    min: m2,
+                    max: x2,
+                    greedy: g2,
+                    body: b2,
+                },
+            ) if min == m2 && max == x2 && greedy == g2 => {
+                work.push((*body, *b2));
+                true
+            }
+            (
+                Node::BackRef { indices, icase },
+                Node::BackRef {
+                    indices: j2,
+                    icase: i2,
+                },
+            ) => indices == j2 && icase == i2,
+            (
+                Node::Look {
+                    body,
+                    behind,
+                    negative,
+                    cap_count: 0,
+                    ..
+                },
+                Node::Look {
+                    body: b2,
+                    behind: h2,
+                    negative: n2,
+                    cap_count: 0,
+                    ..
+                },
+            ) if behind == h2 && negative == n2 => {
+                work.push((*body, *b2));
+                true
+            }
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether every way to a match passes `^` (without `m`) before it consumes
@@ -654,7 +1427,7 @@ fn is_anchored(insts: &[Inst]) -> bool {
             Inst::Assert(_) | Inst::Save { .. } | Inst::Clear { .. } | Inst::LoopInit { .. } => {
                 work.push(pc + 1)
             }
-            Inst::Fork { next, alt } => {
+            Inst::Fork { next, alt, .. } => {
                 work.push(*next as usize);
                 work.push(*alt as usize);
             }

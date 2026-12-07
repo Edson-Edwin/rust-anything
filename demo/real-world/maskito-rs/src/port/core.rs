@@ -134,94 +134,97 @@ pub fn calibrate_value_by_mask(state: &State, mask: &Expr) -> JsResult<State> {
     })
 }
 
-/// `mask[i] || ''`.
-fn item_at(items: &[Item], i: usize) -> Item {
-    match items.get(i) {
-        Some(Item::Fixed(s)) if s.is_empty() => Item::Fixed(Vec::new()),
-        Some(item) => item.clone(),
-        None => Item::Fixed(Vec::new()),
-    }
+/// `mask[i] || ''`, with `None` for `''` (an empty fixed character, or no item at `i`).
+fn item_at(items: &[Item], i: usize) -> Option<&Item> {
+    items
+        .get(i)
+        .filter(|item| !matches!(item, Item::Fixed(s) if s.is_empty()))
 }
 
 /// `char.match(regExp)` as a truth value.
 fn char_matches(c: &[u16], re: &Rx) -> JsResult<bool> {
-    Ok(rx::str_match(c, re)?.is_some())
+    rx::matches(c, re)
 }
 
 /// `validateValueWithMask(value, mask)`.
 pub fn validate_value_with_mask(value: &[u16], mask: &Expr) -> JsResult<bool> {
     match mask {
-        Expr::Pattern(items) => {
-            if value.len() != items.len() {
-                return Ok(false);
-            }
-            for (i, c) in jstr::code_points(value).into_iter().enumerate() {
-                let ok = match item_at(items, i) {
-                    Item::Fixed(f) => c == f.as_slice(),
-                    Item::Re(re) => char_matches(c, &re)?,
-                };
-                if !ok {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        Expr::Pattern(items) => validate_pattern(value, items),
         Expr::Re(re) => rx::test(re, value),
     }
 }
 
-/// `getLeadingFixedCharacters(mask, validated, newCharacter, null)`.
-fn leading_fixed_characters(items: &[Item], validated_len: usize, new_char: &[u16]) -> S {
-    let mut leading = Vec::new();
-    for i in validated_len..items.len() {
-        match item_at(items, i) {
-            Item::Fixed(c) if c.as_slice() != new_char => leading.extend_from_slice(&c),
-            _ => return leading,
+/// `validateValueWithMask(value, mask)` for an array mask.
+fn validate_pattern(value: &[u16], items: &[Item]) -> JsResult<bool> {
+    if value.len() != items.len() {
+        return Ok(false);
+    }
+    for (i, c) in jstr::code_points(value).into_iter().enumerate() {
+        let ok = match item_at(items, i) {
+            Some(Item::Fixed(f)) => c == f.as_slice(),
+            Some(Item::Re(re)) => char_matches(c, re)?,
+            // `char === ''`: a character is never empty.
+            None => false,
+        };
+        if !ok {
+            return Ok(false);
         }
     }
-    leading
+    Ok(true)
+}
+
+/// `validated + getLeadingFixedCharacters(mask, validated, newCharacter, null)`: appends the
+/// leading fixed characters to `validated`, which holds the validated part.
+fn push_leading_fixed_characters(items: &[Item], validated: &mut S, new_char: &[u16]) {
+    for i in validated.len()..items.len() {
+        match item_at(items, i) {
+            Some(Item::Fixed(c)) if c.as_slice() != new_char => validated.extend_from_slice(c),
+            // `''` is a string that is not `newCharacter` unless that is `''` too.
+            None if !new_char.is_empty() => {}
+            _ => return,
+        }
+    }
 }
 
 /// `guessValidValueByPattern(state, mask, null)`.
 fn guess_valid_value_by_pattern(state: &State, items: &[Item]) -> JsResult<State> {
     let mut masked_from: Option<i64> = None;
     let mut masked_to: Option<i64> = None;
+    // `validatedCharacters`, which grows in place: `newValidatedChars` is it with the leading
+    // characters appended, and going back to `validatedCharacters` cuts them off again.
     let mut validated: S = Vec::new();
     for (char_index, c) in jstr::code_points(&state.value).into_iter().enumerate() {
         let char_index = char_index as i64;
-        let leading = leading_fixed_characters(items, validated.len(), c);
-        let new_validated = jstr::cat(&[&validated, &leading]);
-        let constraint = item_at(items, new_validated.len());
+        let before = validated.len();
+        push_leading_fixed_characters(items, &mut validated, c);
+        let new_len = validated.len();
         if masked_from.is_none() && char_index >= state.selection.0 {
-            masked_from = Some(new_validated.len() as i64);
+            masked_from = Some(new_len as i64);
         }
         if masked_to.is_none() && char_index >= state.selection.1 {
-            masked_to = Some(new_validated.len() as i64);
+            masked_to = Some(new_len as i64);
         }
-        validated = match constraint {
-            Item::Fixed(f) => jstr::cat(&[&new_validated, &f]),
-            Item::Re(re) => {
-                if char_matches(c, &re)? {
-                    jstr::cat(&[&new_validated, c])
-                } else if leading.starts_with(c) {
-                    new_validated
-                } else {
-                    validated
+        match item_at(items, new_len) {
+            Some(Item::Fixed(f)) => validated.extend_from_slice(f),
+            // `newValidatedChars + ''`.
+            None => {}
+            Some(Item::Re(re)) => {
+                if char_matches(c, re)? {
+                    validated.extend_from_slice(c);
+                } else if !validated[before..].starts_with(c) {
+                    validated.truncate(before);
                 }
             }
-        };
+        }
     }
-    let trailing = leading_fixed_characters(items, validated.len(), &[]);
-    let with_trailing = jstr::cat(&[&validated, &trailing]);
-    let len = validated.len() as i64;
-    let value =
-        if validate_value_with_mask(&with_trailing, &Expr::Pattern(Rc::new(items.to_vec())))? {
-            with_trailing
-        } else {
-            validated
-        };
+    let len = validated.len();
+    push_leading_fixed_characters(items, &mut validated, &[]);
+    if !validate_pattern(&validated, items)? {
+        validated.truncate(len);
+    }
+    let len = len as i64;
     Ok(State {
-        value,
+        value: validated,
         selection: (masked_from.unwrap_or(len), masked_to.unwrap_or(len)),
     })
 }
@@ -231,18 +234,20 @@ fn guess_valid_value_by_reg_exp(state: &State, re: &Rx) -> JsResult<State> {
     let (from, to) = state.selection;
     let mut new_from = from;
     let mut new_to = to;
+    // `validatedValuePart`, which holds `newPossibleValue` while the regex looks at it.
     let mut validated: S = Vec::new();
     for (i, c) in jstr::code_points(&state.value).into_iter().enumerate() {
         let i = i as i64;
-        let possible = jstr::cat(&[&validated, c]);
+        let before = validated.len();
         if from == i {
-            new_from = validated.len() as i64;
+            new_from = before as i64;
         }
         if to == i {
-            new_to = validated.len() as i64;
+            new_to = before as i64;
         }
-        if rx::str_match(&possible, re)?.is_some() {
-            validated = possible;
+        validated.extend_from_slice(c);
+        if !rx::matches(&validated, re)? {
+            validated.truncate(before);
         }
     }
     let len = validated.len() as i64;
