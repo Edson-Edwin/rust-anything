@@ -17,10 +17,25 @@ printf '%s\n' "$entries" | while IFS= read -r entry; do
   fi
   body=$(mktemp)
   {
-    echo "[$repo](https://github.com/$repo) has commits after \`$seen\`, the commit rust-anything read for $ported:"
+    gh api "repos/$repo/compare/$seen...$head" >"$body.json"
+    total=$(jq .total_commits "$body.json")
+    echo "[$repo](https://github.com/$repo) has $total commits after \`$seen\`, the commit rust-anything read for $ported."
     echo
-    gh api "repos/$repo/compare/$seen...$head" \
-      --jq '.commits[] | "- [`\(.sha[0:8])`](\(.html_url)) \(.commit.message | split("\n")[0] | gsub("@"; "@​") | gsub("#"; "#​"))"'
+    jq -r --argjson shown "${UPSTREAM_SHOWN:-60}" '
+      def title: .commit.message | split("\n")[0];
+      def kind: title | (capture("^(?<k>[a-z]+)(\\([^)]*\\))?!?:") // {k: "other"}).k;
+      [.commits[] | select(kind | IN("refactor", "test", "chore", "docs", "ci", "style", "build") | not)] as $main
+      | (if ($main | length) > 0 then "Features, fixes and other changes, newest last:\n" else empty end),
+        ($main[:$shown][] | "- [`\(.sha[0:8])`](\(.html_url)) \(title | gsub("@"; "@​") | gsub("#"; "#​"))"),
+        (if ($main | length) > $shown then "- and \(($main | length) - $shown) more" else empty end),
+        ([.commits[] | kind | select(IN("refactor", "test", "chore", "docs", "ci", "style", "build"))]
+          | group_by(.) | map("\(length) \(.[0])") | if length > 0 then "\nAlso: " + join(", ") + "." else empty end)
+    ' "$body.json"
+    if [ "$total" -gt "$(jq '.commits | length' "$body.json")" ]; then
+      echo
+      echo "GitHub lists only the first $(jq '.commits | length' "$body.json") of them here."
+    fi
+    rm -f "$body.json"
     echo
     echo "Every change: https://github.com/$repo/compare/$seen...$head"
     echo
