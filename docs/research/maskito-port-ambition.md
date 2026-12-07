@@ -13,10 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `c23d2047` (00:22:44 on 2026-12-07).
-The port builds and diffs: 2,537/2,630 at 00:16, then 15,319/16,256 after hand-written inputs were
-added (00:18). The regex subagent's `jsre` crate is not wired in yet (the port uses `regress` for
-now). `bench` and `gate` have not run.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `7e0d7ae7` (00:32:49 on 2026-12-07).
+After the glue fix the port matches 16,163/16,256 recorded cases; the other 93 are regex error
+wording from the stand-in `regress` backend. The first `bench` (00:26) says "Overall 2.4x slower",
+and the agent is profiling the port and extending rust-anything's batch codegen. `gate` has not
+run.
 
 ## 1. Step ledger
 
@@ -86,6 +87,14 @@ now). `bench` and `gate` have not run.
 | 00:19:25–00:22:37 | `700faebd`…`b1bede9c` | Locate and fix the glue bug in rust-anything itself: `write_dyn` in `src/wire.rs` sends markers that the JS reader (`rDyn`, tag 7 in `src/codegen_tswire.rs`) never revives; edits both, then looks for a test to extend (`tests/native.rs` `napi_carries_bytes_maps_sets_dates_and_bigints`) | ≈18 | 3:12 | recovered well (I28) |
 | 00:21:16 | `a912206c` | **Sixth compaction** | – | – | I18 |
 | 00:19:59–00:22:20 | `b2e2dd06`…`35699640` | (subagent) "twin" check: each pattern with a modifier group is also run in a desugared form; 20,000 dense cases → `"diff":0, ... "twins":6116, "v8ModifierBug":2`, i.e. two cases where V8 disagrees with its own desugaring; random sets at several seeds: 0 differ | ≈8 | 2:21 | I25; see the note in I12 |
+| 00:22:48–00:25:46 | `583e2bf5`…`ef0e65fd` | Regression test for the wire fix (`napi_wire_revives_markers_and_keeps_marker_shaped_objects` in `tests/native.rs`), checked red without the fix; rebuild rust-anything (1:59), `refresh`, `build`, `diff` (0.8 s): "16163/16256 cases match / 6 distinct differences in 93 cases" | 8 | 2:58 | **yes** |
+| 00:25:57–00:26:07 | `9a0cf95d`, `6fb9d14e` | First `bench` (8 s), with the regex subagent's 200k-case fuzz running on the same 4 cores ("load average: 4.77"): `transform` 51,611 → 17,642 ns ("2.9x faster"), `parseDate` 1,050 → 4,793 ns ("4.6x slower"), … "Overall 2.4x slower (geometric mean)" and "Do not ship this unit for speed: calling across costs more than the work these functions do. Port a bigger unit" | 2 | 0:10 | output clear; machine not quiet (I30) |
+| 00:26:56–00:27:46 | `5368ee91`, `e2407682` | Hand-written `micro.mjs` timing single call shapes: "parseDate no dates 2149 4359 0.49x", "parseDate with min/max 2322 8460 0.27x" | 2 | 0:50 | manual (I29) |
+| 00:28:00–00:28:51 | `c98c6ea5`, `2d5f7cae` | Hand-written `examples/prof.rs` timing the port **without** the crossing: "parseDate 1855 ns", "transformNumber 21125 ns": "The port itself is slow before any crossing" | 2 | 0:51 | manual (I29) |
+| 00:28:57–00:30:22 | `105c2eac`, `1a87e105`, `52b1ad13` | `valgrind --tool=callgrind` on the example: `_int_free` 13.85%, `malloc` 9.99% → "malloc and free are 37% of the time by themselves" | 3 | 1:25 | manual (I29) |
+| 00:30:23–00:30:35 | `d8121ad6`…`428e1988` | Finds that mimalloc is installed only for crates with batches (DECISIONS S12), and the batch was dropped because batches cannot return `Vec<u16>`: "Adding `Vec<u16>` results to batches fixes both"; reads `codegen_batch.rs` (829 lines) | 6 | 0:12 | I19, I30 |
+| 00:31:35–00:32:05 | `f709863d`, `7446084d`, `73a64144` | Patches mimalloc into the example by hand: "mimalloc buys only 15–20%" (`transformNumber` 21,125 → 17,685 ns) | 2 | 0:30 | – |
+| 00:32:07–00:32:49 | `da04a314`…`2389dd4a` | Inclusive callgrind of `parseDate`: "26% goes to formatting the ISO date with `format!`, 15% to validating params, 13% to number parsing, and allocations everywhere"; then `transformDate` | 4 | 0:42 | manual (I29, I8) |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -213,6 +222,12 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   parameter per object identity (WeakMap) and passes a handle to Rust; the port gets
   `&Compiled` built by a `fn compile(params) -> Result<Compiled, String>` it writes. `diff` stays
   unchanged (cases still carry params).
+- **Observed since (00:26–00:32)**: `bench`: `transform` 51.6 → 17.6 µs (2.9x faster) but
+  `parseDate` 1.05 → 4.8 µs (4.6x slower), "Overall 2.4x slower". The adapter rebuilds the options
+  on every call ("`maskitoTransform(value, options)` with fresh options for `spec`"), so the port
+  validates and rebuilds them per call too: "15% to validating params" in the `parseDate` profile,
+  and the regexes the options build are rebuilt each time. A compile-once handle removes exactly
+  this per-call work on both sides.
 - **Where**: `src/codegen.rs`, `src/codegen_tswire.rs`, `src/js.rs` helpers.
 - **Effort**: M. **Expected**: per-call overhead from "parse params every call" to one map lookup;
   likely the difference between "slower than JS" and "10x faster" for maskito-like libraries.
@@ -543,6 +558,41 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: glue bugs surface in the first minute instead of after an hour of porting, and are
   never mistaken for port bugs.
 
+### I29. `bench` that explains itself: crossing vs port, allocations, hot spots
+- **Observed**: `bench` gave one number per function "crossing included" and generic advice ("Port a
+  bigger unit, … so one call does more work"). To learn *why* `parseDate` was 4.6x slower the agent
+  wrote three tools by hand in seven minutes: `micro.mjs` (per call shape, both sides),
+  `examples/prof.rs` (the port without the crossing: "parseDate 1855 ns"), and callgrind runs
+  ("malloc and free are 37%"; for `parseDate` "26% … `format!`, 15% … validating params"). The
+  conclusion contradicted the advice: "The crossing path is reasonable; the port's own work
+  dominates."
+- **Proposal**: `bench --explain` (or by default for a function that loses): (a) time the port alone
+  through the crate's `rlib` on the recorded inputs (a generated example like the agent's), and print
+  three columns: original, port alone, crossing = total − port; (b) count allocations per call with a
+  counting global allocator in that example; (c) when `valgrind` or `perf` is present, the top 5
+  self-cost frames. The advice then follows from the numbers ("port alone 1.9 µs vs original 1.05 µs:
+  the port is slower than the JS; 37% of it is malloc/free" rather than "port a bigger unit").
+- **Where**: the bench code (`src/harness.rs` bench driver), `src/profile.rs` (already wraps
+  profilers for originals). **Effort**: M.
+- **Expected**: the seven-minute manual investigation becomes one command whose advice is correct
+  for this case; every "Rust is slower" result (the pitfalls already list several) gets explained
+  the same way.
+
+### I30. Fair and fast by default: quiet-machine check and an allocator for every port
+- **Observed**: the first `bench` ran with "load average: 4.77" on 4 cores while the regex
+  subagent's fuzz run was busy (`d8792284`); docs/pitfalls.md says "Run `bench` on a quiet machine,
+  run it twice". And mimalloc comes only with batches (`src/bridge.rs` Allocator, DECISIONS S12), so
+  the per-call port ran on the system allocator, 37% of its time in malloc/free; adding mimalloc by
+  hand gave 15–20% (`73a64144`).
+- **Proposal**: `bench` reads the load average (and CPU frequency governor where available), prints
+  it with the result, and refuses to print a speedup headline above a threshold unless
+  `--busy-ok`; it runs twice and reports the spread. Separately, `bridge` installs the chosen
+  allocator for every napi/PyO3 crate (or `bench --explain` suggests it when allocation share is
+  high), not only for crates with batches.
+- **Where**: bench code, `src/bridge.rs`, `src/codegen.rs`. **Effort**: S.
+- **Expected**: numbers that can be published without a second run; 15–20% per call for free on
+  allocation-heavy ports.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -575,22 +625,23 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:22.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:33.
 
 | Rank | Idea | Why |
 |---:|---|---|
-| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; the remaining diffs are regex error wording for inputs no user would type |
+| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; all 93 remaining diffs are regex error wording for inputs no user would type |
 | 2 | I12 `js-compat` runtime crate | the biggest block of work in this port; every TS port needs part of it |
-| 3 | I26 `diff` watchdog + engine-limit category | S–M; the first diff hung for 10 minutes |
-| 4 | I22 `diff --fn` | S; the agent wrote two per-case/per-function scripts instead |
-| 5 | I28 echo self-test of the glue | a marker-decoding bug cost 838 failing cases and was found only late |
-| 6 | I24 run-time census (regexes, Intl, Date) | answers I21's scope question from one `record` |
-| 7 | I18 context budget (+ I27 repeatable recording) | six compactions in 93 minutes; the agent grepped its own transcript for its commands |
-| 8 | I25 the loop for helpers | the session wrote a second record/diff/fuzz for its regex crate |
-| 9 | I15 record quality report + realistic inputs | 36% of generated cases threw; 13,626 curated inputs had to be scripted by hand |
-| 10 | I1 plan only published packages | S effort, every monorepo |
+| 3 | I8 compile-once handles | the port is 2.4x slower overall; per-call option rebuilding and validation are measured costs |
+| 4 | I29 `bench --explain` | seven minutes of hand-made profilers to learn the bench advice was wrong for this case |
+| 5 | I26 `diff` watchdog + engine-limit category | S–M; the first diff hung for 10 minutes |
+| 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
+| 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
+| 8 | I19 UTF-16 mode incl. batches (+ I30 allocator for all) | dropping the batch also dropped mimalloc; the agent is now extending batch codegen itself |
+| 9 | I24 run-time census | answers I21's scope question from one `record` |
+| 10 | I18 context budget (+ I27 repeatable recording) | six compactions in 93 minutes |
 
-Also strong: I19 (UTF-16 mode incl. batches), I3/I23 (generated adapter, typed params), I2 (seams),
-I13 (pin TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I8 (compile-once handles), I4
-(`--from-tests --through`), I17 (errors with paths), I20 (path aliases), I6 (brief), I10 (status by
-language), I7 (docs on generators, incl. the undocumented `fuzz --generator`), I5, I11.
+Also strong: I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
+inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
+TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I4 (`--from-tests --through`), I17 (errors
+with paths), I20 (path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5,
+I11.
