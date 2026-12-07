@@ -652,7 +652,7 @@ Coverage so far: events from the first (22:48:27) up to `c1370e74` (02:00:16, 20
   number `transform` 120.0 µs → 14.8 µs (8.1x), date `transform` 9.4 → 7.5 µs (1.25x); small parse
   calls were slower than JS at the first `bench` (00:25). A quiet-machine bench with Node 24 was still
   to come at the time of the last observed event.
-- Time: about 3 h 15 min from the task (22:48) to a passing `gate` (01:58), with ~8 context
+- Time: about 3 h 15 min from the task (22:48) to a passing `gate` (01:58), with six or more context
   compactions of the main agent.
 
 ### What the port changed in rust-anything (on the porting branch, each with a test that fails without it)
@@ -674,7 +674,7 @@ Coverage so far: events from the first (22:48:27) up to `c1370e74` (02:00:16, 20
    port of string-heavy code needs a subset; Prettier, Fuse.js and vercel/ms each rebuilt parts.
    Needs item 5 to be usable as a dependency.
 2. **First-class `RegExp`: cross the bridge as data, and a V8-compatible engine** (F6). [A sub-agent
-   spent ~2.5 hours re-implementing V8's regex parser, compiler and matcher from V8 sources.] `jsre`
+   spent over 2.5 hours (23:15 to past 02:00) re-implementing V8's regex parser, compiler and matcher from V8 sources.] `jsre`
    and its oracle (random, dense, maskito-derived, full-BMP case folding; 0 differences on 200,000+
    cases) are a ready candidate. Any library that builds regexes from user data hits this.
 3. **Merge the five tool fixes above** with their tests. Three were generated-glue bugs that any TS
@@ -703,7 +703,7 @@ Coverage so far: events from the first (22:48:27) up to `c1370e74` (02:00:16, 20
 10. **An agent-friendly dev loop for rust-anything itself** (F19, F21, F5): debug-build loop or
     templates read from disk, a test subset per area, root-safe tests and a known-environment list,
     and short docs in place of reading `src/harness.rs`/`src/fuzz.rs` (46 KB `docs/STATUS.md` read at
-    the start). [~10 min of release rebuilds, ~20 min full test runs, ~8 compactions.]
+    the start). [~10 min of release rebuilds, ~20 min full test runs, six or more compactions.]
 
 Also worth doing, smaller: `refresh --no-batch` and an error that says how to drop a batch (F11);
 mimalloc not tied to batches (F17); say in the TS guide that tsconfig aliases are resolved (F4);
