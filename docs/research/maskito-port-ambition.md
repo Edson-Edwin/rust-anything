@@ -13,12 +13,12 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `2378578d` (02:21:55 on 2026-12-07).
-**`gate` passes every check on the maskito port since about 01:58** (3 h 10 min after the task
-began): behavior 16,256/16,256, batch 80/80, held-out 526 fresh + 450 perturbed, size 1.7x after the
-agent fixed rust-anything's import walk. Since then: docs, CHANGELOG, a reproducibility script, tests
-made root-aware, and the regex subagent still tuning `jsre` for speed. No `bench` on the final port
-yet.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `8d3a4819` (02:43:03 on 2026-12-07).
+`gate` passes every check, also with the regex engine's final version (02:38: behavior 16,256/16,256,
+batch 80/80, held-out 513 fresh + 450 perturbed). Commits `4eaac95` (rust-anything fixes), `a544c17`
+(maskito demo, "work in progress: timings to follow") and `d2eeb5b` (struggle log) were pushed at
+02:23–02:24. **The quiet-machine benchmark (02:40, load 0.92)**: per call from 0.46x (phone mask) to
+7.95x (number mask); 1,000 numbers through the batch class 32.36x.
 
 ## 1. Step ledger
 
@@ -129,6 +129,12 @@ yet.
 | 02:12:16 | `b73d5169` | "`spawn_task` timed out again (an environment problem the observer also logged), so I'll list the Java follow-up in the final summary instead" | – | – | I33 |
 | 02:14:29–02:21:07 | `076161d5`…`338855a0` | Drafts the Maskito section of `docs/real-world.md` with placeholders (`⟨TIMES⟩`, `⟨ORACLE⟩`) for numbers from a quiet benchmark; runs `prepare.sh` end to end in a scratch folder (passes); starts adding Maskito to the verified-projects list "in all 27 READMEs" | ≈12 | 6:38 | I36 |
 | 02:17:30, 02:21:16 | `8fd25717`, `dcf5ff57` | **Twelfth and thirteenth compactions** | – | – | I18 |
+| 02:22:47–02:24:56 | `fb56821a`…`75c2c151` | A stop hook asks for the uncommitted changes to be pushed; the agent commits in three parts after checking staged files for local paths: `4eaac95` "fix: what a Maskito port found in record, the wire, batches, diff and gate" (52 files, +1,644/−134), `a544c17` the demo (WIP), `d2eeb5b` the struggle log; full suite "2,852 passing and 6 failing", the 6 traced to root and the container's JVM/locale variables | ≈10 | 2:09 | **yes** |
+| 02:22:39–02:42:36 | `271362f2`…`18b034af` | A read-only review agent works through the `src/` diff for correctness bugs (in parallel with the rest) | – | ≈20 | – |
+| 02:36:33–02:38:07 | `6f90c6b7`…`3f55d7d2` | The regex subagent hands back: "657,180 generated cases with no difference from Node 24 outside the classes it documents, and the hot calls are 1.3–9x cheaper than before"; vendored again: "16,256/16,256 still match … batch 80/80"; **`gate` passes** with "held-out 513 fresh + 450 perturbed inputs" | 4 | 1:34 | **yes** |
+| 02:38:24–02:40:10 | `4bca0a90`, `b3caf3f9`, `7bdea74c` | Checks the load first ("Load is 0.49, so the machine is quiet"), then the demo's own benchmark of bundle vs port (1:35): number `transform` 97.03 → 12.21 µs (7.95x), `stringifyNumber` 94.65 → 12.47 µs (7.59x), time 2.77x, dateTime 2.19x, date 1.61x, `parseNumber` 2.21x, `parseTime` 1.63x, `stringifyTime` 2.07x, `stringifyDate` 1.40x, **`parseDate` 0.61x, phone mask 0.46x**; "1,000 numbers: loop vs TransformBatch 91.82 ms → 2.84 ms (32.36x)", 10,000: 28.12x, `transformEach` 9.2–11.7x | 3 | 1:46 | numbers published with hardware (I29, I30, I32) |
+| 02:41:11–02:41:23 | `c5b29b90`, `fe044417` | "Without the crossing, the port's phone transform takes 6.6 µs against 4.5 µs for Maskito end to end, so the port itself is slower here"; "Allocation is about a quarter of the phone mask's time (mimalloc malloc/free), and regex `match` calls about 13%" | 3 | 0:12 | I32 |
+| 02:42:36 | `18b034af` | **Fourteenth compaction** (the review agent's) | – | – | I18 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -668,6 +674,12 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   With the recording as the safety net, the skill can then say plainly: once `diff` is N/N, rewrite
   the hottest regex calls as scanners and keep `diff` green. The recording makes an algorithmic
   rewrite safe, which is the step that turns "2.9x" into "30x".
+- **Outcome (observed 02:40)**: on a quiet machine the finished port runs the number mask 7.95x
+  faster per call and 32x faster through the batch class, but the phone (pattern) mask at 0.46x and
+  `parseDate` at 0.61x, where "the port itself is slower" (6.6 µs vs 4.5 µs end to end in JS) with a
+  quarter of the time in malloc/free. The pattern of the whole port: where maskito's JS does much
+  work per call, the faithful port wins; where JS does little, a faithful port of its algorithm
+  over a UTF-16 substrate loses. That is the case for a guided algorithmic speed phase after N/N.
 - **Where**: bench code, `src/codegen.rs` (counting feature), skill text. **Effort**: M.
 - **Expected**: the speed phase starts from a ranked list instead of three hand-made profilers;
   instruction counts give stable numbers on a busy machine.
@@ -776,7 +788,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:22.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:43.
 
 | Rank | Idea | Why |
 |---:|---|---|
@@ -788,7 +800,7 @@ Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
 | 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
 | 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
-| 9 | I18 context budget (+ I27 repeatable recording) | thirteen compactions in 3 h 30 min (some the subagent's) |
+| 9 | I18 context budget (+ I27 repeatable recording) | fourteen compactions in 3 h 55 min (main agent, regex subagent, review agent) |
 | 10 | I34 fingerprint/size from coverage | the staleness check missed maskito's own sources; `size` failed a correct port |
 
 Also strong: I35 (failures against base, S), I36 (generated README tables, S), I24 (run-time census), I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
