@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The binary wire of JS crates carries a `Date` as its time value, both ways, and the port sees the
+  marker the JSON path gives it (`{"$date": "2024-01-01T00:00:00.000Z"}`, or `"Invalid"`); a `Date`
+  whose `getTime` or `toISOString` was replaced still goes as JSON text. Before, every `Date` went as
+  JSON text through `enc` and `revive`. In the Maskito port, built both ways and timed in one
+  process, a call that moves one `Date` takes 0.55 to 0.83 µs less, and `parseDate` with `min` and
+  `max`, which moves three, 3.32 to 3.41 µs instead of 5.29 to 5.53 µs. Go, Java and Kotlin crates
+  keep the wire as it was.
 - The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
   when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
   what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the

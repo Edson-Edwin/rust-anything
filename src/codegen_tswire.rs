@@ -301,9 +301,15 @@ const wUnits = s => {
   for (let i = 0; i < s.length; i++) { iv.setUint16(at, s.charCodeAt(i), true); at += 2 }
 }
 const wStr = s => { wU8(4); wUnits(s) }
-// A bigint, Date, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path
-// sends for it (tag 8), so the rest of the call stays binary.
+// A bigint, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path sends
+// for it (tag 8), so the rest of the call stays binary.
 const wJson = v => { wU8(8); wUnits(JSON.stringify(enc(v))); return true }
+// A Date goes as its time value (tag 9), and Rust gives the port the marker `enc` makes of it,
+// `toISOString()` or 'Invalid'. Only while `getTime` and `toISOString` are V8's own, as they were
+// when this file loaded: a Date whose methods were replaced goes as JSON text, through `enc`.
+const ownCode = f => typeof f === 'function' && /\{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(f))
+const DATE_TIME = ownCode(Date.prototype.getTime) ? Date.prototype.getTime : null
+const DATE_ISO = ownCode(Date.prototype.toISOString) ? Date.prototype.toISOString : null
 const wDyn = v => {
   switch (typeof v) {
     case 'undefined': wU8(0); return true
@@ -318,6 +324,7 @@ const wDyn = v => {
         for (let i = 0; i < v.length; i++) if (!wDyn(v[i])) return false
         return true
       }
+      if (v instanceof Date && v.getTime === DATE_TIME && v.toISOString === DATE_ISO) { wU8(9); wF64(v.getTime()); return true }
       if (v instanceof Date || v instanceof Map || v instanceof Set || v instanceof Uint8Array) return wJson(v)
       if (Object.getPrototypeOf(v) !== Object.prototype && Object.getPrototypeOf(v) !== null) return false
       {
@@ -361,6 +368,9 @@ const rDyn = () => {
     case 7: { const n = rU32(); const o = {}; for (let i = 0; i < n; i++) { const k = rUnits(false); put(o, k, rDyn()) } return o }
     // A bigint, Date, Map, Set, bytes or escaped object: JSON text with its markers.
     case 8: return revive(JSON.parse(rStr()))
+    // A Date whose marker text was `toISOString()` of this time value, or 'Invalid' (NaN). Rust
+    // sends no other text this way: `revive` would have made `new Date(text)` of it, the same Date.
+    case 9: return new Date(rF64())
   }
 }
 const put = (o, k, v) => {

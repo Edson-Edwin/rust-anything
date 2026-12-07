@@ -1691,6 +1691,166 @@ console.log(JSON.stringify(keys.map(k => [said(() => m.wrap(k)), said(() => m.wr
     assert_eq!(said.len(), keys.len(), "{said:?}");
 }
 
+/// A `Date` crossed the wire as JSON text (tag 8), about 1.5 µs each way in the Maskito port; it
+/// now crosses as its time value (tag 9). Each wire call is made with `JSON.stringify` and
+/// `JSON.parse` throwing and compared with the same call on the JSON path: what the port sees,
+/// and the `Date` JS gets back, over the whole range of time values, an invalid date, and marker
+/// texts `toISOString` would not write, which still go as JSON text. A `Date` whose `getTime` or
+/// `toISOString` was replaced, after this file loaded or before, goes through `enc` as before.
+#[test]
+fn napi_wire_carries_a_date_as_its_time_value() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-dates",
+        &[
+            ("package.json", r#"{"name":"dates","version":"0.1.0"}"#),
+            (
+                "src/dates.ts",
+                "export function see(v: unknown): unknown { return v }\n\
+                 export function echo(v: unknown): unknown { return v }\n\
+                 export function mark(v: unknown): unknown { return v }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/dates.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("wire-dates-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for (name, body) in [
+        // What the port was given, as JSON text.
+        ("see", "Ok(serde_json::Value::String(v.to_string()))"),
+        ("echo", "Ok(v)"),
+        // A `$date` marker around whatever it was given.
+        ("mark", "Ok(serde_json::json!({ \"$date\": v }))"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/dates.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    for name in ["seeWire", "echoWire", "markWire"] {
+        assert!(index.contains(name), "{name} is not on the wire:\n{index}");
+    }
+    // `f(v)` crosses the wire; `f(v, 'json')` has one argument too many for it and takes the JSON
+    // path, whose native functions count their calls.
+    let script = r#"
+const fs = require('fs'), path = require('path')
+const dir = path.dirname(process.argv[1])
+const native = require(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.node'))))
+let jsonCalls = 0
+for (const name of ['see', 'echo', 'mark']) {
+  const f = native[name]
+  native[name] = (...a) => { jsonCalls++; return f(...a) }
+}
+const patched = process.argv[2] === 'patched'
+if (patched) Date.prototype.getTime = function () { return 5 }
+const m = require(process.argv[1])
+const failures = []
+const show = v => v instanceof Date ? `Date(${Date.prototype.valueOf.call(v)})`
+  : Array.isArray(v) ? `[${v.map(show)}]`
+  : v !== null && typeof v === 'object' ? `{${Object.entries(v).map(([k, x]) => `${k}:${show(x)}`)}}`
+  : String(v)
+const [stringify, parse] = [JSON.stringify, JSON.parse]
+// A call on the wire; `strict`: with no JSON text on either side.
+const wire = (f, strict = !patched) => {
+  const before = jsonCalls
+  if (strict) JSON.stringify = JSON.parse = () => { throw new Error('JSON text crossed') }
+  try { return f() } catch (e) { return `threw ${e.message}` } finally {
+    [JSON.stringify, JSON.parse] = [stringify, parse]
+    if (jsonCalls !== before) failures.push('a wire call took the JSON path')
+  }
+}
+const viaJson = f => { try { return f() } catch (e) { return `threw ${e.message}` } }
+const same = (what, a, b) => { if (show(a) !== show(b)) failures.push(`${what}: wire ${show(a)}, JSON path ${show(b)}`) }
+let seed = 7
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+const iso = s => Date.parse(s)
+const times = [0, 1, -1, 999, -999, 1000, 86399999, 86400000, -86400000, 8.64e15, -8.64e15, 8.64e15 - 1,
+  -8.64e15 + 1, iso('0000-01-01T00:00:00.000Z'), iso('0000-01-01T00:00:00.000Z') - 1,
+  iso('9999-12-31T23:59:59.999Z'), iso('9999-12-31T23:59:59.999Z') + 1, iso('2000-02-29T12:34:56.789Z'),
+  iso('1900-02-28T23:59:59.999Z'), iso('1900-03-01T00:00:00.000Z'), iso('-000001-12-31T23:59:59.999Z'),
+  iso('+010000-01-01T00:00:00.000Z'), iso('-271821-04-20T00:00:00.000Z'), iso('+275760-09-13T00:00:00.000Z'), NaN]
+for (let i = 0; i < 3000; i++) times.push(Math.round((rand() * 2 - 1) * 8.64e15))
+for (let i = 0; i < 3000; i++) times.push(Math.round((rand() * 2 - 1) * 4e12))
+for (const t of times) {
+  const d = new Date(t)
+  same(`see(${t})`, wire(() => m.see(d)), viaJson(() => m.see(d, 'json')))
+  same(`echo(${t})`, wire(() => m.echo(d)), viaJson(() => m.echo(d, 'json')))
+  const text = Number.isNaN(t) ? 'Invalid' : d.toISOString()
+  same(`mark(${text})`, wire(() => m.mark(text)), viaJson(() => m.mark(text, 'json')))
+}
+// Nested, and enough of them to grow the buffer.
+const many = times.map(t => ({ at: new Date(t), list: [new Date(t)] }))
+same('echo(many)', wire(() => m.echo(many)), viaJson(() => m.echo(many, 'json')))
+// Marker texts `toISOString` does not write go as JSON text, as on the JSON path.
+const others = ['2020-01-01', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00.000+00:00',
+  '2020-02-30T00:00:00.000Z', '2021-02-29T00:00:00.000Z', '2020-13-01T00:00:00.000Z', '2020-00-01T00:00:00.000Z',
+  '2020-01-01T24:00:00.000Z', '2020-01-01T23:60:00.000Z', '-000000-01-01T00:00:00.000Z',
+  '+002020-01-01T00:00:00.000Z', '+275760-09-13T00:00:00.001Z', '-271821-04-19T23:59:59.999Z',
+  '2020-01-01t00:00:00.000z', ' 2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z ', '2020-01-01T00:00:00.0000Z',
+  '+2020-01-01T00:00:00.000Z', '02020-01-01T00:00:00.000Z', 'invalid', 'x', '', '0', 0, 1.5, -1, null, true, [], {}]
+for (const v of others) {
+  const got = wire(() => m.mark(v), false)
+  same(`mark(${stringify(v)})`, got, viaJson(() => m.mark(v, 'json')))
+  if (typeof v === 'string' && show(got) !== show(new Date(v))) failures.push(`mark(${v}) gave ${show(got)}`)
+}
+// A subclass that keeps V8's methods crosses as a Date; one that does not goes through `enc`.
+class Plain extends Date {}
+class Odd extends Date { toISOString() { return 'odd' } }
+const own = new Date(3)
+own.getTime = () => 4
+same('subclass', wire(() => m.see(new Plain(1))), viaJson(() => m.see(new Plain(1), 'json')))
+same('odd subclass', wire(() => m.see(new Odd(2)), false), viaJson(() => m.see(new Odd(2), 'json')))
+same('own getTime', wire(() => m.see(own), false), viaJson(() => m.see(own, 'json')))
+// A method replaced after this file loaded.
+const realIso = Date.prototype.toISOString
+Date.prototype.toISOString = function () { return 'replaced' }
+same('replaced toISOString', wire(() => m.see(new Date(6)), false), viaJson(() => m.see(new Date(6), 'json')))
+Date.prototype.toISOString = realIso
+console.log(stringify({ dates: times.length, failures: failures.slice(0, 20), count: failures.length }))
+"#;
+    let run = |mode: &str| {
+        let output = Command::new("node")
+            .args(["-e", script])
+            .arg(dir.join("index.cjs"))
+            .arg(mode)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+    let plain = run("plain");
+    // `getTime` replaced before the file loaded: `enc` asks the replacement whether the date is
+    // invalid and V8's `toISOString` for the text, so each Date must go as JSON text.
+    let patched = run("patched");
+    std::fs::remove_dir_all(&root).unwrap();
+    for out in [&plain, &patched] {
+        assert_eq!(out["count"], 0, "{out}");
+        assert_eq!(out["dates"], 6025, "{out}");
+    }
+}
+
 #[test]
 fn java_records_with_the_bridge_crate_inside_the_project() {
     if !common::have("javac") {

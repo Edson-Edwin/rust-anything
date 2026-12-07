@@ -322,9 +322,10 @@ and keeps `owners.json` and `owners.lock`, so a build running at the time keeps 
   functions. `--keep "name: reason"` keeps more, e.g. code that depends on `Intl` data.
 - TS types map to Rust types, with type aliases resolved through imports and parameter types
   inferred from default values; structured values cross as a generated binary wire (JSON only
-  as a fallback for shapes the wire does not model). A BigInt, `Date`, `Map`, `Set` or byte array
-  inside a wire value, and a plain object shaped like a marker, go as JSON text with their markers,
-  in both directions.
+  as a fallback for shapes the wire does not model). A `Date` inside a wire value goes as its time
+  value, and the port sees the marker the JSON path would give it; a BigInt, `Map`, `Set`, byte
+  array, a `Date` whose `getTime` or `toISOString` was replaced, and a plain object shaped like a
+  marker go as JSON text with their markers, in both directions.
 - JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates: structured values carry
   markers (`{"$undefined": true}`, `{"$num": "NaN"}`, `{"$utf16": [...]}`) that the generated
   `index.cjs` translates, with helpers in the crate's `js.rs`.
