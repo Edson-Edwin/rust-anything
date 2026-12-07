@@ -13,11 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `7e0d7ae7` (00:32:49 on 2026-12-07).
-After the glue fix the port matches 16,163/16,256 recorded cases; the other 93 are regex error
-wording from the stand-in `regress` backend. The first `bench` (00:26) says "Overall 2.4x slower",
-and the agent is profiling the port and extending rust-anything's batch codegen. `gate` has not
-run.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `26808b65` (00:51:03 on 2026-12-07).
+**At 00:43:40 the port matched 16,256/16,256 recorded cases** ("comparison: exact"), 1 h 55 min
+after the task began, once the subagent's V8-exact regex engine (`jsre`) was vendored into the
+crate. Since then the agent has been working on speed (callgrind instruction counts, caches) and
+has extended rust-anything's batch codegen to return UTF-16. `gate` has not run.
 
 ## 1. Step ledger
 
@@ -95,6 +95,14 @@ run.
 | 00:30:23–00:30:35 | `d8121ad6`…`428e1988` | Finds that mimalloc is installed only for crates with batches (DECISIONS S12), and the batch was dropped because batches cannot return `Vec<u16>`: "Adding `Vec<u16>` results to batches fixes both"; reads `codegen_batch.rs` (829 lines) | 6 | 0:12 | I19, I30 |
 | 00:31:35–00:32:05 | `f709863d`, `7446084d`, `73a64144` | Patches mimalloc into the example by hand: "mimalloc buys only 15–20%" (`transformNumber` 21,125 → 17,685 ns) | 2 | 0:30 | – |
 | 00:32:07–00:32:49 | `da04a314`…`2389dd4a` | Inclusive callgrind of `parseDate`: "26% goes to formatting the ISO date with `format!`, 15% to validating params, 13% to number parsing, and allocations everywhere"; then `transformDate` | 4 | 0:42 | manual (I29, I8) |
+| 00:33:13–00:34:30 | `db1d74dc`…`e3258b23` | jsre: "passed 200,000 random cases against V8 with zero differences"; the agent drafts `rx.rs` on jsre's API. Decision (`b10623bb`): "jsre is self-contained with flat `super::` paths, so it can be vendored as a module (a path dependency would be refused by the cheat guard)" | 6 | 1:17 | I31 |
+| 00:35:01–00:36:38 | `10b76d44`…`1c2cd32d` | Second half of the wire fix (JS → Rust direction, tag 8), test red without each half, rebuild CLI (2:59) | ≈10 | 1:37 | **yes** |
+| 00:39:51–00:42:37 | `f444dc2c`…`6cf6c6e2` | Callgrind on helpers: "A third of `parseTime` goes to re-encoding `&str` literals into UTF-16 vectors, and another third to param validation"; a `w!` macro for literals and allocation-free checks: `parseTime` 105.0M → 77.8M instructions; "Wall-clock is too noisy with the machine loaded, so I'll compare callgrind instruction counts" | ≈14 | 2:46 | manual (I29, I30) |
+| 00:43:14–00:43:44 | `af379a10`…`c053f30f` | Vendor `jsre` as `src/port/jsre/`, drop `regress`: **"16256/16256 cases match"** | 3 | 0:30 | **milestone** |
+| 00:43:46–00:45:23 | `dcddd592`…`03997b5d` | Profile the number transform on jsre (842.5M → 595.5M instructions): "`to_number_parts` is 38% … six regex execs per call, plus recompiling … for every call since `NumParams` is rebuilt per call"; instrument `rx.rs`: "transformNumber: 69001 regex calls over 1000 warmup calls"; send the real workload to the subagent | ≈8 | 1:37 | I8, I32 |
+| 00:45:49–00:46:44 | `1061181a`, `30f804d3` | Per-thread cache of compiled pattern sets keyed by the params: `parseNumber` 160.7M → 114.4M (−29%); still 16256/16256 | 3 | 0:55 | I8 |
+| 00:46:11 | `8a5573fd` | **Seventh compaction** | – | – | I18 |
+| 00:47:39–00:51:01 | `f79745b0`…`edee749e` | Extend rust-anything's batch generator to `Vec<u16>` results (joined `Utf16String`), restore the `transform:value` batch, check 50 items and a lone-surrogate result against per-item calls; mimalloc comes back with the batch | ≈10 | 3:22 | fixes I19 by hand |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -290,6 +298,10 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   `"v8ModifierBug":2`: cases where V8's result for a `(?i:...)` modifier group differs from the same
   pattern desugared by hand. "100% identical to the original" then means reproducing what may be an
   engine bug; a shared crate is where such a decision is made once, written down, and tested.
+- **Outcome (observed 00:43:40)**: with `jsre` vendored in, the port went from 16,163 to
+  "16256/16256 cases match", regex error messages included. A dedicated engine built in about
+  1.5 hours by one subagent, with 200,000 random and 9,640 maskito-corpus cases at 0 differences,
+  is exactly the asset this idea proposes to keep and share, instead of leaving it in a scratch folder.
 - **Where**: new crate; `src/codegen.rs` (dependency), `src/risks.rs`, `src/crates.toml`,
   `skills/rust-anything/languages/typescript.md`.
 - **Effort**: L (once). **Expected**: this port: hours of agent work and ≈40 tool calls → 0, and
@@ -593,6 +605,38 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Expected**: numbers that can be published without a second run; 15–20% per call for free on
   allocation-heavy ports.
 
+### I31. Let a port depend on a verified helper crate instead of vendoring it
+- **Observed** (00:33:58, `b10623bb`): "jsre is self-contained with flat `super::` paths, so it can be
+  vendored as a module (a path dependency would be refused by the cheat guard)". The pitfall entry on
+  the cheat guard lists "a path dependency" among what it refuses, for good reason: a port could hide
+  the recorded table in another crate. The result is a copy of the whole engine inside the port's
+  `src/port/jsre/`, out of sync with `/home/user/work/jsre` and its differential harness the moment
+  either changes.
+- **Proposal**: a path or git dependency is allowed when it is itself a rust-anything crate with a
+  passing gate (its own recording, held-out check and cheat guard, as I25 would give `jsre`) whose
+  fingerprint is pinned in the port's manifest; anything else stays refused. `gate` then prints
+  "depends on jsre (gated, 200,000 cases)" instead of scanning a vendored copy.
+- **Where**: `src/gate.rs` (cheat guard), `src/bridge.rs` (manifest). **Effort**: M.
+- **Expected**: reusable verified substrate (I12) becomes possible at all; today every port must
+  copy it.
+
+### I32. After "identical", a guided speed phase: count what the original's algorithm does per call
+- **Observed**: once the port matched every case, the work became speed: 69 regex executions per
+  number `transform` (`760eb482`: "transformNumber: 69001 regex calls over 1000 warmup calls", the
+  most frequent being `exec /^[\,\б\ю\.]/` on an empty string, 522 times), many on empty or short
+  strings, inherited from maskito's algorithm, which the port mirrors faithfully. The agent
+  instrumented its regex wrapper by hand to get the count and used callgrind instruction counts
+  because wall-clock was too noisy (`1b72f717`).
+- **Proposal**: `rust-anything bench --counts`: a generated build of the port with counters on the
+  substrate calls (regex compile/exec, allocations, string conversions) per recorded call, printed
+  next to the timing ("transform: 69 regex execs, 41 on inputs of at most 1 unit; 6 regex compiles").
+  With the recording as the safety net, the skill can then say plainly: once `diff` is N/N, rewrite
+  the hottest regex calls as scanners and keep `diff` green. The recording makes an algorithmic
+  rewrite safe, which is the step that turns "2.9x" into "30x".
+- **Where**: bench code, `src/codegen.rs` (counting feature), skill text. **Effort**: M.
+- **Expected**: the speed phase starts from a ranked list instead of three hand-made profilers;
+  instruction counts give stable numbers on a busy machine.
+
 ## 3. Moonshots
 
 1. **Processor-level differential porting.** maskito is a pipeline of small pure processors
@@ -625,20 +669,20 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:33.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 00:51.
 
 | Rank | Idea | Why |
 |---:|---|---|
-| 1 | I21 declared domain + domain cost | one decision turned "use `regress`" into "port V8's regex parser"; all 93 remaining diffs are regex error wording for inputs no user would type |
-| 2 | I12 `js-compat` runtime crate | the biggest block of work in this port; every TS port needs part of it |
-| 3 | I8 compile-once handles | the port is 2.4x slower overall; per-call option rebuilding and validation are measured costs |
-| 4 | I29 `bench --explain` | seven minutes of hand-made profilers to learn the bench advice was wrong for this case |
+| 1 | I12 `js-compat` runtime crate (+ I31 verified deps) | the regex engine alone took the last 93 cases from failing to matching; today it can only be copied, not depended on |
+| 2 | I21 declared domain + domain cost | decided that a V8 regex parser was needed; much of the 2 hours to 100% went there |
+| 3 | I8 compile-once handles | the port rebuilds params and regex sets per call; a per-thread cache by hand gave −29% |
+| 4 | I29 `bench --explain` (+ I32 counts) | hand-made profilers, instruction counts and regex-call counters were needed to find what to speed up |
 | 5 | I26 `diff` watchdog + engine-limit category | S–M; the first diff hung for 10 minutes |
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
 | 7 | I28 echo self-test of the glue | a marker bug cost 838 failing cases and was found late |
-| 8 | I19 UTF-16 mode incl. batches (+ I30 allocator for all) | dropping the batch also dropped mimalloc; the agent is now extending batch codegen itself |
-| 9 | I24 run-time census | answers I21's scope question from one `record` |
-| 10 | I18 context budget (+ I27 repeatable recording) | six compactions in 93 minutes |
+| 8 | I19 UTF-16 batches (+ I30 allocator for all) | the agent is extending batch codegen itself to get the speed feature and mimalloc back |
+| 9 | I18 context budget (+ I27 repeatable recording) | seven compactions in two hours |
+| 10 | I24 run-time census | answers I21's scope question from one `record` |
 
 Also strong: I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
 inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
