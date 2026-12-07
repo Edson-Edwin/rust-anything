@@ -13,11 +13,13 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `ab254ed8` (03:15:42 on 2026-12-07).
-`gate` passes every check, now with the batch check comparing every result: **"Batch TransformIndex
-(transform): 3347/3347 cases match across 231 groups"** (03:00, was "80/80", errors only). The quiet
-benchmark ran at 02:40 (per call 0.46x to 7.95x, batch 32x). Since 03:00 the agent has been working
-through the review agent's findings #2–#9 in rust-anything, each fix checked red then green.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `21e9282c` (03:31:56 on 2026-12-07).
+**Final state (03:27–03:31)**: `gate` passes with every review fix in place ("16256/16256, batch
+3347/3347, held-out 526 fresh + 450 perturbed inputs"); the final benchmark, run twice back to back on
+a quiet machine (Intel Xeon 2.10 GHz, 4 cores, Node 24.22.3), gives per call 0.55x (phone mask) to
+8.00x (number mask) in run 1 and 9.23x for the number mask in run 2; batches 31.6x (1,000 numbers),
+9.2x (1,000 dates), 6.75x (1,000 phone numbers). The agent is writing the `docs/real-world.md`
+section.
 
 ## 1. Step ledger
 
@@ -141,6 +143,11 @@ through the review agent's findings #2–#9 in rust-anything, each fix checked r
 | 02:59:56–03:00:57 | `08614099`…`73f0c9b7` | With the fixed check: "16256/16256 cases match / Batch TransformIndex (transform): 3347/3347 cases match across 231 groups"; `gate` passes; clippy clean; the batch-check fix committed on its own with CHANGELOG and pitfall | 6 | 1:01 | **yes** |
 | 03:00:32–03:05:59 | `c9db7b09`…`7b85e845` | Review findings, one per few minutes, each with a test seen red first: #3 the MCP server called the `diff` watchdog's stop a retryable timeout (`diff_stopped_on_one_case_is_not_a_retryable_timeout`); #4 `index.cjs` called `enc` without defining it when no export needs the JSON path; #5a printed text with a lone surrogate broke `cases.jsonl` ("unexpected end of hex escape", the same error as at 23:04, now for stdout); #5b batch `String` parameters other than the items were not checked for lone surrogates | ≈25 | 5:27 | **yes** (review → I37) |
 | 03:06:21–03:15:42 | `0c1b7b62`…`ab254ed8` | Review findings continued, each red without the fix and green with it: #5b (`string_parameters_of_a_batch_refuse_a_lone_surrogate`), #8 `Vec<u16>` batch results generated for Ruby, Go and Java where only napi can carry them (`a_code_unit_result_is_refused_outside_napi`, checked per language), #6 batch parameters read with `from_json` where the plain call uses `from_plain_json`, #7 the wire reviving a marker-shaped typed result that the JSON path escapes; `loop` 66/66 between edits; on the way: "`harness::build` doesn't regenerate bindings from an edited `port.rs`" | ≈30 | 9:21 | **yes**; one more tool gap noted |
+| 03:16:24–03:17:41 | `6498ae2f`…`0f3d8e2a` | After the `WIRE_RS` change, runs the Go and Java tests that build wire crates, as the pitfalls ask ("Kotlin needs `kotlinc`, which isn't here"); commits #3–#8 | 4 | 1:17 | **yes** |
+| 03:17:50–03:26:15 | `43a9a5f2`…`fa0577f7` | #2 (walk vs `record`'s resolve hook: exact file first, `.mjs`→`.mts`, aliases from the nearest tsconfig, outside-root and `node_modules` checks) and #9 (tests for the walk's guards), with mutants for each rule; "Maskito's recording still verifies under the corrected walk (same file set)" | ≈20 | 8:25 | **yes** |
+| 03:26:35–03:27:20 | `f5f354a9`…`2b130c52` | Sync the demo copy; final `gate`: "16256/16256, batch 3347/3347, held-out 526 fresh + 450 perturbed inputs" | 6 | 0:45 | **yes** |
+| 03:27:25–03:30:52 | `a8452212`, `242ac242` | Final benchmark, twice: number mask 94.32 → 11.80 µs (8.00x) and 104.90 → 11.37 µs (9.23x); date 2.00x, time 3.67x, dateTime 2.83x, `parseNumber` 2.32x, `stringifyNumber` 6.92x, `stringifyDate` 1.49x, `parseTime` 1.50x, `stringifyTime` 1.67x; **phone 0.55x, `parseDate` 0.59x**; batches: numbers 31.64x (1,000) and 31.29x (10,000), dates 9.17x, phone numbers 6.75x; `transformEach` 2.5–11.8x | 2 | 3:27 | **yes**, measured as the pitfalls ask |
+| 03:31:43–03:31:56 | `e43ea9e6`…`21e9282c` | Docs: "The table's line counts are stale. Checking how `gate`'s `size` counts, so the doc's numbers use one rule" | 3 | – | I36 |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -779,7 +786,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Status (observed 02:51–03:06)**: the agent added a left-out count and test for this one path
   (`cases_the_batch_types_cannot_hold_are_counted_and_named`); the batch line now reads "3347/3347
   cases match across 231 groups". The same review produced at least five more real findings in the
-  agent's own rust-anything changes (#3–#8 by 03:15), all fixed with red-then-green tests: strong
+  agent's own rust-anything changes (#2–#9, all fixed by 03:26), all fixed with red-then-green tests: strong
   evidence for (c), an independent review as a standard step after a port changes the tool. The
   general rule (a) is still open.
 - **Where**: `src/batch_check.rs`, `src/gate.rs`, `src/harness.rs` (diff summary), `src/selftest.rs`,
@@ -819,7 +826,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 03:06.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 03:31.
 
 | Rank | Idea | Why |
 |---:|---|---|
