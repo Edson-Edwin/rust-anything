@@ -13,11 +13,11 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `32566fa8` (02:59:13 on 2026-12-07).
-`gate` passed every check at 02:38, and the quiet benchmark ran at 02:40 (per call 0.46x to 7.95x, batch
-32x). **At 02:49 an independent review agent found that the `batch 80/80` line had compared only the
-80 error cases**: 3,267 of 3,347 `transform` results were skipped without a word. The agent is
-fixing that in rust-anything (02:51–02:59) and speeding up the slow rows.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `7b85e845` (03:05:59 on 2026-12-07).
+`gate` passes every check, now with the batch check comparing every result: **"Batch TransformIndex
+(transform): 3347/3347 cases match across 231 groups"** (03:00, was "80/80", errors only). The quiet
+benchmark ran at 02:40 (per call 0.46x to 7.95x, batch 32x). Since 03:00 the agent has been working
+through the review agent's findings #2–#9 in rust-anything, each fix checked red then green.
 
 ## 1. Step ledger
 
@@ -138,6 +138,8 @@ fixing that in rust-anything (02:51–02:59) and speeding up the slow rows.
 | 02:49:26 | `03370804` | Review agent's report: "**High**: the batch check skips every case that has a result when the batch returns `Vec<u16>` … only cases that throw are compared, and the report still says "N/N cases matched" … for `TransformIndex::run` 3,267 of the 3,347 `transform` cases are dropped … The 80 error cases are the whole check"; plus a medium finding on the import walk vs `record`'s resolve hook | – | ≈27 (review) | I37 |
 | 02:51:56–02:57:36 | `7f9f3780`…`345a4e17` | Fix in `src/batch_check.rs` with an end-to-end test modelled on `TransformIndex` (`a_batch_index_that_returns_code_units_is_checked_on_every_recorded_result`) and a unit test `cases_the_batch_types_cannot_hold_are_counted_and_named`, each checked red ("left: 1 right: 5") | ≈15 | 5:40 | **yes** |
 | 02:56:55 | `4ecc9917` | **Fifteenth compaction** | – | – | I18 |
+| 02:59:56–03:00:57 | `08614099`…`73f0c9b7` | With the fixed check: "16256/16256 cases match / Batch TransformIndex (transform): 3347/3347 cases match across 231 groups"; `gate` passes; clippy clean; the batch-check fix committed on its own with CHANGELOG and pitfall | 6 | 1:01 | **yes** |
+| 03:00:32–03:05:59 | `c9db7b09`…`7b85e845` | Review findings, one per few minutes, each with a test seen red first: #3 the MCP server called the `diff` watchdog's stop a retryable timeout (`diff_stopped_on_one_case_is_not_a_retryable_timeout`); #4 `index.cjs` called `enc` without defining it when no export needs the JSON path; #5a printed text with a lone surrogate broke `cases.jsonl` ("unexpected end of hex escape", the same error as at 23:04, now for stdout); #5b batch `String` parameters other than the items were not checked for lone surrogates | ≈25 | 5:27 | **yes** (review → I37) |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -773,8 +775,12 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   a threshold unless accepted by name, as known-diffs are; (b) a selftest row that plants a batch whose
   results are unreadable and expects `gate` to refuse it; (c) the skill tells the agent to run an
   independent review of rust-anything changes made during a port (it worked here).
-- **Status (observed 02:51–02:57)**: the agent added a left-out count and test for this one path
-  (`cases_the_batch_types_cannot_hold_are_counted_and_named`); the general rule (a) is still open.
+- **Status (observed 02:51–03:06)**: the agent added a left-out count and test for this one path
+  (`cases_the_batch_types_cannot_hold_are_counted_and_named`); the batch line now reads "3347/3347
+  cases match across 231 groups". The same review produced at least five more real findings in the
+  agent's own rust-anything changes (#3–#5b by 03:06), all fixed with red-then-green tests: strong
+  evidence for (c), an independent review as a standard step after a port changes the tool. The
+  general rule (a) is still open.
 - **Where**: `src/batch_check.rs`, `src/gate.rs`, `src/harness.rs` (diff summary), `src/selftest.rs`,
   `skills/rust-anything/SKILL.md`. **Effort**: S–M.
 - **Expected**: a silent hole in a trust check becomes a visible line on the first run; the class of
@@ -812,7 +818,7 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 02:59.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 03:06.
 
 | Rank | Idea | Why |
 |---:|---|---|
