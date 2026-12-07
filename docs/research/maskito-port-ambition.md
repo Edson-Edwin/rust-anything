@@ -13,13 +13,12 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `21e9282c` (03:31:56 on 2026-12-07).
-**Final state (03:27–03:31)**: `gate` passes with every review fix in place ("16256/16256, batch
-3347/3347, held-out 526 fresh + 450 perturbed inputs"); the final benchmark, run twice back to back on
-a quiet machine (Intel Xeon 2.10 GHz, 4 cores, Node 24.22.3), gives per call 0.55x (phone mask) to
-8.00x (number mask) in run 1 and 9.23x for the number mask in run 2; batches 31.6x (1,000 numbers),
-9.2x (1,000 dates), 6.75x (1,000 phone numbers). The agent is writing the `docs/real-world.md`
-section.
+Coverage so far: from the first event (22:48:27, `d6ab6945`) to `1b7de6f9` (04:01:39 on 2026-12-07).
+**Final state**: `gate` passes on the final source (03:57, third held-out seed: 497 fresh, 450
+perturbed), also in a fresh tree built by `prepare.sh` (03:33); final benchmark at 03:30 (per call
+0.55x to 9.23x, batches 6.75x to 31.6x). The agent measured why the two slow rows are slow (see I8),
+is finishing the `docs/real-world.md` section, the demo README, STATUS and CHANGELOG, and runs a last
+full `cargo test`.
 
 ## 1. Step ledger
 
@@ -148,6 +147,11 @@ section.
 | 03:26:35–03:27:20 | `f5f354a9`…`2b130c52` | Sync the demo copy; final `gate`: "16256/16256, batch 3347/3347, held-out 526 fresh + 450 perturbed inputs" | 6 | 0:45 | **yes** |
 | 03:27:25–03:30:52 | `a8452212`, `242ac242` | Final benchmark, twice: number mask 94.32 → 11.80 µs (8.00x) and 104.90 → 11.37 µs (9.23x); date 2.00x, time 3.67x, dateTime 2.83x, `parseNumber` 2.32x, `stringifyNumber` 6.92x, `stringifyDate` 1.49x, `parseTime` 1.50x, `stringifyTime` 1.67x; **phone 0.55x, `parseDate` 0.59x**; batches: numbers 31.64x (1,000) and 31.29x (10,000), dates 9.17x, phone numbers 6.75x; `transformEach` 2.5–11.8x | 2 | 3:27 | **yes**, measured as the pitfalls ask |
 | 03:31:43–03:31:56 | `e43ea9e6`…`21e9282c` | Docs: "The table's line counts are stale. Checking how `gate`'s `size` counts, so the doc's numbers use one rule" | 3 | – | I36 |
+| 03:32:07–03:33:50 | `f834557b`…`ea4084a8` | Recounts lines with `size`'s own rule for the docs; confirms the vendored engine is the one the regex agent's final report describes; fresh-tree check: "build, 16,256/16,256, batch 3,347/3,347, gate green with a new held-out seed" | ≈6 | 1:43 | **yes** |
+| 03:33:46 | `bd7a44a8` | **Sixteenth compaction** | – | – | I18 |
+| 03:34:44–03:42:45 | `97ac2d3a`…`8e7351c4` | Measures the causes of the two slow rows before writing them down (see I8 below): the phone mask spends most of a call "building the mask from its 17-element spec, which a batch does once"; "A `Date` crosses the bridge as JSON text with a marker, and each one costs the port about 1.5 µs" | ≈12 | 8:01 | **yes** (I8, I23) |
+| 03:44:32–03:57:46 | `a2dce4ed`…`794c39a4` | Packages the regex engine's differential harness with the demo (an oracle crate, `oracle/run-all.sh`, the Maskito checkout from `MASKITO`), reruns `fixed`, `maskito`, a random seed and the code-unit folding check against the vendored engine; settles a count from the subagent's saved summaries ("29 of 73,838 modifier-group cases"); last `gate`: passes | ≈20 | 13:14 | I25 by hand |
+| 03:57:33–04:01:39 | `978f6084`…`1b7de6f9` | README Results row (English only: "The translated READMEs don't carry the Results table"), STATUS (the cheat-guard row said "no real port has passed it"), CHANGELOG; secrets check; tries to queue the `Date` crossing as a follow-up task ("The suggestion card timed out"); last full `cargo test` running | ≈15 | 4:06 | wrap-up |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -284,6 +288,15 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 - **Also observed (01:15:08, `3ba82370`)**: a Node CPU profile of one `parseDate` call through the
   glue: "7228 ns … 52.6 wireCall, 17.1 enc, 8.3 wDyn, 3.4 wJson, 2.9 rDyn, 2.5 revive": encoding the
   params object (with a `$date` marker) on every call is a visible share of the JS side.
+- **Confirmed (observed 03:34–03:42, written into `docs/real-world.md`)**: the two rows where the
+  final port is slower are exactly this cost. "A phone pattern is cheap in Maskito and costly to
+  build … one `transform` of a full number takes 4.4 µs in Rust, and 1,000 numbers that share one mask
+  (`transformEach`) take 0.63 µs each: most of a single call is building the mask from its 17-element
+  spec, which a batch does once." And "A `Date` crosses the bridge as JSON text with a marker, and
+  each one costs the port about 1.5 µs. `parseDate` returns one: without the crossing it takes 1.2 µs,
+  with it 3.3 to 3.5 µs, against 2.0 µs for Maskito's whole call"; adding `min`/`max` dates to the
+  params "took `stringifyDate` from 1.5x faster to 0.78x". The agent's proposed follow-up: a `Date`
+  crosses the napi binary wire as a number of milliseconds instead of a marked JSON string.
 - **Where**: `src/codegen.rs`, `src/codegen_tswire.rs`, `src/js.rs` helpers.
 - **Effort**: M. **Expected**: per-call overhead from "parse params every call" to one map lookup;
   likely the difference between "slower than JS" and "10x faster" for maskito-like libraries.
@@ -826,13 +839,13 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
 
 ## 4. Top ranked (refreshed each turn)
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 03:31.
+Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 04:01.
 
 | Rank | Idea | Why |
 |---:|---|---|
 | 1 | I12 `js-compat` runtime crate (+ I31 verified deps) | the regex engine alone took the last 93 cases from failing to matching; today it can only be copied, not depended on |
 | 2 | I21 declared domain + domain cost | decided that a V8 regex parser was needed; much of the 2 hours to 100% went there |
-| 3 | I8 compile-once handles | the port rebuilds params and regex sets per call; a per-thread cache by hand gave −29% |
+| 3 | I8 compile-once handles (+ typed `Date` on the wire) | both rows where the final port loses are measured to be per-call option building (phone: 4.4 µs vs 0.63 µs in a batch) and `Date` crossing (≈1.5 µs each) |
 | 4 | I29 `bench --explain` (+ I32 counts) | hand-made profilers, instruction counts and regex-call counters were needed to find what to speed up |
 | 5 | I26 engine-limit category (watchdog now done by the agent) | the remaining half; stack-overflow results still meet the port as surprises |
 | 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
