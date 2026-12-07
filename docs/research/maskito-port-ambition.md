@@ -13,12 +13,19 @@ performance significantly better, keep behaviour 100% identical.
 Times are UTC on 2026-12-06. Event ids are the first 8 characters of the transcript event uuid.
 **Observed** = what the transcript shows. **Proposal**/**Expected** = this observer's speculation.
 
-Coverage so far: from the first event (22:48:27, `d6ab6945`) to `1b7de6f9` (04:01:39 on 2026-12-07).
-**Final state**: `gate` passes on the final source (03:57, third held-out seed: 497 fresh, 450
-perturbed), also in a fresh tree built by `prepare.sh` (03:33); final benchmark at 03:30 (per call
-0.55x to 9.23x, batches 6.75x to 31.6x). The agent measured why the two slow rows are slow (see I8),
-is finishing the `docs/real-world.md` section, the demo README, STATUS and CHANGELOG, and runs a last
-full `cargo test`.
+Coverage: the whole session, from the first event (22:48:27, `d6ab6945`) to the last (04:34:01 on
+2026-12-07, `b3f729f8`); the session is completed. **This file is final.**
+
+**Outcome in one paragraph.** In 5 h 45 min the porting agent ported `@maskito/core` and `@maskito/kit`
+through a hand-written adapter: 16,256/16,256 recorded cases identical (error messages included), the
+batch class 3,347/3,347, `gate` passing three times with three held-out seeds, and a V8-exact regex engine
+written by a subagent (0 differences on 657,180 generated cases). Speed on a quiet 4-core VM: number mask
+8.0–9.2x per call, batches 30–34x, but phone mask 0.54x and `parseDate` 0.59–0.61x per call. It is
+identical only under `TZ=UTC`. Along the way it fixed rust-anything in seven places, each found by the
+port, and seven more found by an independent review of those fixes. The session compacted its context
+sixteen times (three agents together) and used about 2.5 million output tokens; a large share of its
+wall-clock time went to things other than the port itself: the V8 regex engine, fixing rust-anything,
+separating environment test failures, and documentation.
 
 ## 1. Step ledger
 
@@ -152,6 +159,9 @@ full `cargo test`.
 | 03:34:44–03:42:45 | `97ac2d3a`…`8e7351c4` | Measures the causes of the two slow rows before writing them down (see I8 below): the phone mask spends most of a call "building the mask from its 17-element spec, which a batch does once"; "A `Date` crosses the bridge as JSON text with a marker, and each one costs the port about 1.5 µs" | ≈12 | 8:01 | **yes** (I8, I23) |
 | 03:44:32–03:57:46 | `a2dce4ed`…`794c39a4` | Packages the regex engine's differential harness with the demo (an oracle crate, `oracle/run-all.sh`, the Maskito checkout from `MASKITO`), reruns `fixed`, `maskito`, a random seed and the code-unit folding check against the vendored engine; settles a count from the subagent's saved summaries ("29 of 73,838 modifier-group cases"); last `gate`: passes | ≈20 | 13:14 | I25 by hand |
 | 03:57:33–04:01:39 | `978f6084`…`1b7de6f9` | README Results row (English only: "The translated READMEs don't carry the Results table"), STATUS (the cheat-guard row said "no real port has passed it"), CHANGELOG; secrets check; tries to queue the `Date` crossing as a follow-up task ("The suggestion card timed out"); last full `cargo test` running | ≈15 | 4:06 | wrap-up |
+| 04:01:45–04:17:39 | `69e74c2e`…`62a40265` | Commits and pushes the docs and demo (`f95b7ad`, `9abba32`); the last full suite: "`cargo test` stops at the first failing test binary, so the binaries after `tests/app.rs` never ran"; reruns the remaining 82 binaries without stopping: all pass; the two Java CLI failures match the base commit's ("same `len` mismatch, same JVM banner") | ≈12 | 15:54 | I35 |
+| 04:18:23 | `add19d88` | **Final report**: 16,256/16,256; `gate` passes three times; "2,870 tests pass and 2 fail" (environment); speed table; "It is not identical everywhere: dates only match under `TZ=UTC`"; open items: `Date` as milliseconds on the wire, other languages' `diff` without a per-case limit, the website, no PR yet | 1 | – | – |
+| 04:32:06–04:34:01 | `d419576a`…`b3f729f8` | Two monitor time-outs acknowledged; turn ends | 2 | – | – |
 
 In the first ten minutes (to 22:58): 0 of the 10 minutes went to porting, ≈1 s to rust-anything commands, ≈3.5 min to
 building rust-anything, ≈7 min to reading maskito and rust-anything source by hand.
@@ -371,6 +381,11 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
   them) re-derives part of this today. Multiplier ≥10x on the "port the semantics" phase.
 
 ### I13. Pin and record the environment the original ran in
+- **Final outcome (04:18:23, `add19d88`)**: "It is not identical everywhere: dates only match under
+  `TZ=UTC` … In any other time zone, the four date parse and stringify functions give different results
+  than Maskito, and nothing refuses the call." The port's claim of 100% identity holds only for the
+  environment the recording silently assumed; this idea, plus a generated runtime check (the port
+  refuses or warns when the process TZ differs from the recorded one), would make that explicit.
 - **Observed** (23:20:59, `3d57661f`): the agent probed by hand `Intl.NumberFormat().resolvedOptions().locale`
   and the time zone → "en-US UTC", and `jdate.rs` is written for "local time = UTC" because "the
   recordings were made" that way. `grep -n 'TZ\|timezone\|node_version\|LANG' src/recording.rs
@@ -831,31 +846,47 @@ building rust-anything, ≈7 min to reading maskito and rust-anything source by 
    true: a crate API that reads like JS (`s.replace(&re, "$1")`), and CI with Node. First step:
    extract the generated `js.rs` helpers into the crate, add `regress` with V8's case folding for
    non-unicode `i`, and run the agent's 86-pattern probe as its first test.
-4. **Rust core, JS shell for DOM libraries.** Many UI libraries are a DOM event shell around a pure
+4. **A port loop that stays inside one context window.** Sixteen compactions in under six hours,
+   each followed by re-reading source, rust-anything internals and V8: the biggest hidden cost of this
+   session. If every step answered in a few KB (`brief` I6, `explain` I18, a typed adapter I3/I23, a
+   `js-compat` crate I12 so nobody reads V8, `diff --fn` I22 so nobody writes compare scripts), a port
+   of this size could fit in one or two context windows. What must be true: every command's output is
+   sized for an agent by default, with the full detail in a file. First step: measure bytes of tool
+   output per command on this transcript and cap the five largest.
+5. **Rust core, JS shell for DOM libraries.** Many UI libraries are a DOM event shell around a pure
    state machine. A mode that keeps the event wiring in JS and ports the state machine with a
    compile-once handle, built to wasm for browsers and napi for benchmarking, would make the whole
    category portable. First step: classify exports that touch `HTMLElement`/`document` as "shell"
    in `analyze` and draw the line between shell and core.
 
-## 4. Top ranked (refreshed each turn)
+## 4. Final top 10
 
-Score ≈ (multiplier × how often real ports hit it) / effort. Refreshed at 04:01.
+Score ≈ (multiplier × how often real ports hit it) / effort, judged on the whole session. Each
+entry names the evidence that put it there.
 
-| Rank | Idea | Why |
-|---:|---|---|
-| 1 | I12 `js-compat` runtime crate (+ I31 verified deps) | the regex engine alone took the last 93 cases from failing to matching; today it can only be copied, not depended on |
-| 2 | I21 declared domain + domain cost | decided that a V8 regex parser was needed; much of the 2 hours to 100% went there |
-| 3 | I8 compile-once handles (+ typed `Date` on the wire) | both rows where the final port loses are measured to be per-call option building (phone: 4.4 µs vs 0.63 µs in a batch) and `Date` crossing (≈1.5 µs each) |
-| 4 | I29 `bench --explain` (+ I32 counts) | hand-made profilers, instruction counts and regex-call counters were needed to find what to speed up |
-| 5 | I26 engine-limit category (watchdog now done by the agent) | the remaining half; stack-overflow results still meet the port as surprises |
-| 6 | I22 `diff --fn` | S; two hand-written per-function scripts |
-| 7 | I37 denominators in every verdict (+ I28 glue self-test) | "80/80" hid 3,267 skipped cases; the marker bug hid 838 failing ones until late |
-| 8 | I30 allocator for all + I19 UTF-16 params | batches now return UTF-16 (done by the agent); per-call ports still lack mimalloc |
-| 9 | I18 context budget (+ I27 repeatable recording) | fourteen compactions in 3 h 55 min (main agent, regex subagent, review agent) |
-| 10 | I34 fingerprint/size from coverage | the staleness check missed maskito's own sources; `size` failed a correct port |
+| Rank | Idea | Effort | Why it ranks here |
+|---:|---|:-:|---|
+| 1 | **I12 `js-compat` crate + I31 verified path dependencies** | L + M | The single largest block of work was re-creating V8: a regex engine (≈1.5 h of a subagent, 657,180 differential cases), ≈1,500 lines of string/number/`Date` substrate by hand, and the last 93 failing cases closed only when the engine landed. Every TS port needs part of this, and today it can only be copied into each port, because `gate` refuses path dependencies. |
+| 2 | **I21 declared domain with a visible cost** | M | One adapter choice (accept any regex source) turned "use `regress`" into "port V8's parser", and the final report's remaining differences are all in that domain (modifier groups, multi-million-unit inputs, 6,000 alternatives). A one-line cost note at `bridge` time, and a domain `gate` honours, would have let a person choose before the hour was spent. |
+| 3 | **I8 compile-once handles, incl. a typed `Date` on the wire** | M | Both rows where the final port loses are measured to be exactly this: the phone mask rebuilds its 17-element mask per call (4.4 µs vs 0.63 µs per item when shared), and each `Date` costs ≈1.5 µs to cross as marked JSON (`parseDate` 1.2 µs alone, 3.3–3.5 µs through the bridge). |
+| 4 | **I37 every verdict states compared-of-available (+ I28 glue self-test)** | S–M | "batch 80/80" hid 3,267 skipped cases; the marker bug hid 838 failing cases until an hour into porting. Found by an independent review, not by a check. This is the third occurrence of the "silent pass" family in pitfalls; closing it by rule is cheap. |
+| 5 | **I29 `bench --explain` + I32 per-call counts** | M | The first `bench` advice ("port a bigger unit") was wrong for this case; it took hand-made `micro.mjs`, `examples/prof.rs`, callgrind and a regex-call counter to find the real causes. After N/N, a guided speed pass took the one-core phone batch from 0.78x to 1.30x in minutes. |
+| 6 | **I18 context budget (with I6 brief, I27 repeatable recording)** | M | Sixteen compactions; after each, ≈10–20 calls of re-reading, and once the agent grepped its own transcript to recover its `record` command. Moonshot 4 is the long-term form. |
+| 7 | **I34 fingerprint and size from what the recording ran** | M | The staleness check silently covered 1 file instead of 176, so an edit to maskito would not have made the recording stale; `size` failed a correct port (21.3x) and the only way out was a waiver reserved for a person. Coverage data `record` already collects is the ground truth. |
+| 8 | **I22 `diff --fn` + I26 engine-limit category** | S | First `diff` 75 minutes in; two hand-written per-function scripts; a 10-minute hang on a stack-overflow case. The watchdog half of I26 is now done (by the agent); per-function diff and the engine-limit category are not. |
+| 9 | **I1 + I2 + I3: plan the published package, find the seam, generate the adapter** | S + M + M | 4 of the first 10 `analyze` picks were demo/test code; the real entry point appeared nowhere; ≈30 files were read by hand before a 90-second adapter. Every TS library port so far (Fuse.js, json-server, maskito) needed an adapter. |
+| 10 | **I13 pin TZ/locale/runtime in the recording** | S | The final claim of identity holds only under `TZ=UTC`, and nothing tells a caller. Cheapest item that changes a "100% identical" claim from implicit to stated. |
 
-Also strong: I35 (failures against base, S), I36 (generated README tables, S), I24 (run-time census), I33 (tool fixes without stalling the port), I30 (quiet-machine check), I25 (loop for helpers), I15 (record quality + realistic
-inputs), I1 (published packages), I3/I23 (generated adapter, typed params), I2 (seams), I13 (pin
-TZ/locale/runtime), I9 (prebuilt binary), I14 (`probe`), I4 (`--from-tests --through`), I17 (errors
-with paths), I20 (path aliases), I6 (brief), I10 (status by language), I7 (docs on generators), I5,
-I11.
+Close behind: I24 (run-time census: the subagent built it by hand to find the 482 patterns maskito
+builds), I25 (the record/diff loop for helper crates: a second harness was written for `jsre`), I33
+(tool fixes without stalling the port: ≈45 min and five release rebuilds inside the port), I35 (test
+failures against a cached base run: four manual base-commit comparisons), I30 (allocator for every
+port; quiet-machine check), I19 (UTF-16 parameters; batch results now done), I15 (record quality report:
+36% of generated cases threw), I9 (prebuilt binary: 3:22 + several 1:47–2:59 rebuilds), I14, I17, I20,
+I23, I36, I4, I5, I6, I7, I10, I11.
+
+**Done during the session by the porting agent** (verify before re-implementing): UTF-16 batch results
+(I19, part), `diff` per-case watchdog for TS (I26, part), the import walk through tsconfig paths and
+workspace packages for `size` and the fingerprint (I34, walker half), the batch check's left-out count
+for this path (I37, one path), lone surrogates in recorded messages and printed text, marker decoding on
+the wire in both directions.

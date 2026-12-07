@@ -1,6 +1,8 @@
 {
   "observed_session": "session_01Hb684KH9ocnKBjJoP1nH6Q",
-  "last_event_id": "1b7de6f9-2991-438b-ae1e-dcc766e4c965",
-  "last_event_time": "2026-12-07T04:01:39Z",
-  "idle_checks": 0
+  "last_event_id": "b3f729f8-230a-48e3-b65c-8d78040421de",
+  "last_event_time": "2026-12-07T04:34:01Z",
+  "idle_checks": 0,
+  "final": true,
+  "note": "session completed (status_bucket COMPLETED); file finalized"
 }
