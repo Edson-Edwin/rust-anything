@@ -920,12 +920,13 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
     if let Some(fingerprint) = &fingerprint {
+        // The original ran in the device's zone, which this machine's says nothing about.
         crate::recording::save_recorded_from(
             opts.crate_dir,
             &manifest,
             fingerprint,
             None,
-            serde_json::json!({}),
+            serde_json::json!({ "time_zone": null }),
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, None)?;

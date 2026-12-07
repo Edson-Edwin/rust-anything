@@ -482,6 +482,226 @@ fn runtime_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<
     ))
 }
 
+/// Where the machine's zone is kept when `TZ` names none.
+const LOCALTIME: &str = "/etc/localtime";
+
+/// What decides the time zone of the original and the port when this process starts them: `TZ`
+/// exactly as the environment holds it (`null` when it is unset, `""` when it is set but empty),
+/// `UTC` for a crate whose clock is pinned (`pin::apply` sets it), and, where `TZ` is unset, the
+/// zone the machine is set to (`machine_zone`). `record` saves it as `time_zone` in
+/// `recorded-from.json`, and `verify` compares it with the zone of the run that reads the
+/// recording.
+pub fn time_zone(crate_dir: &Path) -> Value {
+    zone_of(
+        matches!(crate::pin::load(crate_dir), Ok(Some(_))),
+        std::env::var_os("TZ").map(|v| v.to_string_lossy().into_owned()),
+        Path::new(LOCALTIME),
+    )
+}
+
+/// [`time_zone`] from what it reads: whether the clock is pinned, `TZ`, and the machine's zone
+/// file.
+fn zone_of(pinned: bool, tz: Option<String>, localtime: &Path) -> Value {
+    if pinned {
+        return json!({ "TZ": "UTC", "pinned": true });
+    }
+    // Only an unset `TZ` sends the runtimes to the machine's zone. An empty one is a setting of
+    // its own: UTC named `Universal` to the C library, and to ICU a zone named "", which Node
+    // calls `Etc/Unknown` at UTC's offset, whatever `/etc/localtime` says.
+    let unset = tz.is_none();
+    let mut zone = json!({ "TZ": tz });
+    if unset && let Some(machine) = machine_zone(localtime) {
+        zone["localtime"] = machine;
+    }
+    zone
+}
+
+/// The zone `localtime` sets: the name after `zoneinfo/` in the target of the link it usually is
+/// (`/usr/share/zoneinfo/Europe/Berlin`, macOS's `/var/db/timezone/zoneinfo/...`), the target
+/// itself when it has no such part, `sha256:<digest>` of a regular file (a copied zone file, as
+/// in many container images), and `null` when there is no file (UTC, to the C library and ICU
+/// alike). `None` on Windows, which keeps the zone in the registry: there only `TZ` is compared.
+fn machine_zone(localtime: &Path) -> Option<Value> {
+    if !cfg!(unix) {
+        return None;
+    }
+    if let Ok(target) = std::fs::read_link(localtime) {
+        let target = target.to_string_lossy();
+        let name = target.rsplit_once("zoneinfo/").map_or(&*target, |(_, n)| n);
+        return Some(json!(name));
+    }
+    Some(match std::fs::read(localtime) {
+        Ok(bytes) => json!(format!("sha256:{}", sha256_hex(&bytes))),
+        Err(_) => Value::Null,
+    })
+}
+
+/// A saved or current [`time_zone`] for a person.
+fn describe_zone(zone: &Value) -> String {
+    if zone["pinned"] == json!(true) {
+        return "UTC (the clock is pinned)".into();
+    }
+    let machine = match zone.get("localtime") {
+        None => "the zone Windows is set to".to_string(),
+        Some(Value::Null) => format!("UTC (no {LOCALTIME})"),
+        Some(Value::String(s)) => match s.strip_prefix("sha256:") {
+            Some(digest) => format!(
+                "the zone in {LOCALTIME}, a copied zone file (sha256 {}...)",
+                &digest[..digest.len().min(12)]
+            ),
+            None => format!("`{s}` ({LOCALTIME})"),
+        },
+        Some(other) => other.to_string(),
+    };
+    match zone["TZ"].as_str() {
+        Some("") => "`TZ` set but empty".into(),
+        Some(tz) => format!("`TZ={tz}`"),
+        None => format!("{machine}, `TZ` unset"),
+    }
+}
+
+/// What to set `TZ` to so that a run is in the zone `zone` describes, when there is one: `""` for a
+/// `TZ` that was set but empty.
+fn zone_name(zone: &Value) -> Option<String> {
+    match zone["TZ"].as_str() {
+        Some(tz) => Some(tz.to_string()),
+        None => match zone.get("localtime") {
+            Some(Value::Null) => Some("UTC".into()),
+            Some(Value::String(s)) if !s.starts_with("sha256:") => Some(s.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// Whether `zone` is UTC under a name every runtime reads alike: `TZ` set to `UTC` or `Etc/UTC`
+/// (with or without the leading `:`), or unset on a machine whose zone is one of them or that has
+/// no zone file (the C library and ICU then both run in UTC, and Node names it `UTC`). `TZ=UTC` in
+/// a script on a machine set to `Etc/UTC` is one zone, and a note about it would teach people to
+/// skip the note. No other name counts: an empty `TZ` is printed as `GMT+00:00` by Node, `GMT` as
+/// Greenwich Mean Time, and `UCT`, `Universal` or `Zulu` as themselves by the C library where their
+/// zone files are not installed (Ubuntu 24.04 without `tzdata-legacy`).
+fn reads_as_utc(zone: &Value) -> bool {
+    let utc = |name: &str| matches!(name.strip_prefix(':').unwrap_or(name), "UTC" | "Etc/UTC");
+    match &zone["TZ"] {
+        Value::String(tz) => utc(tz),
+        Value::Null => match zone.get("localtime") {
+            Some(Value::Null) => true,
+            Some(Value::String(machine)) => utc(machine),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The note for a recording made in another time zone than `now`, or for one that does not say
+/// which zone it was made in. Not a failure (DECISIONS R8): most units never read local time, and
+/// for one that does, a port that follows the zone is right to differ from a recording made in
+/// another one; failing would blame the port, and passing in silence would hide the reason.
+fn zone_note(saved: &Value, now: &Value, crate_dir: &Path) -> Option<String> {
+    let dir = crate::app::cli_path(crate_dir);
+    let was = match saved.get("time_zone") {
+        None => {
+            return Some(format!(
+                "the recording does not say which time zone it was made in (it is older than \
+                 `record` saving it), so a run in another zone cannot be told apart from it; this \
+                 run is in {}. Record again (`rust-anything record {dir}`) to have the zone compared",
+                describe_zone(now)
+            ));
+        }
+        Some(Value::Null) => {
+            return Some(
+                "the recording does not say which time zone the original ran in, so a run in \
+                 another zone cannot be told apart from it"
+                    .into(),
+            );
+        }
+        Some(was) => was,
+    };
+    let same = was.get("TZ") == now.get("TZ") && was.get("localtime") == now.get("localtime");
+    if same || (reads_as_utc(was) && reads_as_utc(now)) {
+        return None;
+    }
+    let again = format!("record again here (`rust-anything record {dir}`)");
+    let like = match zone_name(was) {
+        None => again,
+        Some(name) if name.is_empty() => {
+            format!("run with `TZ` set but empty to compare like with like, or {again}")
+        }
+        Some(name) => {
+            format!("run with `TZ` set to `{name}` to compare like with like, or {again}")
+        }
+    };
+    Some(format!(
+        "the recording was made in {} and this run is in {}: a result that reads local time may \
+         differ because of the zone rather than the port; {like}",
+        describe_zone(was),
+        describe_zone(now)
+    ))
+}
+
+/// Where the unit, or a file it imports, reads or sets a date in the machine's time zone, as
+/// `file:line` from the root: the local `Date` getters and setters, `new Date(y, m, ...)`,
+/// `Date.parse` and `new Date(string)` (what the TS/JS scan counts as `DateParsing`). Empty for
+/// the other languages, whose scans count local time with the clock.
+pub fn local_time_reads(m: &Manifest) -> Vec<String> {
+    if m.language != crate::lang::Lang::Ts {
+        return Vec::new();
+    }
+    let Some(files) = unit_files(m) else {
+        return Vec::new();
+    };
+    let real_root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
+    let mut files = crate::harness::imported_closure(m, files);
+    files.sort();
+    let mut reads = Vec::new();
+    for file in &files {
+        let Some(text) = original_bytes(file).and_then(|b| String::from_utf8(b).ok()) else {
+            continue;
+        };
+        let facts = crate::ts::scan::scan(&file.to_string_lossy(), &text);
+        let Some(lines) = facts.risks.get(&crate::risks::Risk::DateParsing) else {
+            continue;
+        };
+        // The scan lists a line once per read on it: `new Date(s).getHours()` is two.
+        let mut lines = lines.clone();
+        lines.sort_unstable();
+        lines.dedup();
+        let relative = file
+            .strip_prefix(&m.root)
+            .or_else(|_| file.strip_prefix(&real_root))
+            .unwrap_or(file);
+        let key = digest_key(relative);
+        reads.extend(lines.iter().map(|line| format!("{key}:{line}")));
+    }
+    reads
+}
+
+/// The note `gate` adds for a unit that reads local time: every recorded case ran in the one
+/// zone `record` saved, so a port that ignores the zone matches them all (docs/pitfalls.md, "A
+/// recording made in UTC could not see the time zone").
+pub fn one_zone_note(crate_dir: &Path, m: &Manifest) -> Option<String> {
+    let reads = local_time_reads(m);
+    let first = reads.first()?;
+    let saved: Option<Value> = std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let zone = match saved.as_ref().and_then(|s| s.get("time_zone")) {
+        Some(zone) if !zone.is_null() => describe_zone(zone),
+        _ => "a zone the recording does not name".into(),
+    };
+    let more = match reads.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    Some(format!(
+        "the unit reads local time ({first}{more}) and every recorded case ran in one time zone \
+         ({zone}), so a port that ignores the zone matches them all. Record and diff it with \
+         `TZ` set to other zones too: one with summer time and an offset that is not whole hours \
+         (`America/St_Johns`) and one where midnight falls in a gap (`America/Santiago`), with \
+         inputs at their changes of offset"
+    ))
+}
+
 /// Saves the fingerprint of the original next to `cases.jsonl`, with how much of it the recorded
 /// cases ran when that was measured, and the recorded cases' own hash.
 pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>) -> Result<()> {
@@ -492,9 +712,10 @@ pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>
 }
 
 /// Writes `recorded-from.json` in one step: the `snapshot` of the unit (taken before the
-/// recording ran: its fingerprint and each file's digest), the comparison settings, the hash of
-/// `cases.jsonl` as it is now, the coverage, and the fields of `counts` (`generated`, `dropped`).
-/// A reader sees the old file or the whole new one.
+/// recording ran: its fingerprint and each file's digest), the comparison settings, the time zone
+/// the original ran in, the hash of `cases.jsonl` as it is now, the coverage, and the fields of
+/// `counts` (`generated`, `dropped`; `"time_zone": null` where the original ran on another
+/// machine). A reader sees the old file or the whole new one.
 pub(crate) fn save_recorded_from(
     crate_dir: &Path,
     m: &Manifest,
@@ -517,6 +738,7 @@ pub(crate) fn save_recorded_from(
         "ignore_key_order": m.ignore_key_order,
         "messages": m.messages,
     });
+    saved["time_zone"] = time_zone(crate_dir);
     if let Ok(text) = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)) {
         let n = text.lines().count();
         saved["cases"] = json!(n);
@@ -956,6 +1178,11 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                 if let Some(note) = runtime_note(saved, now.as_ref(), crate_dir) {
                     v.notes.push(note);
                 }
+            }
+            // No program starts for this one, so every caller gets it: `report` and `enable`
+            // replay the recording too.
+            if let Some(note) = zone_note(saved, &time_zone(crate_dir), crate_dir) {
+                v.notes.push(note);
             }
             let has_hash = saved["fingerprint"].is_string()
                 && saved["cases"].is_u64()
@@ -2221,6 +2448,188 @@ mod verify_tests {
             !same.notes.iter().any(|n| n.contains("made under")),
             "{:?}",
             same.notes
+        );
+    }
+
+    #[test]
+    fn the_zone_is_what_tz_says_or_else_what_the_machine_is_set_to() {
+        let dir = crate::app::temp_dir("zone-of").unwrap();
+        let none = dir.join("none");
+        let kolkata = || Some("Asia/Kolkata".to_string());
+        // `TZ` names the zone, and the machine's file is not read.
+        assert_eq!(
+            zone_of(false, kolkata(), &none),
+            json!({ "TZ": "Asia/Kolkata" })
+        );
+        // A pinned crate runs in UTC, whatever the shell says.
+        assert_eq!(
+            zone_of(true, kolkata(), &none),
+            json!({ "TZ": "UTC", "pinned": true })
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/usr/share/zoneinfo/Europe/Berlin", dir.join("link"))
+                .unwrap();
+            assert_eq!(
+                zone_of(false, None, &dir.join("link")),
+                json!({ "TZ": null, "localtime": "Europe/Berlin" })
+            );
+            // An empty `TZ` reads no machine zone, in the C library or in ICU.
+            assert_eq!(
+                zone_of(false, Some(String::new()), &dir.join("link")),
+                json!({ "TZ": "" })
+            );
+            std::fs::write(dir.join("copy"), b"TZif2 copied").unwrap();
+            assert_eq!(
+                zone_of(false, None, &dir.join("copy"))["localtime"],
+                json!(format!("sha256:{}", sha256_hex(b"TZif2 copied")))
+            );
+            assert_eq!(
+                zone_of(false, None, &none),
+                json!({ "TZ": null, "localtime": null })
+            );
+        }
+        #[cfg(not(unix))]
+        assert_eq!(zone_of(false, None, &none), json!({ "TZ": null }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_made_in_another_time_zone_is_noted_not_failed() {
+        let dir = Path::new("/repo/rust/a-rs");
+        let utc = json!({ "time_zone": { "TZ": "UTC" } });
+        assert_eq!(zone_note(&utc, &json!({ "TZ": "UTC" }), dir), None);
+        let pinned = json!({ "time_zone": { "TZ": "UTC", "pinned": true } });
+        assert_eq!(zone_note(&pinned, &json!({ "TZ": "UTC" }), dir), None);
+        let note = zone_note(&utc, &json!({ "TZ": "Asia/Kolkata" }), dir).unwrap();
+        assert!(
+            note.contains("made in `TZ=UTC` and this run is in `TZ=Asia/Kolkata`")
+                && note.contains("run with `TZ` set to `UTC`")
+                && note.contains("`rust-anything record /repo/rust/a-rs`"),
+            "{note}"
+        );
+        // With `TZ` unset on both sides, the machine's zone decides.
+        let berlin = json!({ "time_zone": { "TZ": null, "localtime": "Europe/Berlin" } });
+        let machine = |zone: &str| json!({ "TZ": null, "localtime": zone });
+        assert_eq!(zone_note(&berlin, &machine("Europe/Berlin"), dir), None);
+        let note = zone_note(&berlin, &machine("Etc/UTC"), dir).unwrap();
+        assert!(
+            note.contains(
+                "made in `Europe/Berlin` (/etc/localtime), `TZ` unset and this run is in \
+                 `Etc/UTC` (/etc/localtime), `TZ` unset"
+            ) && note.contains("`TZ` set to `Europe/Berlin`"),
+            "{note}"
+        );
+        // UTC by the names every runtime reads alike is one zone, set by `TZ` or by the machine.
+        assert_eq!(zone_note(&utc, &machine("Etc/UTC"), dir), None);
+        let colon = json!({ "time_zone": { "TZ": ":Etc/UTC" } });
+        assert_eq!(zone_note(&colon, &machine("UTC"), dir), None);
+        // Not by other names: Node prints `GMT` as Greenwich Mean Time, and the C library prints
+        // `Zulu` as `Zulu` where its zone file is not installed.
+        for other in ["GMT", "Zulu"] {
+            assert!(
+                zone_note(&utc, &json!({ "TZ": other }), dir).is_some(),
+                "{other}"
+            );
+        }
+        // A machine with no zone file runs in UTC, in the C library and in ICU.
+        let no_file = json!({ "TZ": null, "localtime": null });
+        assert_eq!(zone_note(&utc, &no_file, dir), None);
+        // Unset and empty are two settings: Node prints an empty `TZ` as `GMT+00:00`, in a zone it
+        // does not know, whatever the machine is set to.
+        let empty = json!({ "time_zone": { "TZ": "" } });
+        let note = zone_note(&empty, &machine("Etc/UTC"), dir).unwrap();
+        assert!(
+            note.contains("made in `TZ` set but empty and this run is in `Etc/UTC`")
+                && note.contains("run with `TZ` set but empty to compare like with like"),
+            "{note}"
+        );
+        // A copied zone file has no name to suggest.
+        let copied = json!({ "time_zone": { "TZ": null, "localtime": "sha256:0123456789abcdef" } });
+        let note = zone_note(&copied, &json!({ "TZ": "UTC" }), dir).unwrap();
+        assert!(
+            note.contains("a copied zone file (sha256 0123456789ab...)")
+                && !note.contains("`TZ` set to"),
+            "{note}"
+        );
+        // A recording from before, and one whose original ran on a device.
+        let note = zone_note(&json!({}), &json!({ "TZ": "UTC" }), dir).unwrap();
+        assert!(
+            note.contains("does not say which time zone it was made in")
+                && note.contains("this run is in `TZ=UTC`"),
+            "{note}"
+        );
+        let device = json!({ "time_zone": null });
+        assert!(
+            zone_note(&device, &json!({ "TZ": "UTC" }), dir)
+                .is_some_and(|n| n.contains("does not say which time zone the original ran in"))
+        );
+    }
+
+    #[test]
+    fn verify_notes_the_time_zone_without_failing_the_recording() {
+        let (dir, m) = recorded("zone-note");
+        let here = verify(&dir, &m, VerifyOptions::default());
+        let mut recorded = saved(&dir);
+        let zone = recorded["time_zone"].clone();
+        recorded["time_zone"] = json!({ "TZ": "Not/A_Zone" });
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let elsewhere = verify(&dir, &m, VerifyOptions::default());
+        recorded.as_object_mut().unwrap().remove("time_zone");
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let older = verify(&dir, &m, VerifyOptions::default());
+        let now = time_zone(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(zone, now, "record saves the zone it ran in");
+        assert!(here.ok() && here.notes.is_empty(), "{here:?}");
+        assert!(
+            elsewhere.ok(),
+            "a zone note is not a problem: {elsewhere:?}"
+        );
+        assert!(
+            elsewhere
+                .notes
+                .iter()
+                .any(|n| n.contains("made in `TZ=Not/A_Zone` and this run is in")),
+            "{:?}",
+            elsewhere.notes
+        );
+        assert!(
+            older.ok(),
+            "a recording from before is neither stale nor changed: {older:?}"
+        );
+        assert!(
+            older
+                .notes
+                .iter()
+                .any(|n| n.contains("does not say which time zone it was made in")),
+            "{:?}",
+            older.notes
+        );
+    }
+
+    #[test]
+    fn a_unit_that_reads_local_time_is_said_to_be_recorded_in_one_zone() {
+        let (dir, m) = recorded("one-zone");
+        let quiet = one_zone_note(&dir, &m);
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export function f(x: number) {\n  return new Date(x).getHours()\n}\n",
+        )
+        .unwrap();
+        save_fingerprint(&dir, &m, None).unwrap();
+        let reads = local_time_reads(&m);
+        let note = one_zone_note(&dir, &m);
+        let zone = describe_zone(&time_zone(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(quiet, None, "the unit read no date");
+        assert_eq!(reads, ["lib.ts:2"]);
+        let note = note.unwrap();
+        assert!(
+            note.contains(&format!(
+                "reads local time (lib.ts:2) and every recorded case ran in one time zone ({zone})"
+            )) && note.contains("`America/St_Johns`"),
+            "{note}"
         );
     }
 

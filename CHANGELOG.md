@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `record` saves the time zone the original ran in (`time_zone` in `recorded-from.json`): `TZ` as
+  the environment held it (unset, empty or a value), `UTC` for a crate whose clock is pinned, and,
+  where `TZ` is unset, the zone `/etc/localtime` sets. `diff`, `gate`, `enable` and `report` say,
+  without failing, when they replay a recording in another zone, naming both and the `TZ` to
+  compare like with like (`TZ=UTC` and a machine set to `Etc/UTC` are one zone), and when a
+  recording does not say (one made before this, or on an Android device). `gate` also says when a
+  TS/JS unit reads local time, since every recorded case then ran in one zone and a port that
+  ignores the zone matches them all.
 - The binary wire of JS crates carries a `Date` as its time value, both ways, and the port sees the
   marker the JSON path gives it (`{"$date": "2024-01-01T00:00:00.000Z"}`, or `"Invalid"`); a `Date`
   whose `getTime` or `toISOString` was replaced still goes as JSON text. Before, every `Date` went as
