@@ -177,7 +177,10 @@ the coverage report, not into the walk that `size` and the fingerprint share. Th
 followed only relative imports, so maskito's adapter, which reaches its library through tsconfig
 `paths`, counted 462 lines against a 9,829-line port, and its recording's fingerprint did not cover
 the library at all. Fix a path bug where the paths are made, not in one reader of them; a walk
-lists real paths (`canonical`) and resolves specifiers as `record`'s resolve hook does. Changing
+lists real paths (`canonical`) and resolves specifiers as `record`'s resolve hook does. The first
+version of that walk copied the hook's rules by hand and a review found what it missed (`./x.js` for
+`x.mts`, `/index.mts`, the one set of `paths` the hook applies to every file): the walk's candidate
+lists are constants that a test finds in the hook's own text (`the_walk_candidates_are_the_resolve_hooks`). Changing
 what a fingerprint covers must not call an unchanged original "changed": a recording without
 `closure` in `recorded-from.json` is checked with the walk that made it, and only the files that
 walk never covered send it back to `record`.

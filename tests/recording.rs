@@ -1397,6 +1397,74 @@ fn a_changed_helper_makes_the_recording_stale() {
     }
 }
 
+/// Review of the Maskito port: the fingerprint's import walk tried other files than `record`'s
+/// resolve hook, so a `.mts` file the recording loaded through `./double.js` or `./inc.mjs` was
+/// not covered, and editing it left the recording fresh.
+#[test]
+fn a_changed_file_that_record_resolved_by_its_js_name_makes_the_recording_stale() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "helper-mts",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"calc\", \"version\": \"0.1.0\", \"type\": \"module\"}\n",
+            ),
+            (
+                "calc.ts",
+                "import { double } from './double.js'\nimport { inc } from './inc.mjs'\n\n\
+                 export function calc(n: number): number {\n  return inc(double(n))\n}\n",
+            ),
+            (
+                "double.mts",
+                "export function double(n: number): number {\n  return n * 2\n}\n",
+            ),
+            (
+                "inc.mts",
+                "export function inc(n: number): number {\n  return n + 1\n}\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = common::cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "calc.ts".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    run(&["record".as_ref(), crate_dir.as_os_str()]);
+    let manifest = Manifest::load(&crate_dir).unwrap();
+    let fresh = recording::stale(&crate_dir, &manifest);
+    let mut changed = Vec::new();
+    for (file, edited) in [
+        (
+            "double.mts",
+            "export function double(n: number): number {\n  return n * 3\n}\n",
+        ),
+        (
+            "inc.mts",
+            "export function inc(n: number): number {\n  return n + 2\n}\n",
+        ),
+    ] {
+        let before = std::fs::read_to_string(root.join(file)).unwrap();
+        std::fs::write(root.join(file), edited).unwrap();
+        changed.push((file, recording::stale(&crate_dir, &manifest)));
+        std::fs::write(root.join(file), before).unwrap();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(fresh, None);
+    for (file, stale) in changed {
+        assert!(stale.is_some(), "a changed {file} left the recording fresh");
+    }
+}
+
 /// A bridged and recorded Python unit, for the checks `gate` makes on the recording itself.
 fn recorded_twice(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let root = project(
