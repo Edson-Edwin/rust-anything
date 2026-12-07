@@ -163,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | اللغة | الحالة | فُحص على |
 | --- | --- | --- |
-| TypeScript/JavaScript | متحقَّق منه | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | متحقَّق منه | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | متحقَّق منه | `colorsys` من CPython (2,400/2,400 حالة) |
 | Go | متحقَّق منه | `path` من Go (2,642/2,642) |
 | Ruby | متحقَّق منه | `shellwords` من Ruby 3.3 (1,617/1,617) |

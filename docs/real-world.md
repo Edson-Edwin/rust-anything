@@ -718,6 +718,79 @@ What it does not cover: config files, plugins and custom parsers (TypeScript, Ba
 line (ignore files, caching, suppressions, `--fix` writing files), and parse error messages. The
 front door is not lifted: ESLint stays installed and answers those runs.
 
+## Maskito
+
+[Maskito](https://github.com/taiga-family/maskito) (Apache-2.0, `@maskito/core` and `@maskito/kit`
+at commit `5bb93e4`) formats what people type into text fields: numbers with separators, dates,
+times, date ranges, date-times and fixed patterns such as phone numbers. Ported on 2026-12-07 with
+the unreleased rust-anything after 5.2.0; the crate is in
+[`demo/real-world/maskito-rs`](../demo/real-world/maskito-rs). An observer session read the
+porting session's transcript as it went and wrote down what got in the way:
+[`docs/research/maskito-port-observer.md`](research/maskito-port-observer.md).
+
+Maskito's options are objects full of closures and `RegExp`s, which no bridge carries. A 589-line
+adapter (`adapter/maskito.ts`) describes a mask as data (`{kind: 'number', params}`, or a pattern of
+fixed characters and regex sources), builds the options with Maskito's own generators and calls
+Maskito's own `maskitoTransform` and the kit's parse and stringify helpers. Its checks write the
+domain down, so the port refuses exactly what the adapter refuses: a selection inside the value,
+regex flags from `gimsy`, no `locale`.
+
+| Step | Result |
+| --- | --- |
+| `bridge --batch transform:value` | 12 functions, none kept in TS, and a `TransformBatch` class |
+| `record --inputs --messages` | 16,256 cases in about 5 seconds: the masks of Maskito's documentation with what people type into them and every caret and selection (13,626 inputs), and generated params, invalid ones included (1,268 cases throw; messages compared) |
+| port | 4,718 lines of Rust for the 5,857 lines of TypeScript the adapter reaches, plus a 5,111-line JS regular expression engine (below; 1,490 of its lines are Unicode tables) |
+| `diff` | 16,256/16,256 |
+| `gate` | passes: behavior 16,256/16,256, batch 80/80, held-out 526 fresh and 450 perturbed inputs |
+
+⟨TIMES⟩
+
+What the port had to get right:
+
+- Maskito builds regular expressions from user params
+  (``new RegExp(`[${pseudoSeparators.join('')}]`, 'gi')``), so the port needs V8's regex semantics,
+  not Rust's: backtracking, Annex B syntax (`\b` in a class is a backspace, `{0,0.5}` is literal
+  text), JS's `\s`, `\w` and case folding, the `lastIndex` of `g` and `y` regexes kept between
+  calls, and V8's message for a pattern a separator makes invalid. The `regress` crate (0.12)
+  disagreed with V8 on 4 of 86 probes (V8 reads `/\u{2}/` as two `u`s and regress matches no `uu`;
+  `/ſ/i` on `s`, `/\w/i` on `ſ` and `/ı/i` on `I` match in regress and not in V8) and gives no V8
+  messages, so
+  a second agent wrote an engine for this port, checked against Node 24 with V8 as the oracle
+  ⟨ORACLE⟩.
+- Strings are UTF-16 code units: a mask can cut an emoji in half, and the half it leaves is part of
+  the value Maskito returns. Results cross as code units (`Vec<u16>`), the batch's too.
+- `Date` arithmetic is V8's (`new Date(y, m, d)` reads years 0 to 99 as 1900 to 1999, `toISOString`
+  writes six-digit years past 9999), numbers print as `String(n)` does, and `toLocaleString` gives
+  what Node's ICU gives for the numbers Maskito sends there.
+- The number mask's `createInitializationOnlyPreprocessor` runs on the first call of its options
+  only, so the port builds fresh options for every call, as the adapter does.
+- Maskito reads dates in local time. The port reads them as UTC: the cases were recorded, and the
+  port matches them, with `TZ=UTC`. In another time zone `parseDate`, `parseDateTime` and the two
+  date stringifiers give other results than Maskito, and nothing refuses the call.
+
+Found in the tool, and fixed (each with a test that fails without the fix):
+
+- `record` stopped with "unexpected end of hex escape" and no file or case: V8 quoted a pattern cut
+  inside an emoji in its error message, and the recording held a lone surrogate no reader accepts.
+  The recorder and `shadow` now keep such a message with U+FFFD in its place.
+- The binary wire had no tag for BigInt, `Date`, `Map`, `Set` or bytes: a port's `0n` reached JS as
+  `{"$bigint":"0"}`. They now cross as JSON text with their markers, both ways, and a plain object
+  shaped like a marker stays a plain object.
+- A batch could not return code units, its structured parameter went through napi's own
+  conversion (a `Date` became `{}`, a BigInt threw), and its string items and results turned lone
+  surrogates into U+FFFD without a word.
+- `diff` waited for ever on a port that looped on one case of 16,256; it now stops the case after
+  `RUST_ANYTHING_CASE_TIMEOUT` and names it.
+- `gate`'s `size` counted the adapter alone (462 lines against 9,829 of Rust: 21.3x), because its
+  import walk did not follow tsconfig `paths`, and the recording's fingerprint did not cover the 175
+  files of Maskito the adapter imports. The same walk listed a file once per path that reached it, so
+  two folders importing each other gave 809 entries for three files. Both are fixed, and recordings
+  made before are checked with the walk that made them.
+
+What it does not cover: `@maskito/phone` (libphonenumber-js), the DOM side (`Maskito` on an element,
+the plugins, the Angular, React and Vue bindings), and `locale` params, which come from V8's ICU
+data and which the adapter refuses.
+
 ## Fixtures written to stress the tool
 
 | Fixture | Exercises | Result |

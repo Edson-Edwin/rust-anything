@@ -163,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | تىل | ھالىتى | نېمىدە تەكشۈرۈلگەن |
 | --- | --- | --- |
-| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | دەلىللەنگەن | CPython نىڭ `colorsys` مودۇلى (2,400/2,400 ئەھۋال) |
 | Go | دەلىللەنگەن | Go نىڭ `path` بوغچىسى (2,642/2,642) |
 | Ruby | دەلىللەنگەن | Ruby 3.3 دىكى `shellwords` (1,617/1,617) |

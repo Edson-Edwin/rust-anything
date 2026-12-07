@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 언어 | 상태 | 확인 대상 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 검증됨 | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 검증됨 | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 검증됨 | CPython의 `colorsys` (2,400/2,400 케이스) |
 | Go | 검증됨 | Go의 `path` (2,642/2,642) |
 | Ruby | 검증됨 | Ruby 3.3의 `shellwords` (1,617/1,617) |

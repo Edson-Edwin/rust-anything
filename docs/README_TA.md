@@ -166,7 +166,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | மொழி | Status | எதுல check பண்ணோம் |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython-ஓட `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go-ஓட `path` (2,642/2,642) |
 | Ruby | Verified | Ruby 3.3-ல இருந்து `shellwords` (1,617/1,617) |

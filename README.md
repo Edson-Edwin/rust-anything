@@ -136,7 +136,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 
 | Language | Status | Checked on |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython's `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go's `path` (2,642/2,642) |
 | Ruby | Verified | `shellwords` from Ruby 3.3 (1,617/1,617) |

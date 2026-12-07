@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Тіл | Мәртебе | Немен тексерілді |
 | --- | --- | --- |
-| TypeScript/JavaScript | Расталған | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Расталған | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Расталған | CPython-ның `colorsys` модулі (2,400/2,400 жағдай) |
 | Go | Расталған | Go-ның `path` пакеті (2,642/2,642) |
 | Ruby | Расталған | Ruby 3.3-тің `shellwords` (1,617/1,617) |
