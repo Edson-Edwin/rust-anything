@@ -186,6 +186,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | ما الأكثر استهلاكًا للوقت تحت حمل عمل حقيقي، وما الذي يجب نقله أو تجميعه |
 | `rust-anything bridge <repo> <unit>` | حزمة crate بلغة Rust مع روابط (bindings) لوحدة واحدة، والبدائل الفارغة في `src/port.rs` |
 | `rust-anything record <crate>` | يسجّل ما يعيده الأصل وما يرميه وما يطبعه (`--inputs`، `--from-tests`، `--pin-clock`) |
+| `rust-anything explore <crate>` | كل حالة تصل إليها الفئة، كلٌّ بأقصر سلسلة استدعاءات (`--dot` يرسم المخطط) |
 | `rust-anything diff <crate>` | يعيد تشغيل كل حالة مسجّلة مقابل وحدة Rust (module) |
 | `rust-anything bench <crate>` | يقيس زمن الأصل وRust على الحالات المسجّلة، بما في ذلك الجسر |
 | `rust-anything fuzz <crate>` | مدخلات جديدة عبر الجانبين: ما لم يغطّه التسجيل |
@@ -195,6 +196,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` وبطاقة لطلب سحب (pull request) |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | ينقل أداة CLI أو خادمًا بالكامل |
 | `rust-anything obligations <repo>` | يسرد ما يقدّمه الأصل، ومع `--check` ما الذي لا يزال يمنع `app lift` |
+| `rust-anything result <id>` | يقرأ جزءًا من نتيجة أكبر من أن تُعطى كاملة (يحفظها `--detail summary` أو `auto`)، بمؤشر JSON و`--match` وبالصفحات |
 | `rust-anything rules <repo> --add "<rule>"` | سلوك صحّحته، تحتفظ به كل عملية نقل لاحقة |
 | `rust-anything map <repo>` | كل وحدة، وحزمتها crate، وحالاتها، وآخر diff |
 | `rust-anything log <repo>` | كل تفعيل أو إيقاف، وكل نتيجة لـ wire وlift وgate، من `rust/audit.jsonl` |

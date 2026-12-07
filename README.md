@@ -160,6 +160,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything profile <repo> -- <workload>` | What is hot under a real workload, and what to port or batch |
 | `rust-anything bridge <repo> <unit>` | Rust crate with bindings for one unit, stubs in `src/port.rs` |
 | `rust-anything record <crate>` | Record what the original returns, throws and prints (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Every state a class reaches, each by its shortest call sequence (`--dot` draws the graph) |
 | `rust-anything diff <crate>` | Replay every recorded case against the Rust module |
 | `rust-anything bench <crate>` | Time the original and Rust on the recorded cases, bridge included |
 | `rust-anything fuzz <crate>` | Fresh inputs through both sides: what the recording did not cover |

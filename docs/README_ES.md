@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Qué está caliente bajo una carga real, y qué portar o agrupar |
 | `rust-anything bridge <repo> <unit>` | Crate de Rust con bindings para una unidad, stubs en `src/port.rs` |
 | `rust-anything record <crate>` | Graba lo que el original devuelve, lanza e imprime (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Cada estado al que llega una clase, cada uno por su secuencia de llamadas más corta (`--dot` dibuja el grafo) |
 | `rust-anything diff <crate>` | Reproduce cada caso grabado contra el módulo de Rust |
 | `rust-anything bench <crate>` | Mide el original y Rust en los casos grabados, puente incluido |
 | `rust-anything fuzz <crate>` | Entradas nuevas por ambos lados: lo que la grabación no cubrió |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` y una tarjeta para un pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Porta una CLI o un servidor entero |
 | `rust-anything obligations <repo>` | Lo que ofrece el original y, con `--check`, qué bloquea todavía `app lift` |
+| `rust-anything result <id>` | Lee parte de un resultado demasiado grande para darlo entero (`--detail summary` o `auto` lo guarda), por JSON pointer, `--match` y páginas |
 | `rust-anything rules <repo> --add "<rule>"` | Comportamiento que corregiste, conservado en cada porte posterior |
 | `rust-anything map <repo>` | Cada unidad, su crate, sus casos y su último diff |
 | `rust-anything log <repo>` | Cada activación o desactivación y cada resultado de wire, lift y gate, desde `rust/audit.jsonl` |
