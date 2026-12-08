@@ -1453,6 +1453,37 @@ fn stdout_printers(lang: Lang) -> &'static [&'static str] {
     }
 }
 
+/// JVM method references can print when passed to a callback such as `forEach`.
+/// Inspect the blanked code so comments and spacing around `::` do not affect the result.
+fn jvm_print_references(lang: Lang, code: &str) -> impl Iterator<Item = &'static str> {
+    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:java\s*\.\s*lang\s*\.\s*)?",
+            r"(?:Throwable\s*::\s*(printStackTrace)|",
+            r"System\s*\.\s*(out|err)\s*::\s*(?:println|printf|print|format|append|writeBytes|write))",
+        )).unwrap()
+    });
+    let jvm = matches!(lang, Lang::Java | Lang::Kotlin) && code.contains("::");
+    jvm.then(|| REFERENCE.captures_iter(code))
+        .into_iter()
+        .flatten()
+        .filter_map(move |hit| {
+            let matched = hit.get(0)?;
+            let before = &code[..matched.start()];
+            if before.ends_with(is_ident)
+                || before.trim_end().ends_with('.')
+                || code[matched.end()..].starts_with(is_ident)
+            {
+                return None;
+            }
+            match hit.get(2).map(|stream| stream.as_str()) {
+                Some("out") => Some("System.out"),
+                Some("err") => Some("System.err"),
+                _ => Some("printStackTrace"),
+            }
+        })
+}
+
 /// The text of the call whose name starts at `at`, up to its closing parenthesis.
 fn call_text(code: &str, at: usize) -> &str {
     let rest = &code[at..];
@@ -1488,7 +1519,8 @@ pub fn observed(lang: Lang, params: &[&str], code: &str) -> Observed {
         .collect();
     let prints = stdout_printers(lang)
         .iter()
-        .any(|p| find_all(lang, &code, p).any(|at| !writes_elsewhere(lang, call_text(&code, at))));
+        .any(|p| find_all(lang, &code, p).any(|at| !writes_elsewhere(lang, call_text(&code, at))))
+        || jvm_print_references(lang, &code).any(|p| p == "System.out");
     Observed { mutates, prints }
 }
 
@@ -1815,6 +1847,7 @@ fn unobserved_print(lang: Lang, hay: &str, observed: bool) -> Option<&'static st
             }
         })
         .map(|p| p.trim_end_matches(['(', ' ', '.']))
+        .or_else(|| jvm_print_references(lang, hay).find(|p| !observed || *p != "System.out"))
         .or_else(|| php_stream_write(lang, hay))
         .or_else(|| {
             // POSIX `write` may write to a file, so check the descriptor.
@@ -2333,6 +2366,39 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn jvm_print_method_references_distinguish_stdout_from_stderr() {
+        for lang in [Lang::Java, Lang::Kotlin] {
+            for (body, stdout, stderr) in [
+                ("xs.forEach(System.err::println)", false, true),
+                ("es.forEach(Throwable::printStackTrace)", false, true),
+                ("xs.forEach(System.out::println)", true, false),
+                ("xs.forEach(System.out /* stream */ :: print)", true, false),
+                ("xs.forEach(System.err::checkError)", false, false),
+                ("xs.forEach(MySystem.out::println)", false, false),
+                ("xs.forEach(com.acme.System.out::println)", false, false),
+                ("xs.forEach(java.lang.System.err::println)", false, true),
+                (
+                    "Consumer<PrintWriter> render = e::printStackTrace;",
+                    false,
+                    false,
+                ),
+                ("xs.map(::printStackTrace)", false, false),
+                ("register(sink::write)", false, false),
+                ("xs.forEach(Throwable::printStackTraceLater)", false, false),
+                (r#"return "System.err::println""#, false, false),
+            ] {
+                assert_eq!(
+                    reason(lang, &[], body).is_some(),
+                    stdout || stderr,
+                    "{body}"
+                );
+                assert_eq!(function_reason(lang, &[], body).is_some(), stderr, "{body}");
+                assert_eq!(observed(lang, &[], body).prints, stdout, "{body}");
+            }
+        }
     }
 
     #[test]

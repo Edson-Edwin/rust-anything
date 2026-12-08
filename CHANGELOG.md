@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Java and Kotlin printing through method references such as `System.err::println` and
+  `Throwable::printStackTrace` keeps the function in its source language. `System.out::println`
+  is recognized as captured standard output (#1998).
+
 - `map` shows the last gate outcome for every port in its Markdown report and marks
   results from an earlier port version (#1893 by @jakezwang).
 - `spec check` and the MCP `spec_check` tool report the path when `spec/SPEC.md`
