@@ -33,7 +33,7 @@ export default function Pro() {
           </div>
 
           <div className="mt-10 grid gap-6 md:grid-cols-2">
-            <section id="pro" aria-labelledby="pro-title" className="rounded-xl border border-line bg-card p-6">
+            <section id="pro" aria-labelledby="pro-title" className="flex flex-col rounded-xl border border-line bg-card p-6">
               <h2 id="pro-title" className="text-xl font-semibold">
                 Join the Pro waitlist
               </h2>
@@ -42,16 +42,18 @@ export default function Pro() {
                 <li>Crate lookup for npm and PyPI packages, and fixes for common Rust output mismatches</li>
                 <li>One subscription for every private skill on the site</li>
               </ul>
-              <WaitlistForm
-                list="pro"
-                noteLabel="What are you porting?"
-                notePlaceholder="A Node CLI, a Python service…"
-                button="Join the Pro waitlist"
-                done="You're on the Pro waitlist. I'll email you once when it opens."
-              />
+              <div className="mt-auto">
+                <WaitlistForm
+                  list="pro"
+                  noteLabel="What are you porting?"
+                  notePlaceholder="A Node CLI, a Python service…"
+                  button="Join the Pro waitlist"
+                  done="You're on the Pro waitlist. I'll email you once when it opens."
+                />
+              </div>
             </section>
 
-            <section id="sell" aria-labelledby="sell-title" className="rounded-xl border border-line bg-card p-6">
+            <section id="sell" aria-labelledby="sell-title" className="flex flex-col rounded-xl border border-line bg-card p-6">
               <h2 id="sell-title" className="text-xl font-semibold">
                 Sell your skills here
               </h2>
@@ -60,13 +62,15 @@ export default function Pro() {
                 <li>Subscribers get them through one MCP server, no files to send</li>
                 <li>You're paid a share of each subscription based on how much your skills are used</li>
               </ul>
-              <WaitlistForm
-                list="seller"
-                noteLabel="What do your skills do?"
-                notePlaceholder="Code review for Go, Terraform audits…"
-                button="Join the seller waitlist"
-                done="You're on the seller waitlist. I'll email you once when it opens."
-              />
+              <div className="mt-auto">
+                <WaitlistForm
+                  list="seller"
+                  noteLabel="What do your skills do?"
+                  notePlaceholder="Code review for Go, Terraform audits…"
+                  button="Join the seller waitlist"
+                  done="You're on the seller waitlist. I'll email you once when it opens."
+                />
+              </div>
             </section>
           </div>
 
