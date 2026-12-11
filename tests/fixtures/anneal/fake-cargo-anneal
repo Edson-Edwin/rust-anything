@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
 [ "$1" = anneal ] && [ "$2" = verify ] || exit 9
-[ "$3" = --request ] && [ "$5" = --receipt-out ] || exit 9
 if [ -s fake-receipt ]; then
-    cp fake-receipt "$6"
+    while [ "$#" -gt 1 ] && [ "$1" != --receipt-out ]; do shift; done
+    [ "$1" = --receipt-out ] || exit 9
+    cp fake-receipt "$2"
 fi
 echo 'from anneal' >&2
 exit "$(cat fake-exit)"

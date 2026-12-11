@@ -326,7 +326,8 @@ mod tests {
         // Only the data is written at test time. Executing a freshly written script can
         // fail with ETXTBSY while another test is spawning a child process on Linux.
         std::fs::write(dir.join("fake-exit"), exit.to_string()).unwrap();
-        std::fs::write(dir.join("fake-receipt"), receipt.unwrap_or_default()).unwrap();
+        let contents = receipt.map(|r| format!("{r}\n")).unwrap_or_default();
+        std::fs::write(dir.join("fake-receipt"), contents).unwrap();
         Program {
             path: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/anneal/fake-cargo-anneal")
