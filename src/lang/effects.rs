@@ -277,6 +277,7 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "os.TempDir(",
             "os.UserConfigDir(",
             "os.UserCacheDir(",
+            "os.Args",
             "os.Executable(",
             // The seven identity calls of `os`, the whole set `go doc os` lists: `Getpid`,
             // `Getppid`, `Getuid`, `Geteuid`, `Getgid`, `Getegid` and `Getgroups`. Each reads
@@ -1066,6 +1067,7 @@ const NOW_WITHOUT_ARGUMENTS: &[&str] = &[
 
 /// Members whose name is exactly this much: a longer identifier names another property.
 const WHOLE_MEMBERS: &[&str] = &[
+    "os.Args",
     "FileHandle.standardOutput",
     "FileHandle.standardError",
     // Ruby standard streams and RNG module: `STDOUT_PATH` or `SecureRandomHelper` is another name.
@@ -3062,6 +3064,15 @@ mod tests {
             ),
             (
                 Lang::Go,
+                "func F(x string) string { return os.Args[0] + x }",
+            ),
+            (Lang::Go, "func F(x int) int { return len(os.Args) + x }"),
+            (
+                Lang::Go,
+                "func F(sep string) string { return strings.Join(os.Args[1:], sep) }",
+            ),
+            (
+                Lang::Go,
                 "func F(x string) string { u, _ := user.Current(); return u.Username + x }",
             ),
             (
@@ -4936,6 +4947,11 @@ end
     #[test]
     fn whole_member_names_do_not_match_longer_identifiers() {
         for (lang, name, code) in [
+            (
+                Lang::Go,
+                "os.Args",
+                "func F() int { return len(os.ArgsCopy) }",
+            ),
             (Lang::Ruby, "STDOUT", "def self.label\n  STDOUT_PATH\nend"),
             (Lang::Ruby, "STDERR", "def self.label\n  STDERR_LOG\nend"),
             (Lang::Ruby, "$stdout", "def self.label\n  $stdout_orig\nend"),

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Go: functions that read `os.Args` stay in Go. Previously, a recording could capture the
+  record driver's path or arguments as if they were an output of the function.
+
 - TS/JS: a whole JS number of `2^53` or more reaches an `unknown` (`serde_json::Value`) parameter
   through the native bridge's wire as the integer the JSON bridge gives, read from the digits
   `JSON.stringify` writes: an `i64` up to `2^63`, a `u64` above that, and a float past
