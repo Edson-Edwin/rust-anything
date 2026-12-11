@@ -420,6 +420,16 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "getuid(",
             "geteuid(",
             "gethostname(",
+            "Darwin.getpid(",
+            "Darwin.getppid(",
+            "Darwin.getuid(",
+            "Darwin.geteuid(",
+            "Darwin.gethostname(",
+            "Glibc.getpid(",
+            "Glibc.getppid(",
+            "Glibc.getuid(",
+            "Glibc.geteuid(",
+            "Glibc.gethostname(",
             // The machine's time zone, locale and calendar, as Java's `TimeZone.getDefault(`
             // and `Locale.getDefault(` (#1746).
             "TimeZone.current",
@@ -2996,6 +3006,28 @@ mod tests {
         let raw = "int F() { Console.OpenStandardOutput().WriteByte(65); return 2; }";
         assert!(!observed(Lang::Csharp, &[], raw).prints);
         assert!(function_reason(Lang::Csharp, &[], raw).is_some());
+    }
+
+    #[test]
+    fn swift_posix_environment_calls_can_be_module_qualified() {
+        for call in [
+            "getpid()",
+            "getppid()",
+            "getuid()",
+            "geteuid()",
+            "gethostname(&buf, 256)",
+        ] {
+            for module in ["Darwin", "Glibc"] {
+                let code = format!("{module}.{call}");
+                let why = reason(Lang::Swift, &[], &code);
+                assert!(
+                    why.is_some_and(|w| w.contains("reads the environment")),
+                    "{code}"
+                );
+            }
+            let method = format!("obj.{call}");
+            assert_eq!(reason(Lang::Swift, &[], &method), None, "{method}");
+        }
     }
 
     #[test]
