@@ -725,6 +725,28 @@ fn swift_raw_hashes(lang: Lang, rest: &[u8]) -> usize {
     }
 }
 
+/// Length of a Swift extended regex, whose closing slash repeats the opening hash count.
+fn swift_extended_regex_len(rest: &[u8]) -> Option<usize> {
+    let hashes = rest.iter().take_while(|&&b| b == b'#').count();
+    if hashes == 0 || rest.get(hashes) != Some(&b'/') {
+        return None;
+    }
+    let mut i = hashes + 1;
+    let multiline = matches!(
+        rest[i..].iter().find(|&&b| !matches!(b, b' ' | b'\t')),
+        Some(b'\n' | b'\r')
+    );
+    while let Some(&b) = rest.get(i) {
+        match b {
+            b'/' if rest[i + 1..].starts_with(&rest[..hashes]) => return Some(i + 1 + hashes),
+            b'\\' => i += 2,
+            b'\n' | b'\r' if !multiline => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// The byte after the block comment that opens at `from`, or `None` when it is never closed.
 /// With `nests`, a `/*` inside it opens another one that must close first (Kotlin and Swift:
 /// `/* a /* b */ c */`).
@@ -759,10 +781,10 @@ pub fn blank(lang: Lang, code: &str) -> String {
     let mut out = b.to_vec();
     let blank_range = |out: &mut Vec<u8>, from: usize, to: usize| {
         for byte in out.iter_mut().take(to).skip(from) {
-            if *byte != b'\n' && *byte < 0x80 {
-                *byte = b' ';
-            } else if *byte >= 0x80 {
+            if *byte >= 0x80 && lang != Lang::Swift {
                 *byte = b'?';
+            } else if *byte != b'\n' {
+                *byte = b' ';
             }
         }
     };
@@ -782,6 +804,12 @@ pub fn blank(lang: Lang, code: &str) -> String {
             let end = block_comment_end(nests, b, i).unwrap_or(b.len());
             blank_range(&mut out, i, end);
             i = end;
+        } else if lang == Lang::Swift
+            && c == b'#'
+            && let Some(len) = swift_extended_regex_len(rest)
+        {
+            blank_range(&mut out, i, i + len);
+            i += len;
         } else if lang == Lang::Ts
             && c == b'/'
             && regex_can_start(&out[..i])
@@ -3027,7 +3055,7 @@ mod tests {
     fn swift_declaration_names_are_not_environment_reads() {
         use crate::risks::Risk;
 
-        let pure = "public func /* outer /* identity */ comment */\ngetuid(_ x: Int) -> Int { x + 1 }\n\
+        let pure = "public func /* outer /* identité */ comment */\ngetuid(_ x: Int) -> Int { x + 1 }\n\
                     public func getenv(_ x: Int) -> Int { x }";
         assert_eq!(reason(Lang::Swift, &["x"], pure), None);
         let reads = [
@@ -3043,6 +3071,34 @@ mod tests {
                     .is_some_and(|why| why.contains("environment"))
             );
         }
+    }
+
+    #[test]
+    fn swift_regex_contents_do_not_hide_the_following_effects() {
+        use crate::risks::Risk;
+        for (literal, line) in [
+            ("#/[/*][/*][*/]/#", 3),
+            ("##/getuid()/#/[/*]/##", 3),
+            ("#/\n    [/*] getuid()\n    /#", 5),
+            (r"#/\/# getuid() [/*]/#", 3),
+        ] {
+            let code = format!(
+                "func f(_ x: Int) -> Int {{\n    let r = {literal}\n    return Int(getpid()) + x\n}}"
+            );
+            assert!(
+                reason(Lang::Swift, &["x"], &code).is_some_and(|why| why.contains("getpid")),
+                "{literal}"
+            );
+            let facts = crate::lang::scan(Lang::Swift, "Machine.swift", &code);
+            assert_eq!(
+                facts.risks.get(&Risk::SharedState),
+                Some(&vec![line]),
+                "{literal}"
+            );
+        }
+        // A second literal on the same line must not hide the call between them.
+        let code = "let a = #/a/#; let pid = getpid(); let b = #/b/#";
+        assert!(reason(Lang::Swift, &[], code).is_some_and(|why| why.contains("getpid")));
     }
 
     #[test]
