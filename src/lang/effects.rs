@@ -778,9 +778,7 @@ pub fn blank(lang: Lang, code: &str) -> String {
             blank_range(&mut out, i, end);
             i = end;
         } else if slash && rest.starts_with(b"/*") {
-            // Swift nests comments too, but its `#"..."#` strings are not read as strings, and a
-            // `/*` inside one would take the code after it for a comment.
-            let nests = lang == Lang::Kotlin;
+            let nests = matches!(lang, Lang::Kotlin | Lang::Swift);
             let end = block_comment_end(nests, b, i).unwrap_or(b.len());
             blank_range(&mut out, i, end);
             i = end;
@@ -1955,9 +1953,26 @@ pub fn function_reason(lang: Lang, params: &[&str], code: &str) -> Option<String
     reason_with(lang, params, code, observes(lang))
 }
 
+/// Hide Swift declaration names before scanning for effects. Keep default expressions and
+/// bodies visible, and preserve line breaks for file-level risk locations.
+fn effect_code(lang: Lang, source: &str) -> String {
+    let code = blank(lang, source);
+    if lang != Lang::Swift {
+        return code;
+    }
+    // Comments are already blanked, so whitespace can span a comment or a newline.
+    static DECLARATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\bfunc\s+)\w+").expect("valid Swift declaration pattern")
+    });
+    match DECLARATION.replace_all(&code, "${1}_") {
+        std::borrow::Cow::Borrowed(_) => code,
+        std::borrow::Cow::Owned(masked) => masked,
+    }
+}
+
 fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Option<String> {
     let raw = code;
-    let code = blank(lang, code);
+    let code = effect_code(lang, code);
     // C records its arguments back after the call (`out` and `buffer` parameters), so only
     // printing is invisible there.
     if lang != Lang::C
@@ -2097,7 +2112,7 @@ pub fn scan_risks(lang: Lang, source: &str, facts: &mut crate::ts::scan::FileFac
     if matches!(lang, Lang::Python | Lang::Ts) {
         return;
     }
-    let code = blank(lang, source);
+    let code = effect_code(lang, source);
     let code = if lang == Lang::Powershell {
         code.to_ascii_lowercase()
     } else {
@@ -3006,6 +3021,28 @@ mod tests {
         let raw = "int F() { Console.OpenStandardOutput().WriteByte(65); return 2; }";
         assert!(!observed(Lang::Csharp, &[], raw).prints);
         assert!(function_reason(Lang::Csharp, &[], raw).is_some());
+    }
+
+    #[test]
+    fn swift_declaration_names_are_not_environment_reads() {
+        use crate::risks::Risk;
+
+        let pure = "public func /* outer /* identity */ comment */\ngetuid(_ x: Int) -> Int { x + 1 }\n\
+                    public func getenv(_ x: Int) -> Int { x }";
+        assert_eq!(reason(Lang::Swift, &["x"], pure), None);
+        let reads = [
+            "func getpid(_ x: Int = Int(getpid())) -> Int { x }",
+            "func getppid(_ x: Int) -> Int { Int(getppid()) + x }",
+        ];
+        let source = format!("{pure}\n{}", reads.join("\n"));
+        let facts = crate::lang::scan(Lang::Swift, "Machine.swift", &source);
+        assert_eq!(facts.risks.get(&Risk::SharedState), Some(&vec![4, 5]));
+        for function in reads {
+            assert!(
+                reason(Lang::Swift, &["x"], function)
+                    .is_some_and(|why| why.contains("environment"))
+            );
+        }
     }
 
     #[test]
