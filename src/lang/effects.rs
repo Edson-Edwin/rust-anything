@@ -415,6 +415,11 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "NSUserName(",
             "NSFullUserName(",
             "getenv(",
+            "getpid(",
+            "getppid(",
+            "getuid(",
+            "geteuid(",
+            "gethostname(",
             // The machine's time zone, locale and calendar, as Java's `TimeZone.getDefault(`
             // and `Locale.getDefault(` (#1746).
             "TimeZone.current",
@@ -3157,6 +3162,26 @@ mod tests {
             (
                 Lang::Swift,
                 "public func f(_ x: String) -> String {\n    return NSUserName() + x\n}",
+            ),
+            (
+                Lang::Swift,
+                "public func f(_ x: Int) -> Int {\n    return Int(getpid()) + x\n}",
+            ),
+            (
+                Lang::Swift,
+                "public func f(_ x: Int) -> Int {\n    return Int(getppid()) + x\n}",
+            ),
+            (
+                Lang::Swift,
+                "public func f(_ x: Int) -> Int {\n    return Int(getuid()) + x\n}",
+            ),
+            (
+                Lang::Swift,
+                "public func f(_ x: Int) -> Int {\n    return Int(geteuid()) + x\n}",
+            ),
+            (
+                Lang::Swift,
+                "public func f(_ x: String) -> String {\n    var buf = [CChar](repeating: 0, count: 256)\n    gethostname(&buf, 256)\n    return String(cString: buf) + x\n}",
             ),
             (
                 Lang::Swift,

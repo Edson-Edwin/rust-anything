@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Swift: `bridge` keeps functions that call `getpid()`, `getppid()`, `getuid()`, `geteuid()` or
+  `gethostname()` in Swift. Their results depend on the running process, user or host (#2160).
+
 - TS/JS: a whole JS number of `2^53` or more reaches an `unknown` (`serde_json::Value`) parameter
   through the native bridge's wire as the integer the JSON bridge gives, read from the digits
   `JSON.stringify` writes: an `i64` up to `2^63`, a `u64` above that, and a float past
