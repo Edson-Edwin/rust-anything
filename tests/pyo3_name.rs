@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rust_anything::bridge::{self, Kind};
+use rust_anything::process;
 
 fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -152,13 +153,15 @@ fn front_uses_leaf_as_a_library() {
 "#,
     )
     .unwrap();
-    let workspace = Command::new("cargo")
-        .args(["test", "--workspace"])
-        .current_dir(&root)
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_PROFILE_TEST_CODEGEN_UNITS", "1")
-        .output()
-        .unwrap();
+    let workspace = process::output(
+        Command::new("cargo")
+            .args(["test", "--workspace"])
+            .current_dir(&root)
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_TEST_CODEGEN_UNITS", "1"),
+        process::TESTS,
+    )
+    .unwrap();
     assert!(
         workspace.status.success(),
         "{}{}",
@@ -167,14 +170,16 @@ fn front_uses_leaf_as_a_library() {
     );
 
     let package = rust_anything::harness::build(&front).unwrap();
-    let import = Command::new(python)
-        .args([
-            "-c",
-            "from _native import shout; assert shout('hi') == 'HI'",
-        ])
-        .current_dir(package)
-        .output()
-        .unwrap();
+    let import = process::output(
+        Command::new(python)
+            .args([
+                "-c",
+                "from _native import shout; assert shout('hi') == 'HI'",
+            ])
+            .current_dir(package),
+        process::QUICK,
+    )
+    .unwrap();
     assert!(
         import.status.success(),
         "{}",
