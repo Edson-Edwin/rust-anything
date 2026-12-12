@@ -2576,7 +2576,8 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
         }
     } else {
         pre.problems.push(format!(
-            "no {CASES}: nothing was recorded (run `rust-anything record` first)"
+            "no {CASES}: nothing was recorded (run `rust-anything record {}` first)",
+            crate::app::cli_path(crate_dir)
         ));
     }
     for check in [

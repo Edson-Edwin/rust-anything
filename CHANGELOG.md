@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `enable` on a crate that was never recorded names the crate in its hint, ``run `rust-anything
+  record rust/calc-rs` first``, as `gate`'s fix line does. `--json` still reports `not_recorded`
+  (#2234).
+- `cases --stats` says "1 case" for a function or class with one recorded case, as `cases` does,
+  not "1 cases" (#2232).
 - TS/JS: a function that reads `process.argv` or `process.execPath` stays in TS/JS, and `analyze`
   lists it as reading shared state, like Python's `sys.argv` and `sys.executable` already did.
   Before, `bridge` scaffolded it and the recording held the record driver's command line or this
@@ -26,6 +31,9 @@
   (also as `[IO.Path]::`) or `New-TemporaryFile` stays in PowerShell, like C#'s
   `Path.GetTempFileName()` already did. A longer cmdlet name such as `New-TemporaryFileName` is
   not matched (#2188).
+- Java: methods that take or return a `UnaryOperator`, `BinaryOperator`, `BiConsumer` or
+  `BiPredicate` stay in Java because they take or return a function. Callers with bridgeable
+  signatures can now be selected independently (#2243).
 - Swift: a function that calls `CACurrentMediaTime()`, `NSDate()` or `NSUUID()` stays in Swift, like
   `Date()` and `UUID()` already did (#2203).
 - `record --help`, the MCP `record` tool's `test_command` and the Ruby language page say that

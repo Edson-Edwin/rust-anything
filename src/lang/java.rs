@@ -503,7 +503,7 @@ fn java_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
         _ => (t, Vec::new()),
     };
     let qualified = head.trim();
-    let head = qualified.rsplit('.').next().unwrap_or(qualified);
+    let head = qualified.rsplit('.').next().unwrap_or(qualified).trim();
     let arg = |i: usize| -> Result<String, String> {
         args.get(i).map_or_else(
             || Err(format!("raw `{head}`")),
@@ -546,9 +546,18 @@ fn java_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
         "Set" | "HashSet" if jdk_set(qualified) => {
             return Err(format!("uses `{head}`, an unordered collection"));
         }
+        "UnaryOperator" | "BinaryOperator" | "BiConsumer" | "BiPredicate"
+            if qualified == head
+                || qualified
+                    .split('.')
+                    .map(str::trim)
+                    .eq(["java", "util", "function", head]) =>
+        {
+            return Err(FUNCTION_REASON.into());
+        }
         "Function" | "BiFunction" | "Supplier" | "Consumer" | "Predicate" | "Runnable"
         | "Callable" | "Comparator" => {
-            return Err("takes or returns a function".into());
+            return Err(FUNCTION_REASON.into());
         }
         "Stream" | "Iterator" | "IntStream" => {
             return Err(format!("uses `{head}`, a lazy sequence"));
@@ -566,6 +575,8 @@ fn java_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
 /// `new BigDecimal(String)` reads back with the same scale) can be bridged.
 pub const JDK_VALUE_PREFIX: &str = "uses `java.math.";
 
+const FUNCTION_REASON: &str = "takes or returns a function";
+
 fn jdk_value(head: &str) -> String {
     format!(
         "{JDK_VALUE_PREFIX}{head}`, an immutable JDK value: bridge a `public static` seam that takes and \
@@ -582,12 +593,17 @@ fn jdk_math(qualified: &str) -> bool {
     }
 }
 
-/// Records `reason` as the method's blocker. The first reason wins, except that one callers
-/// inherit (a project class, state) replaces a JDK value reason, which they do not.
+/// A callback or immutable JDK value keeps this method in Java, but a separate state
+/// dependency must still be visible to its callers.
+fn yields_to_state(reason: &str) -> bool {
+    reason == FUNCTION_REASON || reason.starts_with(JDK_VALUE_PREFIX)
+}
+
+/// Records the first blocker unless a later state dependency must propagate to callers.
 fn keep_reason(blocker: &mut Option<String>, reason: String) {
     match blocker {
         None => *blocker = Some(reason),
-        Some(b) if b.starts_with(JDK_VALUE_PREFIX) && super::holds_state(&reason) => *b = reason,
+        Some(b) if yields_to_state(b) && super::holds_state(&reason) => *b = reason,
         Some(_) => {}
     }
 }
@@ -784,12 +800,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             // A port would read the machine it runs on, not the one the original ran on, so a
             // method that reads the clock or the default locale stays here (issue #745, after its
             // first part landed in 36c426e).
-            // A JDK value type keeps the method here but is not state, so it must not hide state
-            // the method also reads: that reason is the one callers inherit.
-            let value_only = blocker
-                .as_deref()
-                .is_some_and(|b| b.starts_with(JDK_VALUE_PREFIX));
-            if blocker.is_none() || value_only {
+            if blocker.as_deref().is_none_or(yields_to_state) {
                 let state = super::reads_clock(&calls)
                     .or_else(|| super::reads_default_locale(&calls))
                     .or_else(|| super::reads_singleton(&calls))
@@ -1344,6 +1355,33 @@ public class Totals {
     }
 
     #[test]
+    fn a_callback_does_not_hide_a_project_class_from_callers() {
+        let source = r#"import java.util.function.UnaryOperator;
+class Config {}
+public class Ops {
+    public static String apply(UnaryOperator<String> f, Config config, String s) {
+        return f.apply(s);
+    }
+    public static String shout(String s) {
+        return apply(String::toUpperCase, new Config(), s);
+    }
+}"#;
+        let fns = exports("Ops.java", source);
+        let at = |name: &str| fns.iter().position(|f| f.name == name).unwrap();
+        assert_eq!(
+            fns[at("apply")].blocker.as_deref(),
+            Some("uses the class `Config`")
+        );
+        let chained = crate::bridge::state_through_calls(&fns);
+        assert!(
+            chained[at("shout")]
+                .as_deref()
+                .is_some_and(|r| r.contains("uses the class `Config`")),
+            "{chained:?}"
+        );
+    }
+
+    #[test]
     fn a_bigdecimal_does_not_hide_a_project_class_from_callers() {
         let source = "package a;\n\
              import java.math.BigDecimal;\n\
@@ -1472,6 +1510,29 @@ public class Totals {
         );
         assert_eq!(java_to_ts("double[]").unwrap(), "number[]");
         assert!(java_to_ts("Point").is_err());
+        for ty in [
+            "UnaryOperator<String>",
+            "BinaryOperator<Integer>",
+            "BiConsumer<String, Integer>",
+            "BiPredicate<String, String>",
+            "java.util.function.UnaryOperator<String>",
+            "java . util . function . UnaryOperator<String>",
+        ] {
+            assert_eq!(
+                java_to_ts_param(ty).unwrap_err(),
+                "takes or returns a function",
+                "{ty}"
+            );
+            assert_eq!(
+                java_to_ts(ty).unwrap_err(),
+                "takes or returns a function",
+                "{ty}"
+            );
+        }
+        assert_eq!(
+            java_to_ts("demo.UnaryOperator<String>").unwrap_err(),
+            "uses the class `UnaryOperator`"
+        );
     }
 
     #[test]

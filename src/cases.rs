@@ -353,8 +353,9 @@ pub fn stats_lines(stats: &[Stats]) -> Vec<String> {
         } else {
             format!("{} threw ({})", s.threw, percent(s.threw, s.cases))
         };
+        let noun = if s.cases == 1 { "case" } else { "cases" };
         lines.push(format!(
-            "{} ({}): {} cases, {threw}",
+            "{} ({}): {} {noun}, {threw}",
             s.name, s.kind, s.cases
         ));
         let what = if s.kind == "class" {
@@ -1062,6 +1063,11 @@ mod tests {
         );
         assert_eq!(cache.results, BTreeMap::from([("null".into(), 1)]));
         let lines = stats_lines(&stats);
+        // One recorded case reads "1 case", as `summary_lines` writes it (#2232).
+        assert!(
+            lines.contains(&"Cache (class): 1 case, 1 threw (100%)".to_string()),
+            "{lines:?}"
+        );
         assert!(
             lines.contains(&"  args[0]: string 2, $utf16 1, array 1, null 1".to_string()),
             "{lines:?}"
