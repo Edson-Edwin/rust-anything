@@ -1525,7 +1525,11 @@ fn without_type_parameter_aliases(
 fn python_aliases(root: Node<'_>, source: &str) -> Vec<super::TypeAlias> {
     let imports = import_aliases(root, source, &|node| at_module_level(node, root));
     let mut type_vars = BTreeSet::new();
+    let mut last_wildcard = None;
     syntax::walk(root, |a| {
+        if a.kind() == "wildcard_import" {
+            last_wildcard = last_wildcard.max(Some(a.end_byte()));
+        }
         if a.kind() != "assignment" || !at_module_level(a, root) {
             return;
         }
@@ -1600,12 +1604,27 @@ fn python_aliases(root: Node<'_>, source: &str) -> Vec<super::TypeAlias> {
     for statement in named_children(root) {
         bindings(statement, source, &mut bound);
     }
-    let mut star = false;
-    syntax::walk(root, |node| {
-        star |= node.kind() == "import_from_statement" && text(node, source).contains('*');
-    });
-    if star {
-        return Vec::new();
+    if let Some(end) = last_wildcard {
+        found.retain(|alias| alias.target == "typing.Text");
+        if found.is_empty() {
+            return found;
+        }
+        // This table applies to the whole file. Only trust an explicit import after
+        // the last wildcard if no earlier annotation could have captured another type.
+        let mut first_hint = root.end_byte();
+        syntax::walk(root, |node| {
+            if node.kind() == "type" && alias_used_by_hint(text(node, source), &found).is_some() {
+                first_hint = first_hint.min(node.start_byte());
+            }
+        });
+        let later_imports = import_aliases(root, source, &|node| {
+            node.parent() == Some(root) && node.start_byte() >= end && node.end_byte() <= first_hint
+        });
+        found.retain(|alias| {
+            later_imports
+                .get(&alias.name)
+                .is_some_and(|t| t == "typing.Text")
+        });
     }
     found
         .into_iter()
@@ -4097,6 +4116,26 @@ def string(x: StringHint, xs: list[StringHint]) -> typing.Text | None: return x
         );
         assert_eq!(fns[0].params[0].ts_type, "string | undefined");
         assert_eq!(fns[0].returns, "string");
+
+        let (fns, _) = exports(
+            "text.py",
+            "from math import *\nfrom typing import Text\ndef slug(x: Text) -> Text: return x.lower()\n",
+        );
+        assert_eq!(fns[0].params[0].ts_type, "string");
+        assert_eq!(fns[0].returns, "string");
+
+        let (fns, _) = exports(
+            "text.py",
+            "from typing import Text\nfrom models import *\ndef read(x: Text) -> Text: return x\n",
+        );
+        assert_eq!(fns[0].params[0].ts_type, "Text");
+        assert_eq!(fns[0].returns, "Text");
+
+        let (fns, _) = exports(
+            "text.py",
+            "from models import *\ndef read(x: Text) -> Text: return x\nfrom typing import Text\n",
+        );
+        assert_eq!(fns[0].params[0].ts_type, "Text");
     }
 
     #[test]
