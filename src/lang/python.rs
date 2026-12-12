@@ -3188,7 +3188,7 @@ pub fn to_ts_type(hint: &str) -> String {
             .map_or_else(|| "unknown".to_string(), |a| to_ts_type(a))
     };
     match head {
-        "str" => "string".into(),
+        "str" | "Text" => "string".into(),
         "int" => "int".into(),
         "float" => "number".into(),
         "bool" => "boolean".into(),
@@ -4050,6 +4050,9 @@ class Reader:
 
     #[test]
     fn maps_type_hints() {
+        assert_eq!(to_ts_type("Text"), "string");
+        assert_eq!(to_ts_type("typing.Text"), "string");
+        assert_eq!(to_ts_type("Optional[Text]"), "string | undefined");
         assert_eq!(to_ts_type("list[str]"), "string[]");
         assert_eq!(to_ts_type("Optional[int]"), "int | undefined");
         assert_eq!(to_ts_type("str | None"), "string | undefined");

@@ -81,7 +81,7 @@ Types are read from the hints. `typing.` and quotes around a forward reference a
 
 | Source type | Port type | Notes |
 |---|---|---|
-| `str` | `String` | |
+| `str`, `Text`, `typing.Text` | `String` | |
 | `int` | `i64` | |
 | `float` | `f64` | |
 | `bool` | `bool` | |

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Python: `typing.Text` and `from typing import Text` map to Rust `String` like `str`.
+  The recorder now passes strings to parameters with these hints (#2246).
 - `enable` on a crate that was never recorded names the crate in its hint, ``run `rust-anything
   record rust/calc-rs` first``, as `gate`'s fix line does. `--json` still reports `not_recorded`
   (#2234).
