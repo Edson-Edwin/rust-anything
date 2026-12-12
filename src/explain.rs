@@ -425,10 +425,10 @@ fn recording(crate_dir: &Path, m: &Manifest) -> String {
     let mut out = String::new();
     let cases = crate_dir.join(rust_anything::harness::CASES);
     if !cases.is_file() {
-        out.push_str(
-            "recording: none (rust-anything record <crate>; explain inputs says what it draws)\n",
+        return format!(
+            "recording: none (rust-anything record {}; explain inputs says what it draws)\n",
+            rust_anything::app::cli_path(crate_dir)
         );
-        return out;
     }
     // The lines `cases` prints, from its reader and its summary: a case that threw is one with
     // `error`, with `panic`, or with an error in a call of a class, and a line that is not a case
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn brief_names_exports_kept_functions_and_the_recording() {
-        let (dir, crate_dir) = bridged("names");
+        let (dir, crate_dir) = bridged("crate with spaces");
         let before = brief(&crate_dir).unwrap();
         assert!(before.contains("shoutLoud(s: string, times?: number): string   src/text.ts:1"));
         assert!(before.contains("port: pub fn shout_loud("), "{before}");
@@ -618,7 +618,11 @@ mod tests {
             before.contains("kept in the original (1):\n  each "),
             "{before}"
         );
-        assert!(before.contains("recording: none"), "{before}");
+        let hint = format!(
+            "recording: none (rust-anything record {}; explain inputs says what it draws)",
+            rust_anything::app::cli_path(&crate_dir)
+        );
+        assert!(before.lines().any(|line| line == hint), "{before}");
         std::fs::write(
             crate_dir.join("cases.jsonl"),
             "{\"fn\":\"shoutLoud\",\"args\":[\"a\"],\"ok\":\"A\"}\n{\"fn\":\"shoutLoud\",\"args\":[\"\"],\"error\":\"empty\",\"error_type\":\"TypeError\"}\n",

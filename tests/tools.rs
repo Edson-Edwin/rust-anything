@@ -428,6 +428,27 @@ fn record_help_and_mcp_test_command_name_ruby() {
 }
 
 #[test]
+fn log_help_and_mcp_log_tool_name_go() {
+    // `go` appends a `"command": "go"` entry when it switches a unit on, so both
+    // descriptions of the audit log must name it next to enable and disable.
+    let out = common::cli().args(["log", "--help"]).output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("each unit `go` switches on"),
+        "`log --help` does not name `go`: {help}"
+    );
+
+    let tools = tools();
+    let log = tools.iter().find(|t| t["name"] == "log").unwrap();
+    let description = log["description"].as_str().unwrap();
+    assert!(
+        description.contains("each unit `go` switches on"),
+        "MCP log tool description does not name `go`: {description}"
+    );
+}
+
+#[test]
 fn replay_timeout_says_its_default_is_the_one_record_saved() {
     // Replay falls back to the timeout `app record` saved, not to a fixed 30 seconds.
     let out = common::cli()

@@ -164,11 +164,12 @@ they also compare what it did besides returning:
   whether the call returned or threw, since a function can change its argument before it fails.
 - **What it printed to standard output**, as `stdout`: `console.log`, `console.info`,
   `console.debug`, `console.dir`, `console.dirxml` and
-  `process.stdout.write` in TS/JS, `print` and `sys.stdout.write` in Python, `puts`, `print`, `pp` and
-  `$stdout` in Ruby (the `STDOUT` constant is not swapped, so a function that writes there stays
-  in the original), `fmt.Print*` in Go (`os.Stdout` is swapped for a pipe), `System.out` in Java and
-  Kotlin (`println` too), `echo`, `print`, `printf`, `var_dump` and `print_r` in PHP and
-  `Console.Write*` in C#. PHP and C# kept this as `output` before and still do.
+  `process.stdout.write` in TS/JS, `print` and `sys.stdout.write` in Python, `puts`, `print`,
+  `printf`, `putc`, `p`, `pp` and `$stdout` in Ruby (the `STDOUT` constant is not swapped, so a
+  function that writes there stays in the original), `fmt.Print*` in Go (`os.Stdout` is swapped for
+  a pipe), `System.out` in Java and Kotlin and `println` and `print` in Kotlin, `echo`, `print`,
+  `printf`, `vprintf`, `var_dump` and `print_r` in PHP and `Console.Write*` and `Console.Out` in C#.
+  PHP and C# kept this as `output` before and still do.
   Standard error and `print(..., file=f)` are not captured, so a function that writes there stays
   in the original (`bridge` says why).
 - Every line `record` writes for a function carries `"post": true`. A line without it comes from

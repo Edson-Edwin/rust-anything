@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Docs: the stdout bullet of "What a call is compared on" in how-it-works names every call `record`
+  keeps as `stdout`: Ruby `printf`, `putc` and `p`, Kotlin `print`, PHP `vprintf` and C#
+  `Console.Out` were missing. A new `tests/printers_doc.rs` fails when a printer is added to the
+  code and not to the doc (#2259).
+- `log --help` and the MCP `log` tool name the entry `go` writes when it switches a unit on: the
+  list of what the audit log holds now includes "each unit `go` switches on" (#2260).
+- `doctor` grades an OpenCode server entry with `"enabled": false` as `outdated`, says it is
+  disabled and suggests `setup --agent opencode`, as it did for `"disabled": true`. Before, the row
+  said `ok` while `setup --dry-run` said it would update the file (#2233).
 - PowerShell: a function that reads `$PSScriptRoot` or `$PSCommandPath` stays in PowerShell, and
   `analyze` lists it as reading shared state, like `$PSHOME` already did. Both hold where the
   module sits on this machine, so the recording held a path no other checkout has. They match as
@@ -15,6 +24,8 @@
   (#2234).
 - Python: `typing.Text` and `from typing import Text` map to Rust `String` like `str`.
   The recorder now passes strings to parameters with these hints (#2246).
+- `brief` on an unrecorded crate prints its folder in the suggested `rust-anything record`
+  command, including quotes when the path needs them (#2264).
 - `cases --stats` says "1 case" for a function or class with one recorded case, as `cases` does,
   not "1 cases" (#2232).
 - TS/JS: a function that reads `process.argv` or `process.execPath` stays in TS/JS, and `analyze`
