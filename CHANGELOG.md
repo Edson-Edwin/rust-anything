@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- PyO3 units can be built and tested together as Cargo workspace members. Their Python module
+  entry point and global allocator are opt-in; `build`, `gate` and packaged wheels select it for the unit's own extension.
+  Run `rust-anything refresh` on older units to migrate their default features.
+
 - PowerShell: a function that calls `[System.IO.Path]::GetTempFileName()`, `GetRandomFileName()`
   (also as `[IO.Path]::`) or `New-TemporaryFile` stays in PowerShell, like C#'s
   `Path.GetTempFileName()` already did. A longer cmdlet name such as `New-TemporaryFileName` is
