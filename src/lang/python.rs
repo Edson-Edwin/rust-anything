@@ -1550,7 +1550,16 @@ fn python_aliases(root: Node<'_>, source: &str) -> Vec<super::TypeAlias> {
             type_vars.insert(text(left, source).into());
         }
     });
-    let mut found = Vec::new();
+    // A bare Text can also name a dataclass. Only expand names imported from typing.
+    let mut found: Vec<_> = imports
+        .iter()
+        .filter(|(_, target)| target.as_str() == "typing.Text")
+        .map(|(name, target)| super::TypeAlias {
+            name: name.clone(),
+            target: target.clone(),
+            generic: false,
+        })
+        .collect();
     for statement in named_children(root) {
         if statement.kind() == "type_alias_statement" {
             let (Some(left), Some(right)) = (
@@ -1783,7 +1792,7 @@ fn mapped_hint(
     path: &str,
 ) -> (String, Option<String>, Option<String>, bool) {
     if visible_aliases.is_empty() {
-        return (to_ts_type(hint), literal_native(hint), None, false);
+        return (source_type(hint), literal_native(hint), None, false);
     }
     let mut replacements = Vec::new();
     let mut protected_file_aliases = Vec::new();
@@ -1822,7 +1831,7 @@ fn mapped_hint(
             } else {
                 reason
             };
-            return (to_ts_type(hint), literal_native(hint), Some(reason), true);
+            return (source_type(hint), literal_native(hint), Some(reason), true);
         }
     };
     for (name, target) in &mut resolved.expansions {
@@ -1830,7 +1839,7 @@ fn mapped_hint(
             Ok(restored) => *target = restored,
             Err(reason) => {
                 return (
-                    to_ts_type(hint),
+                    source_type(hint),
                     literal_native(hint),
                     Some(format!("type alias `{name}`: {reason}")),
                     true,
@@ -1841,7 +1850,7 @@ fn mapped_hint(
     let value = match restore_protected(resolved.text.clone(), &replacements) {
         Ok(value) => value,
         Err(reason) => {
-            return (to_ts_type(hint), literal_native(hint), Some(reason), true);
+            return (source_type(hint), literal_native(hint), Some(reason), true);
         }
     };
     let expansion_depth_limited = resolved
@@ -1866,7 +1875,7 @@ fn mapped_hint(
             });
         if let Some(name) = hidden_alias {
             return (
-                to_ts_type(hint),
+                source_type(hint),
                 literal_native(hint),
                 Some(format!(
                     "type alias `{name}` occurs beyond the annotation protection limit"
@@ -1874,22 +1883,22 @@ fn mapped_hint(
                 true,
             );
         }
-        let mapped = to_ts_type(&value);
+        let mapped = source_type(&value);
         let reason = resolved.expansions.iter().rev().find_map(|(name, target)| {
-            crate::bridge::type_reason(&to_ts_type(target), path)
+            crate::bridge::type_reason(&source_type(target), path)
                 .map(|why| format!("type alias `{name}` resolves to `{target}`: {why}"))
         });
         return (mapped, literal_native(&value), reason, false);
     }
     let reason = (!resolved.expansions.is_empty())
-        .then(|| crate::bridge::type_reason(&to_ts_type(&value), path))
+        .then(|| crate::bridge::type_reason(&source_type(&value), path))
         .flatten()
         .map(|reason| {
             super::alias_mapping_reason(&resolved, reason, |target| {
-                crate::bridge::type_reason(&to_ts_type(target), path)
+                crate::bridge::type_reason(&source_type(target), path)
             })
         });
-    let mapped = to_ts_type(&value);
+    let mapped = source_type(&value);
     (mapped, literal_native(&value), reason, false)
 }
 
@@ -2255,7 +2264,7 @@ pub fn dataclass_types(source: &str) -> Vec<crate::ts::exports::LocalType> {
                     "{}{optional}: {}",
                     text(left, source),
                     if problem.is_some() && resolution_failed {
-                        to_ts_type(hint)
+                        source_type(hint)
                     } else {
                         mapped
                     }
@@ -3148,6 +3157,16 @@ fn literal_native(hint: &str) -> Option<String> {
 /// A Python type hint in the TS-like dialect: `list[str]` -> `string[]`, `Optional[int]` ->
 /// `int | undefined`, `Callable[...]` -> a function type (which keeps the export in Python).
 pub fn to_ts_type(hint: &str) -> String {
+    // Standalone hints use the standard typing names, as in the type reference.
+    map_type(hint, true)
+}
+
+fn source_type(hint: &str) -> String {
+    // mapped_hint has already expanded visible imports and aliases in a source file.
+    map_type(hint, false)
+}
+
+fn map_type(hint: &str, assume_typing_names: bool) -> String {
     let mut hint = hint.to_string();
     loop {
         let normalized = hint.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -3167,12 +3186,11 @@ pub fn to_ts_type(hint: &str) -> String {
         hint.clone_from(inner);
     }
     let hint = hint.trim().trim_matches(|c| c == '"' || c == '\'');
-    let hint = hint.strip_prefix("typing.").unwrap_or(hint);
     let top = split_top(hint, '|');
     if top.len() > 1 {
         return top
             .iter()
-            .map(|p| to_ts_type(p))
+            .map(|p| map_type(p, assume_typing_names))
             .collect::<Vec<_>>()
             .join(" | ");
     }
@@ -3182,13 +3200,17 @@ pub fn to_ts_type(hint: &str) -> String {
         }
         _ => (hint, Vec::new()),
     };
-    let head = head.trim().strip_prefix("typing.").unwrap_or(head.trim());
+    let qualified = head.trim().strip_prefix("typing.");
+    let head = qualified.unwrap_or(head.trim());
     let arg = |i: usize| {
-        args.get(i)
-            .map_or_else(|| "unknown".to_string(), |a| to_ts_type(a))
+        args.get(i).map_or_else(
+            || "unknown".to_string(),
+            |a| map_type(a, assume_typing_names),
+        )
     };
     match head {
-        "str" | "Text" => "string".into(),
+        "str" => "string".into(),
+        "Text" if qualified.is_some() || assume_typing_names => "string".into(),
         "int" => "int".into(),
         "float" => "number".into(),
         "bool" => "boolean".into(),
@@ -3206,7 +3228,7 @@ pub fn to_ts_type(hint: &str) -> String {
         "Optional" => format!("{} | undefined", arg(0)),
         "Union" => args
             .iter()
-            .map(|a| to_ts_type(a))
+            .map(|a| map_type(a, assume_typing_names))
             .collect::<Vec<_>>()
             .join(" | "),
         "dict" | "Dict" | "Mapping" | "MutableMapping" if arg(0) == "string" => {
@@ -4046,6 +4068,35 @@ class Reader:
                 .iter()
                 .all(|method| method.blocker.is_none())
         );
+    }
+
+    #[test]
+    fn text_imports_do_not_replace_named_classes() {
+        let src = r#"from dataclasses import dataclass
+import typing
+from typing import Text as StringHint
+@dataclass
+class Text:
+    value: int
+def read(x: Text, xs: list[Text]) -> Text: return x
+def string(x: StringHint, xs: list[StringHint]) -> typing.Text | None: return x
+"#;
+        let (fns, _) = exports("text.py", src);
+        let read = fns.iter().find(|f| f.name == "read").unwrap();
+        assert_eq!(read.params[0].ts_type, "Text");
+        assert_eq!(read.params[1].ts_type, "Text[]");
+        assert_eq!(read.returns, "Text");
+        let string = fns.iter().find(|f| f.name == "string").unwrap();
+        assert_eq!(string.params[0].ts_type, "string");
+        assert_eq!(string.params[1].ts_type, "string[]");
+        assert_eq!(string.returns, "string | undefined");
+
+        let (fns, _) = exports(
+            "text.py",
+            "from typing import Text, Optional\ndef slug(x: Optional[Text]) -> Text: return x or ''\n",
+        );
+        assert_eq!(fns[0].params[0].ts_type, "string | undefined");
+        assert_eq!(fns[0].returns, "string");
     }
 
     #[test]
