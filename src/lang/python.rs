@@ -1609,22 +1609,26 @@ fn python_aliases(root: Node<'_>, source: &str) -> Vec<super::TypeAlias> {
         if found.is_empty() {
             return found;
         }
-        // This table applies to the whole file. Only trust an explicit import after
-        // the last wildcard if no earlier annotation could have captured another type.
-        let mut first_hint = root.end_byte();
-        syntax::walk(root, |node| {
-            if node.kind() == "type" && alias_used_by_hint(text(node, source), &found).is_some() {
-                first_hint = first_hint.min(node.start_byte());
+        // The alias table is file-wide. Drop a name if an annotation uses it
+        // before its own explicit import after the last wildcard.
+        let mut imported = BTreeSet::new();
+        syntax::walk(root, |node| match node.kind() {
+            "import_statement" | "import_from_statement"
+                if node.parent() == Some(root) && node.start_byte() >= end =>
+            {
+                for (name, target) in import_aliases(node, source, &|_| true) {
+                    if target == "typing.Text" {
+                        imported.insert(name);
+                    }
+                }
             }
+            "type" => found.retain(|alias| {
+                imported.contains(&alias.name)
+                    || alias_used_by_hint(text(node, source), std::slice::from_ref(alias)).is_none()
+            }),
+            _ => {}
         });
-        let later_imports = import_aliases(root, source, &|node| {
-            node.parent() == Some(root) && node.start_byte() >= end && node.end_byte() <= first_hint
-        });
-        found.retain(|alias| {
-            later_imports
-                .get(&alias.name)
-                .is_some_and(|t| t == "typing.Text")
-        });
+        found.retain(|alias| imported.contains(&alias.name));
     }
     found
         .into_iter()
@@ -4136,6 +4140,32 @@ def string(x: StringHint, xs: list[StringHint]) -> typing.Text | None: return x
             "from models import *\ndef read(x: Text) -> Text: return x\nfrom typing import Text\n",
         );
         assert_eq!(fns[0].params[0].ts_type, "Text");
+    }
+
+    #[test]
+    fn text_imports_after_a_wildcard_are_checked_per_name() {
+        let src = r#"from models import *
+from typing import Text as Early
+def first(x: Early) -> Early: return x
+from typing import Text as Later
+def second(x: Later) -> Later: return x
+"#;
+        let (fns, _) = exports("text.py", src);
+        assert_eq!(fns.len(), 2);
+        for f in fns {
+            assert_eq!(f.params[0].ts_type, "string", "{}", f.name);
+            assert_eq!(f.returns, "string", "{}", f.name);
+        }
+
+        let src = r#"from models import *
+from typing import Text as Early
+prior: tuple[Early, Later]
+from typing import Text as Later
+def mixed(x: Early) -> Later: return x
+"#;
+        let (fns, _) = exports("text.py", src);
+        assert_eq!(fns[0].params[0].ts_type, "string");
+        assert_eq!(fns[0].returns, "Later");
     }
 
     #[test]
