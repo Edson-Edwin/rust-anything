@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Docs: the stdout bullet of "What a call is compared on" in how-it-works names every call `record`
+  keeps as `stdout`: Ruby `printf`, `putc` and `p`, Kotlin `print`, PHP `vprintf` and C#
+  `Console.Out` were missing. A new `tests/printers_doc.rs` fails when a printer is added to the
+  code and not to the doc (#2259).
+- `log --help` and the MCP `log` tool name the entry `go` writes when it switches a unit on: the
+  list of what the audit log holds now includes "each unit `go` switches on" (#2260).
+- `doctor` grades an OpenCode server entry with `"enabled": false` as `outdated`, says it is
+  disabled and suggests `setup --agent opencode`, as it did for `"disabled": true`. Before, the row
+  said `ok` while `setup --dry-run` said it would update the file (#2233).
+- PowerShell: a function that reads `$PSScriptRoot` or `$PSCommandPath` stays in PowerShell, and
+  `analyze` lists it as reading shared state, like `$PSHOME` already did. Both hold where the
+  module sits on this machine, so the recording held a path no other checkout has. They match as
+  whole names, so a `$PSScriptRootBackup` parameter is not taken for one (#2231).
+- C#: a function that reads `Environment.ProcessPath` or `Environment.WorkingSet` stays in C#, and
+  `analyze` lists it as reading shared state, like `Environment.CommandLine` already did. Before,
+  `bridge` scaffolded it and the recording held this machine's `dotnet` path or the driver's memory
+  use at that moment (#2230).
 - `enable` on a crate that was never recorded names the crate in its hint, ``run `rust-anything
   record rust/calc-rs` first``, as `gate`'s fix line does. `--json` still reports `not_recorded`
   (#2234).

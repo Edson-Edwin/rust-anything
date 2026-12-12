@@ -437,6 +437,10 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "Dns.GetHostName(",
             "Process.GetCurrentProcess(",
             "Path.GetFullPath(",
+            // The path of the running program and its memory use right now (.NET 6), as
+            // Python's `sys.executable` and PHP's `memory_get_usage(` (#2230).
+            "Environment.ProcessPath",
+            "Environment.WorkingSet",
         ],
         Lang::Powershell => &[
             "$env:",
@@ -454,6 +458,9 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "[system.io.path]::getfullpath(",
             "[io.path]::getfullpath(",
             "$pshome",
+            // Where the running script sits on this machine: its folder and its full path (#2231).
+            "$psscriptroot",
+            "$pscommandpath",
             // Machine culture and time zone (#1926).
             "get-culture",
             "get-uiculture",
@@ -1211,6 +1218,8 @@ const WHOLE_MEMBERS: &[&str] = &[
     "$home",
     "$pwd",
     "$pshome",
+    "$psscriptroot",
+    "$pscommandpath",
     // PHP superglobal `$GLOBALS` is not `$GLOBALS_CACHE` (#1928).
     "$GLOBALS",
     "$psculture",
@@ -3420,6 +3429,14 @@ mod tests {
             ),
             (
                 Lang::Csharp,
+                "public static string F(string x) => Environment.ProcessPath + x;",
+            ),
+            (
+                Lang::Csharp,
+                "public static long F(long x) => System.Environment.WorkingSet + x;",
+            ),
+            (
+                Lang::Csharp,
                 "public static string F(string x) => Environment.ExpandEnvironmentVariables(\"%HOME%\") + x;",
             ),
             (
@@ -3543,6 +3560,10 @@ mod tests {
             (Lang::Powershell, "function F { param($X) $HOME + $X }"),
             (Lang::Powershell, "function F { param($X) $PWD.Path }"),
             (Lang::Powershell, "function F { param($X) $PSHOME }"),
+            (
+                Lang::Powershell,
+                "function F { param($X) Join-Path $PSScriptRoot $X }",
+            ),
             (Lang::Powershell, "function F { (Get-Culture).Name }"),
             (Lang::Powershell, "function F { (Get-UICulture).Name }"),
             (Lang::Powershell, "function F { Get-TimeZone }"),
@@ -3562,6 +3583,10 @@ mod tests {
             (Lang::Powershell, "function F { param($X) \"$HOME$X\" }"),
             (Lang::Powershell, "function F { param($X) \"$PWD$X\" }"),
             (Lang::Powershell, "function F { param($X) \"$PSHOME$X\" }"),
+            (
+                Lang::Powershell,
+                "function F { param($X) \"$PSCommandPath$X\" }",
+            ),
             (
                 Lang::Powershell,
                 "function F { param($X) \"$PSCulture$X\" }",
@@ -3688,6 +3713,14 @@ mod tests {
                 Lang::Powershell,
                 &[],
                 "function F { param($pshomeBackup) $pshomeBackup }"
+            ),
+            None
+        );
+        assert_eq!(
+            reason(
+                Lang::Powershell,
+                &[],
+                "function F { param($PSScriptRootBackup) $PSScriptRootBackup }"
             ),
             None
         );

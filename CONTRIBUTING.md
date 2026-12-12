@@ -210,6 +210,7 @@ container. While you work, and when a port you are making needs a fix in rust-an
     boundaries.
   - `tests/obligations_undocumented.rs`: unrecorded options and routes that block lift.
   - `tests/post_call_state.rs`: recorded argument mutation and stdout across languages.
+  - `tests/printers_doc.rs`: the guide's list of captured stdout calls matched against the code.
   - `tests/pyo3_name.rs`: PyO3 crates whose name matches one of their exports.
   - `tests/recording_races.rs`: concurrent recording and the state left after a failed record.
   - `tests/risks_doc.rs`: risk titles and severities in the guide matched against the code.

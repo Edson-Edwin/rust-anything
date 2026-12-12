@@ -160,7 +160,8 @@ pub struct Entry {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub url: bool,
-    /// OpenCode keeps a configured server out of the way with `disabled`; never set elsewhere.
+    /// OpenCode keeps a configured server out of the way with `"disabled": true` or the older
+    /// `"enabled": false`; never set elsewhere.
     pub disabled: bool,
 }
 
@@ -1865,7 +1866,8 @@ fn read_entry(agent: Agent, path: &Path) -> Result<Option<Entry>, String> {
             command: argv.as_mut().and_then(|a| a.next()),
             args: argv.into_iter().flatten().collect(),
             url: server.get("url").is_some(),
-            disabled: server["disabled"].as_bool() == Some(true),
+            disabled: server["disabled"].as_bool() == Some(true)
+                || server["enabled"].as_bool() == Some(false),
         }));
     }
     let doc =
@@ -2639,6 +2641,21 @@ mod tests {
         .unwrap();
         let entry = read_entry(Agent::OpenCode, &config).unwrap();
         assert_eq!(entry_state(entry.as_ref(), exe), Install::Outdated);
+        // Older files switch a server off with `"enabled": false` instead.
+        std::fs::write(
+            &config,
+            r#"{"mcp":{"servers":{"rust-anything":{"type":"local","command":["/opt/bin/rust-anything","mcp"],"enabled":false}}}}"#,
+        )
+        .unwrap();
+        let entry = read_entry(Agent::OpenCode, &config).unwrap();
+        assert_eq!(entry_state(entry.as_ref(), exe), Install::Outdated);
+        std::fs::write(
+            &config,
+            r#"{"mcp":{"servers":{"rust-anything":{"type":"local","command":["/opt/bin/rust-anything","mcp"],"enabled":true}}}}"#,
+        )
+        .unwrap();
+        let entry = read_entry(Agent::OpenCode, &config).unwrap();
+        assert_eq!(entry_state(entry.as_ref(), exe), Install::Current);
         // Older files list servers in `mcp` itself.
         std::fs::write(
             &config,

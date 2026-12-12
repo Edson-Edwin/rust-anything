@@ -779,8 +779,9 @@ enum Cmd {
     },
     #[command(flatten)]
     Docs(explain::Cmd),
-    /// The audit log (rust/audit.jsonl): every enable, disable, app wire and app lift, and each
-    /// gate result, oldest first, with the time, the version and the commit.
+    /// The audit log (rust/audit.jsonl): every enable, disable, app wire and app lift, each unit
+    /// `go` switches on, and each gate result, oldest first, with the time, the version and the
+    /// commit.
     Log {
         /// Repository root, or a crate folder made by `bridge`.
         #[arg(default_value = ".")]

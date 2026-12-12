@@ -19,7 +19,7 @@ switch: switch audit package card report
 app: app app_fresh app_stale http effects mime library app_error_text
 obligations: obligations*
 cli: cli_help json_output delivery doctor rules spec port_map profile profile_hotpath tools
-docs: skill plugin cli_help tools types_doc risks_doc
+docs: skill plugin cli_help tools types_doc risks_doc printers_doc
 native: native android_device
 ts: untyped_js_types obligations_ts obligations_ts_leaks js_compat js_error_classes
 python: pyo3_name obligations_python obligations_python_entries obligations_python_leaks
