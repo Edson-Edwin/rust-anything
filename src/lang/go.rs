@@ -541,6 +541,13 @@ fn nested_go_to_ts(t: &str, structs: &Structs) -> Result<String, String> {
             "uses the complex number type `{t}`, which JSON cannot carry"
         ));
     }
+    if t.strip_prefix("struct")
+        .is_some_and(|rest| rest.trim_start().starts_with(['{', '/']))
+    {
+        return Err(
+            "uses an anonymous struct (declare an exported named struct in this file)".into(),
+        );
+    }
     if t.contains('.') {
         return Err(format!("uses `{t}` from another package"));
     }
@@ -1335,6 +1342,22 @@ mod tests {
         );
         assert!(go_to_ts("*Point", &none).is_err());
         assert!(go_to_ts("map[int]string", &none).is_err());
+        for ty in [
+            "struct{ W, H int }",
+            "[]struct{ X int }",
+            "struct { At time.Time }",
+            "struct/* dimensions */{ W int }",
+        ] {
+            assert_eq!(
+                go_to_ts(ty, &none).unwrap_err(),
+                "uses an anonymous struct (declare an exported named struct in this file)",
+                "{ty}"
+            );
+        }
+        assert_eq!(
+            go_to_ts("structure", &none).unwrap_err(),
+            "uses the unexported type `structure`"
+        );
         for (ty, name) in [("complex128", "complex128"), ("[]complex64", "complex64")] {
             let reason = go_to_ts(ty, &none).unwrap_err();
             assert!(

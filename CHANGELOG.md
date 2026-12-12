@@ -40,6 +40,8 @@
   the repository root names the crate under `rust/` instead of asking to record the root. On a
   bridged crate with no recording it says "no cases.jsonl in <crate>", and `--json` reports
   `not_recorded`, not `not_found` (#2189).
+- Go: when a function takes or returns an anonymous struct, `bridge` now explains how to name
+  the struct. Previously it described the anonymous struct as an unexported type (#2247).
 - Go: a function that calls `runtime.NumGoroutine()` or `runtime.ReadMemStats()` stays in Go, like
   `runtime.NumCPU()` already did (#2205).
 - C#: a function that reads `AppDomain.CurrentDomain` (such as its `BaseDirectory` or
