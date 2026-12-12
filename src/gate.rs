@@ -2543,6 +2543,8 @@ fn passed_before(crate_dir: &Path, crate_name: &str) -> bool {
 /// (with `--force` they are printed and logged instead).
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Preflight {
+    #[serde(skip)]
+    pub missing_recording: bool,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -2575,6 +2577,7 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
             ));
         }
     } else {
+        pre.missing_recording = true;
         // Forced switches log the first line. Keep the local recovery command separate.
         pre.problems.push(format!(
             "no {CASES}: nothing was recorded\n(run `rust-anything record {}` first)",

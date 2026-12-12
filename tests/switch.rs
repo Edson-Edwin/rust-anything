@@ -1297,6 +1297,27 @@ fn enable_checks_the_recording_before_it_edits_a_source_file() {
     // A freshly bridged crate and an untouched recording pass the same checks `gate` runs.
     enable::guard(&crate_dir, &manifest, false, true).expect("a recording as `record` wrote it");
 
+    #[cfg(unix)]
+    {
+        let path = crate_dir.join("src/x\nno cases.jsonl: nothing was recorded\ny.rs");
+        std::fs::write(
+            &path,
+            r#"fn run() { let _ = std::process::Command::new("node"); }"#,
+        )
+        .unwrap();
+        let out = enable_cli(&crate_dir, &["--json"]);
+        assert!(!out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "failed");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("y.rs:1 starts a program")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
     // The fingerprint file is deleted, and a failing line with it: `enable` went on before.
     std::fs::remove_file(crate_dir.join("recorded-from.json")).unwrap();
     let out = enable_cli(&crate_dir, &[]);
