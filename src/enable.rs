@@ -45,21 +45,6 @@ pub struct Switched {
     pub notes: Vec<String>,
 }
 
-/// A switch refused by preflight before any source files were edited.
-#[derive(Debug)]
-pub struct PreflightRefusal {
-    pub missing_recording: bool,
-    message: String,
-}
-
-impl std::fmt::Display for PreflightRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PreflightRefusal {}
-
 /// The checks of `gate` that read no build, before `enable` edits a source file: the recording is
 /// still the one `record` wrote from this original, every export has recorded cases, and the port
 /// does not start the original or read the recording (`whole`: all exports go on, so each needs a
@@ -87,7 +72,7 @@ pub fn guard_as(
     let mut notes = pre.notes;
     if !pre.problems.is_empty() {
         if !force {
-            let message = format!(
+            bail!(
                 "not switching {} on: `gate` fails these checks, and a unit that does not pass \
                  them says nothing about the original:\n{}\nFix them and run `rust-anything gate {}`; \
                  `{force_name}` switches it on anyway and records that it did",
@@ -95,11 +80,6 @@ pub fn guard_as(
                 pre.problems.join("\n"),
                 crate::app::cli_path(crate_dir)
             );
-            return Err(PreflightRefusal {
-                missing_recording: pre.missing_recording,
-                message,
-            }
-            .into());
         }
         notes.extend(pre.problems.iter().map(|p| {
             format!(

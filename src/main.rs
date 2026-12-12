@@ -1581,13 +1581,6 @@ fn wants_json() -> bool {
 }
 
 fn error_code(e: &anyhow::Error) -> &'static str {
-    if let Some(refusal) = e.downcast_ref::<rust_anything::enable::PreflightRefusal>() {
-        return if refusal.missing_recording {
-            "not_recorded"
-        } else {
-            "failed"
-        };
-    }
     let text = format!("{e:#}");
     if text.contains("recorded cases match") && text.contains("switch it on once they all do") {
         "cases_mismatch"
@@ -1595,7 +1588,14 @@ fn error_code(e: &anyhow::Error) -> &'static str {
         || text.contains(bridge::PASS_THE_CRATE)
     {
         "not_bridged"
-    } else if text.contains("run `rust-anything record` first") {
+    } else if text.contains("run `rust-anything record` first")
+        // `enable`'s preflight names the crate to record (#2234). It is one line of the
+        // "not switching ... on" error, so a path that holds the same words is not read as it.
+        || (text.starts_with("not switching ")
+            && text.lines().any(|l| {
+                l.starts_with("no cases.jsonl: nothing was recorded (run `rust-anything record ")
+            }))
+    {
         "not_recorded"
     } else if text.contains("is older than the crate's sources") {
         "stale_build"
@@ -4330,16 +4330,20 @@ mod tests {
     }
 
     #[test]
-    fn preflight_text_in_a_filename_does_not_mean_a_missing_recording() {
-        let filename = "src/x\nno cases.jsonl: nothing was recorded\ny.rs";
-        let refusal = anyhow::anyhow!("not switching calc-rs on: runtime dependency in {filename}");
-        assert_eq!(error_code(&refusal), "failed");
+    fn enable_without_a_recording_keeps_the_not_recorded_error_code() {
+        // #2234: the preflight hint names the crate, as `enable` prints it.
+        assert_eq!(
+            error_code(&anyhow::anyhow!(
+                "not switching calc-rs on: `gate` fails these checks, and a unit that does not pass them says nothing about the original:\nno cases.jsonl: nothing was recorded (run `rust-anything record rust/calc-rs` first)\nFix them and run `rust-anything gate rust/calc-rs`; `--force` switches it on anyway and records that it did"
+            )),
+            "not_recorded"
+        );
         // A missing folder whose path holds the same words is still a missing folder, also when
         // a newline in the path puts them at the start of a line.
         for path in ["/tmp/", "/tmp/x\n"] {
             assert_eq!(
                 error_code(&anyhow::anyhow!(
-                    "no folder {path}no cases.jsonl: nothing was recorded\n(run `rust-anything record x` first)"
+                    "no folder {path}no cases.jsonl: nothing was recorded (run `rust-anything record x` first)"
                 )),
                 "not_found",
                 "{path:?}"
