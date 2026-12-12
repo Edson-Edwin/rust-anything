@@ -2575,8 +2575,9 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
             ));
         }
     } else {
+        // Forced switches log the first line. Keep the local recovery command separate.
         pre.problems.push(format!(
-            "no {CASES}: nothing was recorded (run `rust-anything record {}` first)",
+            "no {CASES}: nothing was recorded\n(run `rust-anything record {}` first)",
             crate::app::cli_path(crate_dir)
         ));
     }

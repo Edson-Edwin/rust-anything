@@ -1588,12 +1588,10 @@ fn error_code(e: &anyhow::Error) -> &'static str {
     {
         "not_bridged"
     } else if text.contains("run `rust-anything record` first")
-        // `enable`'s preflight names the crate to record (#2234). It is one line of the
-        // "not switching ... on" error, so a path that holds the same words is not read as it.
+        // Match the preflight reason in an enable refusal. Other errors can contain
+        // the same words in a user-supplied path.
         || (text.starts_with("not switching ")
-            && text.lines().any(|l| {
-                l.starts_with("no cases.jsonl: nothing was recorded (run `rust-anything record ")
-            }))
+            && text.lines().any(|l| l == "no cases.jsonl: nothing was recorded"))
     {
         "not_recorded"
     } else if text.contains("is older than the crate's sources") {
@@ -4333,7 +4331,7 @@ mod tests {
         // #2234: the preflight hint names the crate, as `enable` prints it.
         assert_eq!(
             error_code(&anyhow::anyhow!(
-                "not switching calc-rs on: `gate` fails these checks, and a unit that does not pass them says nothing about the original:\nno cases.jsonl: nothing was recorded (run `rust-anything record rust/calc-rs` first)\nFix them and run `rust-anything gate rust/calc-rs`; `--force` switches it on anyway and records that it did"
+                "not switching calc-rs on: `gate` fails these checks, and a unit that does not pass them says nothing about the original:\nno cases.jsonl: nothing was recorded\n(run `rust-anything record rust/calc-rs` first)\nFix them and run `rust-anything gate rust/calc-rs`; `--force` switches it on anyway and records that it did"
             )),
             "not_recorded"
         );
@@ -4342,7 +4340,7 @@ mod tests {
         for path in ["/tmp/", "/tmp/x\n"] {
             assert_eq!(
                 error_code(&anyhow::anyhow!(
-                    "no folder {path}no cases.jsonl: nothing was recorded (run `rust-anything record x` first)"
+                    "no folder {path}no cases.jsonl: nothing was recorded\n(run `rust-anything record x` first)"
                 )),
                 "not_found",
                 "{path:?}"
