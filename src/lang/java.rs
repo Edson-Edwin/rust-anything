@@ -546,6 +546,11 @@ fn java_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
         "Set" | "HashSet" if jdk_set(qualified) => {
             return Err(format!("uses `{head}`, an unordered collection"));
         }
+        "UnaryOperator" | "BinaryOperator" | "BiConsumer" | "BiPredicate"
+            if qualified == head || qualified.strip_prefix("java.util.function.") == Some(head) =>
+        {
+            return Err("takes or returns a function".into());
+        }
         "Function" | "BiFunction" | "Supplier" | "Consumer" | "Predicate" | "Runnable"
         | "Callable" | "Comparator" => {
             return Err("takes or returns a function".into());
@@ -1472,6 +1477,28 @@ public class Totals {
         );
         assert_eq!(java_to_ts("double[]").unwrap(), "number[]");
         assert!(java_to_ts("Point").is_err());
+        for ty in [
+            "UnaryOperator<String>",
+            "BinaryOperator<Integer>",
+            "BiConsumer<String, Integer>",
+            "BiPredicate<String, String>",
+            "java.util.function.UnaryOperator<String>",
+        ] {
+            assert_eq!(
+                java_to_ts_param(ty).unwrap_err(),
+                "takes or returns a function",
+                "{ty}"
+            );
+            assert_eq!(
+                java_to_ts(ty).unwrap_err(),
+                "takes or returns a function",
+                "{ty}"
+            );
+        }
+        assert_eq!(
+            java_to_ts("demo.UnaryOperator<String>").unwrap_err(),
+            "uses the class `UnaryOperator`"
+        );
     }
 
     #[test]

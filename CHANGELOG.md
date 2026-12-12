@@ -15,6 +15,9 @@
   (also as `[IO.Path]::`) or `New-TemporaryFile` stays in PowerShell, like C#'s
   `Path.GetTempFileName()` already did. A longer cmdlet name such as `New-TemporaryFileName` is
   not matched (#2188).
+- Java: methods that take or return a `UnaryOperator`, `BinaryOperator`, `BiConsumer` or
+  `BiPredicate` stay in Java because they take or return a function. Callers with bridgeable
+  signatures can now be selected independently (#2243).
 - Swift: a function that calls `CACurrentMediaTime()`, `NSDate()` or `NSUUID()` stays in Swift, like
   `Date()` and `UUID()` already did (#2203).
 - `record --help`, the MCP `record` tool's `test_command` and the Ruby language page say that
