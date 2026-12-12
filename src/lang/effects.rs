@@ -218,6 +218,10 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "os.userInfo(",
             "process.pid",
             "process.ppid",
+            // The command line the process was started with, and the path of the `node` binary
+            // that runs it: a recording holds the record driver's (#2227).
+            "process.argv",
+            "process.execPath",
             // The five identity calls of `process`, the whole set Node documents beside `pid`
             // (`getuid`, `geteuid`, `getgid`, `getegid`, `getgroups`). Each reads which process is
             // running rather than what it was given, so the recording holds this machine's ids;
@@ -573,6 +577,10 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "random.",
             "uuid.uuid",
             "secrets.",
+            // Each makes a new file or folder under a random name and returns its path, so one
+            // recorded case is one name, as with Go's `os.CreateTemp` (#2228).
+            "tempfile.mkstemp(",
+            "tempfile.mkdtemp(",
         ],
         Lang::Go => &[
             "time.Now(",
@@ -786,6 +794,10 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "rand_r(",
             "getentropy(",
             "getrandom(",
+            // Each fills the `XXXXXX` of its template with random characters and makes a new file
+            // or folder under that name, so one recorded case is one name (#2229).
+            "mkstemp(",
+            "mkdtemp(",
         ],
     }
 }
@@ -1206,6 +1218,9 @@ const WHOLE_MEMBERS: &[&str] = &[
     // `process.pid` is not `process.pidfd` (#1565).
     "process.pid",
     "process.ppid",
+    // `process.argv` is not `process.argv0`, a string Node keeps apart (#2227).
+    "process.argv",
+    "process.execPath",
     // `Randomizer` is not `RandomizerFactory`.
     "Randomizer",
     // `ContinuousClock.now` is not `ContinuousClock.nowOffset`.
@@ -3200,6 +3215,8 @@ mod tests {
             (Lang::Ts, "function f(x){ return process.env.HOME + x }"),
             (Lang::Ts, "function f(x){ return os.tmpdir() + x }"),
             (Lang::Ts, "function f(x){ return process.pid + x }"),
+            (Lang::Ts, "function f(x){ return process.argv[1] + x }"),
+            (Lang::Ts, "function f(x){ return process.execPath + x }"),
             (Lang::Ts, "function f(x){ return os.cpus().length * x }"),
             (
                 Lang::Ts,
@@ -4049,7 +4066,14 @@ mod tests {
             None
         );
         // #1320
-        for body in ["time.time_ns()", "time.perf_counter()", "os.urandom(8)"] {
+        for body in [
+            "time.time_ns()",
+            "time.perf_counter()",
+            "os.urandom(8)",
+            // #2228
+            "tempfile.mkstemp()",
+            "tempfile.mkdtemp()",
+        ] {
             let code = format!("def f():\n    return {body}\n");
             assert!(reason(Lang::Python, &[], &code).is_some(), "{body}");
         }
@@ -4106,7 +4130,13 @@ function f(): string {
             )
             .is_some()
         );
-        for call in ["getentropy(&s, sizeof s)", "getrandom(&s, sizeof s, 0)"] {
+        for call in [
+            "getentropy(&s, sizeof s)",
+            "getrandom(&s, sizeof s, 0)",
+            // #2229
+            "mkstemp(name)",
+            "mkdtemp(name)",
+        ] {
             let code = format!(
                 "unsigned int seed(void) {{\n    unsigned int s = 0;\n    {call};\n    return s;\n}}\n"
             );
@@ -4177,6 +4207,7 @@ function f(): string {
         // are not the running process.
         for code in [
             "function f(x){ return process.pidfd + x }",
+            "function f(x){ return process.argv0 + x }",
             "function f(x){ return process.getuidAll() + x }",
             "function f(x){ return handler.process.getuid() + x }",
             "function f(x){ return registry.process.gid + x }",
@@ -4490,6 +4521,12 @@ function f(): string {
                 Lang::C,
                 "seed.c",
                 "unsigned int seed(void) {\n    unsigned int s = 0;\n    getentropy(&s, sizeof s);\n    return s;\n}\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::C,
+                "scratch.c",
+                "int scratch_file(void) {\n    char name[] = \"/tmp/job-XXXXXX\";\n    int fd = mkstemp(name);\n    close(fd);\n    return name[9];\n}\n",
                 Risk::ClockAndRandom,
             ),
             (

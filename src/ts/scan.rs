@@ -743,7 +743,16 @@ impl<'a> Visit<'a> for Collector {
         if identifier(&it.object) == Some("process")
             && matches!(
                 it.property.name.as_str(),
-                "env" | "pid" | "ppid" | "getuid" | "geteuid" | "getgid" | "getegid" | "getgroups"
+                "env"
+                    | "pid"
+                    | "ppid"
+                    | "argv"
+                    | "execPath"
+                    | "getuid"
+                    | "geteuid"
+                    | "getgid"
+                    | "getegid"
+                    | "getgroups"
             )
         {
             self.add(Risk::SharedState, it.span);
@@ -1069,6 +1078,8 @@ mod tests {
             ),
             ("export const a = () => process.pid", Risk::SharedState),
             ("export const a = () => process.ppid", Risk::SharedState),
+            ("export const a = () => process.argv[1]", Risk::SharedState),
+            ("export const a = () => process.execPath", Risk::SharedState),
             ("export const a = () => process.getuid()", Risk::SharedState),
             (
                 "export const a = () => process.geteuid()",

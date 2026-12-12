@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- TS/JS: a function that reads `process.argv` or `process.execPath` stays in TS/JS, and `analyze`
+  lists it as reading shared state, like Python's `sys.argv` and `sys.executable` already did.
+  Before, `bridge` scaffolded it and the recording held the record driver's command line or this
+  machine's `node` path. `process.argv0` is not matched (#2227).
+- C: a function that calls `mkstemp()` or `mkdtemp()` stays in C, and `analyze` lists it under
+  clock and random numbers, like Go's `os.CreateTemp()` already did. Each call fills the template's
+  `XXXXXX` with random characters, so no port could match its one recorded case (#2229).
+- Python: a function that takes nothing and calls `tempfile.mkstemp()` or `tempfile.mkdtemp()`
+  stays in Python, and `analyze` lists it under clock and random numbers, like Go's
+  `os.CreateTemp()` already did. Each call makes a new random name, so no port could match its one
+  recorded case (#2228).
 - Python: PyO3 units link together as members of one Cargo workspace, so `cargo build --workspace`
   and `cargo test --workspace` no longer fail on a second global allocator or a duplicate
   `PyInit__native`. The `python-module` feature (which now also turns on the unit's allocator) is
